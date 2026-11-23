@@ -84,6 +84,16 @@ As with GPRPS, a Fermat PRP result is not a deterministic primality proof, and
 neither checkpoint integrity nor the certificate substitution makes it one.
 The certificate proves the arithmetic chain, not the primality claim.
 
+`PRPS_PROOFNOTES=<directory>` additionally writes the eleven proof-note files
+that `prst -proof save 512` writes, in the same binary format. These are the
+input to `prst -proof build`, the step a third-party checker has to run itself
+because it is what ties the proof to the number being tested; a finished
+certificate cannot substitute for them. The notes are produced from the same
+product tree the certificate is built from, so the GPU work is unchanged.
+Only the Fermat family is covered. For `k*2^n-1`, an even `n` with `k ≡ 1
+(mod 3)` makes the candidate divisible by 3, so the base-3 witness is not
+invertible modulo N and the run stops after writing the certificate.
+
 ### GFPPS
 
 GFPPS checks `k*n!+/-1` and `k*n#+/-1`, with `n#` defined as the product of

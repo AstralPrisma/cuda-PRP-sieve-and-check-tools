@@ -4685,6 +4685,79 @@ void run_bench_gprps_full(uint64_t k, uint64_t b, uint64_t n, int c, int iterati
                         cert_out.write(reinterpret_cast<const char*>(cert.data()),
                                        static_cast<std::streamsize>(cert.size()));
                     }
+                    // ---- optional prst proof notes -------------------------------
+                    // Same eleven values prst's `-proof save` writes: the two chain
+                    // endpoints and the nine level products.  A checker can then run
+                    // `-proof build` on them, which is the step PrimeCrunch performs.
+                    const char* notes_env = std::getenv("PRPS_PROOFNOTES");
+                    if (notes_env != nullptr && notes_env[0] != '\0') {
+                        std::string note_dir(notes_env);
+                        while (!note_dir.empty() && note_dir.back() == '/') note_dir.pop_back();
+                        const std::string note_tag = note_dir + "/prst_" + std::to_string(cert_fp);
+                        // prst stamps these files with unique_fingerprint(N_fp, "<a>.<n>"),
+                        // not with N's own fingerprint.
+                        std::string note_id = std::to_string(check_witness) + "." + std::to_string(n);
+                        uint8_t note_fp_in[4] = {
+                            static_cast<uint8_t>(cert_fp & 0xFFu),
+                            static_cast<uint8_t>((cert_fp >> 8) & 0xFFu),
+                            static_cast<uint8_t>((cert_fp >> 16) & 0xFFu),
+                            static_cast<uint8_t>((cert_fp >> 24) & 0xFFu)};
+                        PrpsMd5 note_fp_md5;
+                        note_fp_md5.init();
+                        note_fp_md5.update(note_fp_in, 4);
+                        note_fp_md5.update(reinterpret_cast<const uint8_t*>(note_id.data()), note_id.size());
+                        uint8_t note_fp_digest[16];
+                        note_fp_md5.final(note_fp_digest);
+                        const uint32_t note_fp =
+                            static_cast<uint32_t>(note_fp_digest[0]) |
+                            (static_cast<uint32_t>(note_fp_digest[1]) << 8) |
+                            (static_cast<uint32_t>(note_fp_digest[2]) << 16) |
+                            (static_cast<uint32_t>(note_fp_digest[3]) << 24);
+                        const auto write_giant_file = [&](const std::string& path, uint32_t type,
+                                                          uint32_t index,
+                                                          const std::vector<int32_t>& digits) {
+                            std::vector<uint32_t> limbs;
+                            digits_to_limbs(digits, limbs);
+                            std::vector<uint8_t> buf;
+                            buf.reserve(20 + limbs.size() * 4);
+                            const auto w32n = [&](uint32_t v) {
+                                buf.push_back(static_cast<uint8_t>(v & 0xFFu));
+                                buf.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+                                buf.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
+                                buf.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
+                            };
+                            w32n(0x9F2B3CD4u);
+                            w32n(4u | (type << 16));
+                            w32n(note_fp);
+                            w32n(index);
+                            w32n(static_cast<uint32_t>(limbs.size()));
+                            for (size_t i = 0; i < limbs.size(); ++i) w32n(limbs[i]);
+                            {
+                                std::ofstream out(path, std::ios::binary | std::ios::trunc);
+                                if (!out) throw std::runtime_error("PRPS_PROOFNOTES: cannot write " + path);
+                                out.write(reinterpret_cast<const char*>(buf.data()),
+                                          static_cast<std::streamsize>(buf.size()));
+                            }
+                            PrpsMd5 digest;
+                            digest.init();
+                            digest.update(buf.data(), buf.size());
+                            uint8_t dg[16];
+                            digest.final(dg);
+                            char hex[33] = {0};
+                            for (int i = 0; i < 16; ++i) std::snprintf(hex + i * 2, 3, "%02x", dg[i]);
+                            std::ofstream side(path + ".md5", std::ios::binary | std::ios::trunc);
+                            if (side) side.write(hex, 32);
+                        };
+                        write_giant_file(note_tag + ".proof.0", 1u, 0u, pts[0]);
+                        write_giant_file(note_tag + ".proof." + std::to_string(proof_count), 1u,
+                                         static_cast<uint32_t>(n), pts[static_cast<size_t>(proof_count)]);
+                        for (int lvl = 0; lvl < pc_depth; ++lvl) {
+                            write_giant_file(note_tag + ".prod." + std::to_string(lvl), 3u,
+                                             static_cast<uint32_t>(lvl), D[static_cast<size_t>(lvl)]);
+                        }
+                        std::cout << "prps-proof: dir=" << note_dir << ", files=" << (2 + pc_depth)
+                                  << ", tag=prst_" << cert_fp << std::endl;
+                    }
                     const double ct = std::chrono::duration<double>(
                         std::chrono::steady_clock::now() - compress_started).count();
                     std::cout << "prps-cert: path=" << cert_env << ", bytes=" << cert.size()

@@ -115,6 +115,50 @@ candidate, and `prst -proof cert` verifies it. Certificate sizes are roughly
 437 KB at n = 3.5M; checking one takes a few seconds of CPU (it expands the
 points into X and performs M squarings, not the full chain).
 
+## Proof notes
+
+A certificate alone is not a proof. `prst` splits that into three steps, and
+the middle one — `-proof build` — has to be run by whoever checks the result,
+because it is the step that ties the proof to the number being tested. The
+checker therefore needs the *notes* produced during the test, not the finished
+certificate.
+
+Setting `PRPS_PROOFNOTES=<directory>` writes exactly the eleven files that
+`prst -proof save 512` writes, in the same binary format:
+
+| File | `type` | `index` | Value |
+| --- | --- | --- | --- |
+| `prst_<fp>.proof.0` | 1 | 0 | `a^k`, the first chain point |
+| `prst_<fp>.proof.<count>` | 1 | `n` | the final point |
+| `prst_<fp>.prod.0` … `.prod.8` | 3 | 0 … 8 | the nine level products |
+| `<file>.md5` | — | — | lowercase hex MD5 of the data file |
+
+`<fp>` in the file name is the certificate fingerprint (`N mod 3417905339`),
+while the 20-byte header carries `unique_fingerprint(<fp>, "<witness>.<n>")` —
+the value `prst` stamps on these files. Header layout: magic `0x9F2B3CD4`,
+appid 4, type, one reserved byte, fingerprint, index, limb count, then
+little-endian 32-bit limbs.
+
+The notes come from the same product tree the certificate is built from, so
+enabling them costs no extra GPU work. Roughly 4.4 MB per test at n = 3.5M
+(nine products plus the two endpoints).
+
+```bash
+PRPS_POINTS=pts.bin PRPS_COUNT=512 PRPS_CERT=cert PRPS_PROOFNOTES=notes \
+  ./PRPS --check 1129 2 2300001 -1 3
+
+prst "1129*2^2300001-1" -fermat a 3 -proof build 512 cert rebuilt.cert keep
+prst "1129*2^2300001-1" -fermat -proof cert rebuilt.cert
+```
+
+`keep` matters: without it `prst` deletes the notes after a successful build,
+and a second run then reports the first file as missing.
+
+Only the Fermat family is supported, which is what `k*2^n±1` work uses.
+For `k*2^n-1` pick an odd `n`: with an even `n`, `k ≡ 1 (mod 3)` makes the
+candidate divisible by 3 and the base-3 witness is not invertible modulo N.
+
+
 ## Relationship to GPRPS
 
 `PRPS/src/PRPS.cu` is a **standalone translation unit** — the build does not
@@ -130,3 +174,9 @@ Byte-identical certificates against `prst` at n = 1024, 4096, 4097, 100000,
 `sm_120` hardware. Residues also match GPRPS's independent chain on the same
 candidates. The Linux and Windows binaries produce identical residues and
 identical certificate files.
+
+Proof notes were checked at two sizes: all 22 files for
+`4787*2^4096-1` are byte-identical to `prst -proof save 512`, and for
+`1129*2^2300001-1` (about 692,000 digits) `prst -proof build 512` accepts the
+notes in 5.5 s and reproduces a certificate byte-identical to the one PRPS
+wrote, whose `-proof cert` then returns the same RES64 as the check itself.

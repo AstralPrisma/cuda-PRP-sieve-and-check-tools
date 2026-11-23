@@ -12,7 +12,7 @@ The tools have independent component versions:
 | --- | ---: |
 | GFPS | 4.5 |
 | GPRPS | 2.4 |
-| PRPS | 1.0 |
+| PRPS | 1.1 |
 | GFPPS | 1.1 |
 | GFNSV | 1.1 |
 | GPRSV_K | 2.3 |
@@ -130,8 +130,8 @@ gfps-4.4-linux-x86_64-cuda13.3.tar.xz
 gfps-4.4-windows-x86_64-cuda13.3.zip
 gprps-2.3-linux-x86_64-cuda13.3.tar.xz
 gprps-2.3-windows-x86_64-cuda13.3.zip
-prps-1.0-linux-x86_64-cuda13.3.tar.xz
-prps-1.0-windows-x86_64-cuda13.3.zip
+prps-1.1-linux-x86_64-cuda13.3.tar.xz
+prps-1.1-windows-x86_64-cuda13.3.zip
 gfpps-1.0-linux-x86_64-cuda13.3.tar.xz
 gfpps-1.0-windows-x86_64-cuda13.3.zip
 gfnsv-1.1-linux-x86_64-cuda13.3.tar.xz
