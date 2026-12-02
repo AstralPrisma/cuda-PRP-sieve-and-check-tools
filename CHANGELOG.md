@@ -1,3 +1,18 @@
+# 2026.12.2.2
+
+- Rebuild every Linux executable on Ubuntu 22.04.5 with CUDA 12.8.93 so the
+  packages require only GLIBC 2.34 and no CUDA Toolkit.  The CUDA runtime,
+  libstdc++ and libgcc are static; PRPS also links static GMP.
+- Cover CSPS, CSSV, GFPPS, GFPS, GHCWPS, GHCWSV, GFPDIVSV, GPRPS, GPRSV_K and
+  GPRSV_N (four native SM targets) and PRPS 1.2 (unified four-SM fatbin).
+  GPRSV_N also ships a unified four-SM fatbin.
+- Refresh the ten Windows components; PRPS Windows is unchanged.  No option,
+  result-format or arithmetic change is included.
+- Validation on RTX 3090 (`sm_86`): 29/29 checks pass, including PRPS
+  certificates and the ten tools' reference residues/survivor counts.  The ABI
+  audit shows GLIBC 2.34 maximum and only `libm`/`libc` dynamic dependencies.
+- Other components and the PRPS version are unchanged.
+
 # 2026.12.2.1
 
 - Refresh ten components with the shared fast-arithmetic work: CSPS, CSSV,

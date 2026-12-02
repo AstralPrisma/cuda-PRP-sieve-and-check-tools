@@ -8,6 +8,11 @@ are published as GitHub Release assets rather than committed to the repository.
 
 Newest first.
 
+The **2026-12-02** [v2026.12.2.2 release](docs/releases/v2026.12.2.2.md) rebuilds
+every Linux executable on Ubuntu 22.04 with CUDA 12.8.  The runtime, libstdc++
+and libgcc are static, the maximum GLIBC symbol is 2.34 and no CUDA Toolkit is
+needed; all four SM targets are included.
+
 The **2026-12-02** [v2026.12.2.1 release](docs/releases/v2026.12.2.1.md) refreshes CSPS, CSSV,
 GFPPS, GFPS, GHCWPS, GHCWSV, GFPDIVSV, GPRPS, GPRSV_K and GPRSV_N with the
 shared 2.5-convolution Montgomery/NTT arithmetic and sieve fast paths.  GFNSV
@@ -121,33 +126,29 @@ timings and the limits of validation are in
 
 ## Prebuilt targets
 
-| Program | Linux x86-64 (Ubuntu 24.04+) | Windows x64 |
+| Program | Linux x86-64 (Ubuntu 22.04+) | Windows x64 |
 | --- | --- | --- |
-| GFPDIVSV 1.1 | [CUDA 13.3](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.2.1/gfpdivsv-1.1-linux-x86_64-cuda13.3.tar.xz) | [CUDA 13.3](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.2.1/gfpdivsv-1.1-windows-x86_64-cuda13.3.zip) |
-| GFPPS 1.1 | [CUDA 13.3](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.2.1/gfpps-1.1-linux-x86_64-cuda13.3.tar.xz) | [CUDA 13.3](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.2.1/gfpps-1.1-windows-x86_64-cuda13.3.zip) |
-| CSPS 1.0 | [CUDA 13.3](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.2.1/csps-1.0-linux-x86_64-cuda13.3.tar.xz) | [CUDA 13.3](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.2.1/csps-1.0-windows-x86_64-cuda13.3.zip) |
-| CSSV 1.3 | [CUDA 13.3](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.2.1/cssv-1.3-linux-x86_64-cuda13.3.tar.xz) | [CUDA 13.3](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.2.1/cssv-1.3-windows-x86_64-cuda13.3.zip) |
-| GPRSV_K 2.3 | [CUDA 13.3](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.2.1/gprsv_k-2.3-linux-x86_64-cuda13.3.tar.xz) | [CUDA 13.3](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.2.1/gprsv_k-2.3-windows-x86_64-cuda13.3.zip) |
-| GPRSV_N 1.1 | [CUDA 13.3](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.2.1/gprsv_n-1.1-linux-x86_64-cuda13.3.tar.xz) | [CUDA 13.3](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.2.1/gprsv_n-1.1-windows-x86_64-cuda13.3.zip) |
-| GHCWSV 1.3 | [CUDA 13.3](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.2.1/ghcwsv-1.3-linux-x86_64-cuda13.3.tar.xz) | [CUDA 13.3](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.2.1/ghcwsv-1.3-windows-x86_64-cuda13.3.zip) |
-| GPRPS 2.4 | [CUDA 13.3](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.2.1/gprps-2.4-linux-x86_64-cuda13.3.tar.xz) | [CUDA 13.3](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.2.1/gprps-2.4-windows-x86_64-cuda13.3.zip) |
-| GFPS 4.5 | [CUDA 13.3](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.2.1/gfps-4.5-linux-x86_64-cuda13.3.tar.xz) | [CUDA 13.3](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.2.1/gfps-4.5-windows-x86_64-cuda13.3.zip) |
-| GHCWPS 1.2 | [CUDA 13.3](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.2.1/ghcwps-1.2-linux-x86_64-cuda13.3.tar.xz) | [CUDA 13.3](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.2.1/ghcwps-1.2-windows-x86_64-cuda13.3.zip) |
-| PRPS 1.2 | [CUDA 13.3](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.2/prps-1.2-linux-x86_64-cuda13.3.tar.xz) | [CUDA 13.3](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.2/prps-1.2-windows-x86_64-cuda13.3.zip) |
+| GFPDIVSV 1.1 | [CUDA 12.8](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.2.2/gfpdivsv-1.1-linux-x86_64-cuda12.8.tar.xz) | [CUDA 13.3](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.2.2/gfpdivsv-1.1-windows-x86_64-cuda13.3.zip) |
+| GFPPS 1.1 | [CUDA 12.8](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.2.2/gfpps-1.1-linux-x86_64-cuda12.8.tar.xz) | [CUDA 13.3](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.2.2/gfpps-1.1-windows-x86_64-cuda13.3.zip) |
+| CSPS 1.0 | [CUDA 12.8](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.2.2/csps-1.0-linux-x86_64-cuda12.8.tar.xz) | [CUDA 13.3](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.2.2/csps-1.0-windows-x86_64-cuda13.3.zip) |
+| CSSV 1.3 | [CUDA 12.8](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.2.2/cssv-1.3-linux-x86_64-cuda12.8.tar.xz) | [CUDA 13.3](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.2.2/cssv-1.3-windows-x86_64-cuda13.3.zip) |
+| GPRSV_K 2.3 | [CUDA 12.8](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.2.2/gprsv_k-2.3-linux-x86_64-cuda12.8.tar.xz) | [CUDA 13.3](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.2.2/gprsv_k-2.3-windows-x86_64-cuda13.3.zip) |
+| GPRSV_N 1.1 | [CUDA 12.8](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.2.2/gprsv_n-1.1-linux-x86_64-cuda12.8.tar.xz) | [CUDA 13.3](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.2.2/gprsv_n-1.1-windows-x86_64-cuda13.3.zip) |
+| GHCWSV 1.3 | [CUDA 12.8](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.2.2/ghcwsv-1.3-linux-x86_64-cuda12.8.tar.xz) | [CUDA 13.3](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.2.2/ghcwsv-1.3-windows-x86_64-cuda13.3.zip) |
+| GPRPS 2.4 | [CUDA 12.8](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.2.2/gprps-2.4-linux-x86_64-cuda12.8.tar.xz) | [CUDA 13.3](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.2.2/gprps-2.4-windows-x86_64-cuda13.3.zip) |
+| GFPS 4.5 | [CUDA 12.8](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.2.2/gfps-4.5-linux-x86_64-cuda12.8.tar.xz) | [CUDA 13.3](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.2.2/gfps-4.5-windows-x86_64-cuda13.3.zip) |
+| GHCWPS 1.2 | [CUDA 12.8](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.2.2/ghcwps-1.2-linux-x86_64-cuda12.8.tar.xz) | [CUDA 13.3](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.2.2/ghcwps-1.2-windows-x86_64-cuda13.3.zip) |
+| PRPS 1.2 | [CUDA 12.8](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.2.2/prps-1.2-linux-x86_64-cuda12.8.tar.xz) | [CUDA 13.3](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.2.2/prps-1.2-windows-x86_64-cuda13.3.zip) |
 
 Each archive includes `SHA256SUMS` and build metadata. The GPRSV_K and GPRSV_N
 Linux archives include primesieve 12.x and its BSD license. The PRPS Linux
 archive includes the GMP 6.3.0 source it links against, and the Windows
 archive carries `libgmp-gw1.dll` next to the executable.
 
-The PRPS 1.2 Linux binary was built on Ubuntu 24.04 and requires GLIBC 2.38 and
-GLIBCXX 3.4.32; the PRPS 1.0 Linux package (GLIBC 2.34) remains available for
-Ubuntu 22.04 hosts.
-
-The 2026-12 Linux packages are built on Ubuntu 24.04 and require GLIBC 2.38;
-GFPS, GPRPS and GPRSV_K additionally need GLIBCXX 3.4.32.  The earlier
-v2026.10.29/v2026.11.16 packages (GLIBC 2.34) remain available for Ubuntu 22.04
-hosts.
+All 2026-12 Linux packages are built on Ubuntu 22.04.5 with CUDA 12.8.93.
+They require GLIBC 2.34, depend only on `libm`/`libc` at run time, and need no
+CUDA Toolkit on the target machine.  `sm_86`/`sm_89` need NVIDIA driver R525 or
+newer; `sm_100`/`sm_120` need R570 or newer.
 
 Release packages are separated by operating system. Each package contains the
 native CUDA architectures shown below; select the executable matching the

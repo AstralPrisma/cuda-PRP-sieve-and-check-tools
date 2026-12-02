@@ -134,7 +134,7 @@ try {
             if (-not $record.compiler -or -not $record.cuda_toolkit -or -not $record.flags -or -not $record.source_files) {
                 throw "Incomplete compiler/flags/source metadata for $key"
             }
-            if ($record.cuda_toolkit -notmatch '^13\.3(?:\.|$)') { throw "This archive naming scheme requires CUDA 13.3: $key" }
+            if ($record.cuda_toolkit -notmatch '^(12\.8|13\.3)(?:\.|$)') { throw "This archive naming scheme requires CUDA 12.8 or 13.3: $key" }
             $recordedSourceNames = @($record.source_files.PSObject.Properties.Name)
             if ($recordedSourceNames.Count -ne $sourceFiles.Count) { throw "Source metadata file count mismatch: $key" }
             foreach ($name in $sourceFiles.Keys) {
@@ -290,7 +290,8 @@ try {
             }
             [IO.File]::WriteAllLines((Join-Path $componentStage "BUILDINFO.txt"), $buildInfo, $utf8)
 
-            $archiveName = "$($tool.ToLowerInvariant())-$version-$hostPlatform-cuda13.3$archiveExtension"
+            $cudaTag = if ($buildRecord.cuda_toolkit -match '^12\.8') { 'cuda12.8' } else { 'cuda13.3' }
+            $archiveName = "$($tool.ToLowerInvariant())-$version-$hostPlatform-$cudaTag$archiveExtension"
             $archivePath = Join-Path $outputPath $archiveName
             if ($platform -eq "windows") {
                 Invoke-External { & tar.exe -a -c -f $archivePath -C $platformStage $rootName } "Windows ZIP packaging"
