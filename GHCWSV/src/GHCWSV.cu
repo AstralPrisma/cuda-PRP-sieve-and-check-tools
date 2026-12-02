@@ -83,6 +83,12 @@ __host__ __device__ bool term_equals_prime(uint32_t b,uint32_t n,int c,uint64_t 
     return x<=want && y<=want && x<=want/y && x*y==want;
 }
 
+__device__ __forceinline__ uint64_t gh_mul(uint64_t a, uint64_t b, const Mont64& c) {
+    return (c.mod < (1ULL << 44)) ? d_mont_mul_fast44(a, b, c) : d_mont_mul_2x32(a, b, c);
+}
+__device__ __forceinline__ uint64_t gh_pow(uint64_t x, uint64_t e, const Mont64& c) {
+    return (c.mod < (1ULL << 44)) ? d_sparse_mont_pow_rep<true>(x, e, c) : d_sparse_mont_pow_rep<false>(x, e, c);
+}
 __global__ void sieve_kernel(const uint64_t* primes,size_t count,const uint32_t* ns,
         size_t nc,uint32_t b,uint32_t sign_mask,uint32_t* alive,uint64_t* factors,bool direct,const uint64_t* coefficients,unsigned* changed) {
     constexpr size_t tile=256;
@@ -91,14 +97,14 @@ __global__ void sieve_kernel(const uint64_t* primes,size_t count,const uint32_t*
         const size_t pi=job%count,first=(job/count)*tile,last=nc<first+tile?nc:first+tile;
         uint64_t p=primes[pi];if(p==2 || b%p==0 || !nc)continue;
         const Mont64 mc=d_make_mont(p);
-        const uint64_t bm=d_mont_mul(b%p,mc.r2,mc);
+        const uint64_t bm=gh_mul(b%p,mc.r2,mc);
         uint64_t e=direct||coefficients?0:inverse_exponent(b,p-1);
         bool transformed=e!=0 || coefficients;
-        uint64_t step=coefficients?d_mont_mul(d_inverse_base(b,p),mc.r2,mc):e?d_mont_pow_rep(bm,p-1-e,mc):bm;
+        uint64_t step=coefficients?gh_mul(d_inverse_base(b,p),mc.r2,mc):e?gh_pow(bm,p-1-e,mc):bm;
         uint64_t gaps[16];gaps[0]=step;
-        for(int j=1;j<16;++j)gaps[j]=d_mont_mul(gaps[j-1],step,mc);
-        uint64_t value=d_mont_pow_rep(step,ns[first],mc);
-        if(transformed)value=d_mont_mul(value,1,mc);
+        for(int j=1;j<16;++j)gaps[j]=gh_mul(gaps[j-1],step,mc);
+        uint64_t value=gh_pow(step,ns[first],mc);
+        if(transformed)value=gh_mul(value,1,mc);
         for(size_t i=first;i<last;++i){
             bool hit_plus,hit_minus;
             if(transformed) {
@@ -106,20 +112,18 @@ __global__ void sieve_kernel(const uint64_t* primes,size_t count,const uint32_t*
                 hit_plus=(p-value)==target;hit_minus=value==target;
             }
             else {
-                uint64_t nm=d_mont_mul(uint64_t(ns[i])%p,mc.r2,mc);
-                uint64_t nb=d_mont_pow_rep(nm,b,mc);
-                uint64_t product=d_mont_mul(value,nb,mc);
+                uint64_t nm=gh_mul(uint64_t(ns[i])%p,mc.r2,mc);
+                uint64_t nb=gh_pow(nm,b,mc);
+                uint64_t product=gh_mul(value,nb,mc);
                 hit_plus=product==p-mc.rmod;hit_minus=product==mc.rmod;
             }
-            // Each sign has an independent atomic bit and factor slot. Never
-            // remove the opposite sign, and preserve a prime equal to its divisor.
             if((sign_mask&PLUS) && hit_plus && !term_equals_prime(b,ns[i],1,p)
                     && (atomicAnd(alive+i,~PLUS)&PLUS)){factors[2*i]=p;if(changed)atomicExch(changed,1u);}
             if((sign_mask&MINUS) && hit_minus && !term_equals_prime(b,ns[i],-1,p)
                     && (atomicAnd(alive+i,~MINUS)&MINUS)){factors[2*i+1]=p;if(changed)atomicExch(changed,1u);}
             if(i+1<last){uint64_t gap=uint64_t(ns[i+1])-ns[i];
-                uint64_t multiplier=gap<=16?gaps[gap-1]:d_mont_pow_rep(step,gap,mc);
-                value=d_mont_mul(value,multiplier,mc);
+                uint64_t multiplier=gap<=16?gaps[gap-1]:gh_pow(step,gap,mc);
+                value=gh_mul(value,multiplier,mc);
             }
         }
     }
@@ -267,7 +271,7 @@ struct Options {
 #endif
     std::string input,output,factors,algorithm="auto",work_batching="adaptive";uint64_t base=0,lo=0,hi=0,pmax=0;
     int sign=0,device=0,blocks=0,threads=128,prime_threads=8;
-    uint64_t batch=8192,progress=1,checkpoint=60;bool cpu=false,verify=false,sign_given=false;
+    uint64_t batch=65536,progress=1,checkpoint=60;bool cpu=false,verify=false,sign_given=false;
     PrimeMode prime_mode=PrimeMode::Auto;
 };
 void help(){std::cout<<"GHCWSV 1.3 CUDA - Generalized Hyper-Cullen / Woodall Siever\n"

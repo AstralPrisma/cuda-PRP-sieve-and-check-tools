@@ -1,3 +1,40 @@
+# 2026.12.2.1
+
+- Refresh ten components with the shared fast-arithmetic work: CSPS, CSSV,
+  GFPPS, GFPS, GHCWPS, GHCWSV, GFPDIVSV, GPRPS, GPRSV_K and GPRSV_N.  Component
+  version numbers are unchanged; the arithmetic, setup and scheduling paths
+  were replaced.
+- CSPS, GFPPS and GHCWPS now share `fast_montgomery_core.cuh`: 2.5-convolution
+  half-length redundant Montgomery REDC, hybrid `{1, 3, 5, 6} × 2^s` NTT with
+  fused tile2048/4096 kernels, GPU Newton setup and external 15/18/21-bit
+  checkpoint conversion.  The old tool-local `ntt_backend.cuh` copies are
+  removed.
+- GPRPS: generalise the 2-kernel Montgomery fold to arbitrary bases in
+  `gprps_fast.cuh` (division-free shift path for `b = 2^k`, pre-split `uint4`
+  Barrett path otherwise) and add `mul_small_witness` so a 1-bit exponent step
+  needs no extra NTT.
+- GFPS: add `gfps_fast_ntt.cuh`, a split-prime 3/4-prime strict `[0, P)`
+  negacyclic NTT with fused outer twist, and replace the FP64 reciprocal with
+  integer 128/64 Granlund-Möller division.
+- CSSV: `fast44`/`2x32` Montgomery for `p <= 2^32`, a sliding `hd_term` cache
+  for `terms < 8`, and a default batch of 65536.
+- GHCWSV: ship the missing primesieve runtime, use `fast44`/`2x32` Montgomery,
+  batch 65536 and `term_budget=16M`.
+- GFPDIVSV: `fast44` when `p < 2^44 && b < 2^44`, remove the per-tile redundant
+  stream synchronisation, and verify GPU hits with eight threads.
+- GPRSV_N: compile-time template dispatch (`u32_mont` / `fast44` / `u64`) for
+  the BSGS kernel; GPRSV_K: `fast44`/`2x32` Montgomery.
+- Measured on RTX 4060 Laptop with the CPU idle: CSSV 23.27 s → 1.537 s;
+  GHCWSV 21.40 s → 4.884 s; GFPDIVSV 13.38 s → 8.58 s; GPRSV_N 4.30 s →
+  3.70 s; GPRSV_K 6.70 s → 6.30 s; CSPS 21.48 s → 8.64 s; GFPPS 7.52 s →
+  2.65 s; GHCWPS 20.56 s → 8.56 s; GFPS 81 → 52.5 µs/bit on the GFN-16 case;
+  GPRPS 156.0 s → 24.19 s for `b = 2, n = 1M`.
+- Correctness: per-tool self-tests and reference residues match the previous
+  binaries; Linux smoke tests pass for all ten tools; Windows and WSL2 builds
+  cover `sm_86`, `sm_89`, `sm_100` and `sm_120`.
+- GFNSV and GNCWSV are unchanged: neither showed a net gain, and the attempted
+  edits were reverted.  PRPS 1.2 was published separately as v2026.12.2.
+
 # 2026.12.2
 
 - PRPS 1.2 replaces the generic exponentiation path with an engine specialised

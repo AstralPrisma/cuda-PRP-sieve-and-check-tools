@@ -6,10 +6,9 @@
 #define NOMINMAX
 #endif
 #endif
-#include "ntt_backend.cuh"
+#include "fast_montgomery_core.cuh"
 #include "sha256.hpp"
 #include "ghcw_model.hpp"
-#include <cub/cub.cuh>
 #include <boost/multiprecision/cpp_int.hpp>
 #include <atomic>
 #include <chrono>
@@ -46,7 +45,8 @@
 void display_banner();
 namespace ghcwps {
 using boost::multiprecision::cpp_int;
-using gfpps_ntt::cuda_check;
+using fast_redc::ck;
+inline void cuda_check(cudaError_t e, const char* m) { fast_redc::ck(e, m); }
 constexpr char kVersion[]="1.2";
 #ifndef GHCWPS_RADIX_BITS
 #define GHCWPS_RADIX_BITS 15
@@ -66,278 +66,33 @@ BOOL WINAPI console_handler(DWORD kind) {
 }
 #endif
 
-template<class T> struct Device {
-    T* p=nullptr;
-    Device()=default;
-    Device(const Device&)=delete;
-    Device& operator=(const Device&)=delete;
-    ~Device(){ if(p) cudaFree(p); }
-    void allocate(size_t n) { if(p) throw std::runtime_error("duplicate allocation"); cuda_check(cudaMalloc(&p,n*sizeof(T)),"allocate"); }
-};
-
-struct CarryCompose {
-    __host__ __device__ uint32_t operator()(uint32_t a,uint32_t b) const {
-        // b after a: g_b | (p_b & g_a), p_b & p_a.
-        return (b&1u) | (((b>>1)&(a&1u))) | ((a&b)&2u);
-    }
-};
-__global__ void encode(const uint32_t* digits,uint32_t* r0,uint32_t* r1,
-                       int count,int len,uint32_t r20,uint32_t r21) {
-    int i=blockIdx.x*blockDim.x+threadIdx.x;
-    if(i<len) { uint32_t x=i<count?digits[i]:0;
-        r0[i]=gfpps_ntt::mul_mod_mont_2prime(x,r20,P0);
-        r1[i]=gfpps_ntt::mul_mod_mont_2prime(x,r21,P1); }
-}
-__global__ void crt_coeff(const uint32_t* r0,const uint32_t* r1,uint64_t* c,
-                          int len,int count,uint32_t scale,const uint32_t* add,int add_count) {
-    int i=blockIdx.x*blockDim.x+threadIdx.x;
-    if(i<count) c[i]=(i<len?gfpps_ntt::crt2_reconstruct_shoup(r0[i],r1[i])*scale:0)
-                        +(add && i<add_count?add[i]:0);
-}
-__global__ void relax(const uint64_t* in,uint64_t* out,int count) {
-    int i=blockIdx.x*blockDim.x+threadIdx.x;
-    if(i<count) out[i]=(in[i]&MASK)+(i?in[i-1]>>BITS:0);
-}
-__global__ void carry_maps(const uint64_t* c,uint32_t* maps,int count,uint32_t* error) {
-    int i=blockIdx.x*blockDim.x+threadIdx.x;
-    if(i<count) {
-        if(c[i]>=2*uint64_t(BASE)) atomicOr(error,1u);
-        maps[i]=uint32_t(c[i]>=BASE)|(uint32_t(c[i]==MASK)<<1);
-    }
-}
-__global__ void relax3_carry_maps(const uint64_t* in,uint64_t* out,
-                                 uint32_t* maps,int count,uint32_t* error) {
-    int i=blockIdx.x*blockDim.x+threadIdx.x;
-    if(i>=count) return;
-    // Evaluate exactly three synchronous relaxations from the original
-    // coefficients. Negative indices are zero, as at every baseline boundary.
-    // These four reads replace three separate array passes; no carry is
-    // truncated here. The arbitrary-length final carry still uses CUB scan.
-    const uint64_t x0=in[i];
-    const uint64_t x1=i>=1?in[i-1]:0;
-    const uint64_t x2=i>=2?in[i-2]:0;
-    const uint64_t x3=i>=3?in[i-3]:0;
-    const uint64_t y0=(x0&MASK)+(x1>>BITS);
-    const uint64_t y1=(x1&MASK)+(x2>>BITS);
-    const uint64_t y2=(x2&MASK)+(x3>>BITS);
-    const uint64_t z0=(y0&MASK)+(y1>>BITS);
-    const uint64_t z1=(y1&MASK)+(y2>>BITS);
-    const uint64_t value=(z0&MASK)+(z1>>BITS);
-    out[i]=value;
-    if(value>=2*uint64_t(BASE)) atomicOr(error,1u);
-    maps[i]=uint32_t(value>=BASE)|(uint32_t(value==MASK)<<1);
-}
-__global__ void finish_carry(const uint64_t* c,const uint32_t* prefix,uint32_t* out,
-                            int count,bool allow_discard,uint32_t* error) {
-    int i=blockIdx.x*blockDim.x+threadIdx.x;
-    if(i<count) out[i]=uint32_t(c[i]+(i?(prefix[i-1]&1u):0))&MASK;
-    if(i==count-1 && !allow_discard && (prefix[i]&1u)) atomicOr(error,2u);
-}
-__global__ void prepare_subtract(const uint32_t* sum,const uint32_t* modulus,
-                                uint32_t* maps,int m,uint32_t* error) {
-    int i=blockIdx.x*blockDim.x+threadIdx.x;
-    if(i<m && sum[i]) atomicOr(error,4u); // REDC numerator must be divisible by R.
-    if(i<=m) {
-        int64_t diff=int64_t(sum[m+i])-modulus[i];
-        maps[i]=uint32_t(diff<0)|(uint32_t(diff==0)<<1);
-    }
-}
-__global__ void finish_subtract(const uint32_t* sum,const uint32_t* modulus,
-                               const uint32_t* prefix,uint32_t* out,int m,uint32_t* error) {
-    int i=blockIdx.x*blockDim.x+threadIdx.x;
-    if(i<=m) {
-        uint32_t d=sum[m+i];
-        if(!(prefix[m]&1u)) {
-            int64_t v=int64_t(d)-modulus[i]-(i?(prefix[i-1]&1u):0);
-            d=uint32_t(v<0?v+BASE:v);
-        }
-        if(i<m) out[i]=d;
-        else if(d) atomicOr(error,8u);
-    }
-}
-
 std::vector<uint32_t> limbs(const cpp_int& x,size_t size) {
     if(x<0) throw std::runtime_error("negative radix export");
     std::vector<uint32_t> v;
-    export_bits(x,std::back_inserter(v),BITS,false);
+    if(x!=0) export_bits(x,std::back_inserter(v),BITS,false);
     while(!v.empty() && !v.back()) v.pop_back();
     if(v.size()>size) throw std::runtime_error("radix export overflow");
     v.resize(size,0); return v;
 }
 cpp_int from_limbs(const std::vector<uint32_t>& v) {
-    cpp_int x; import_bits(x,v.begin(),v.end(),BITS,false); return x;
-}
-cpp_int inverse_power2(const cpp_int& n,unsigned bits) {
-    cpp_int inv=1;
-    for(unsigned have=1;have<bits;) {
-        if(stop_requested.load(std::memory_order_relaxed)) throw std::runtime_error("interrupted during Montgomery setup");
-        unsigned next=std::min(2*have,bits);
-        cpp_int power=cpp_int(1)<<next, mask=power-1;
-        cpp_int product=((n&mask)*inv)&mask;
-        inv=(inv*((power+2-product)&mask))&mask;
-        have=next;
-    }
-    return inv;
+    cpp_int x=0; if(!v.empty()) import_bits(x,v.begin(),v.end(),BITS,false); return x;
 }
 
 class Montgomery {
-    int m_,len_,log_;
-    cpp_int n_,radix_power_;
-    cudaStream_t stream_=nullptr;
-    cudaGraph_t graphs_[2]{nullptr,nullptr};
-    cudaGraphExec_t exec_[2]{nullptr,nullptr};
-    uint32_t witness_,r20_,r21_,inv0_,inv1_;
-    std::vector<int> offsets_;
-    Device<uint32_t> work0_,work1_,nf0_,nf1_,if0_,if1_,fw0_,fw1_,iw0_,iw1_;
-    Device<uint32_t> state_,mod_,t_,q_,sum_,maps_,prefix_,error_;
-    Device<uint64_t> ca_,cb_;
-    Device<uint8_t> scan_temp_;
-    size_t scan_bytes_=0;
-    int blocks(int count) const { return (count+255)/256; }
-    void spectrum(const uint32_t* digits,uint32_t* a,uint32_t* b) {
-        encode<<<blocks(len_),256,0,stream_>>>(digits,a,b,m_,len_,r20_,r21_);
-        gfpps_ntt::ntt2_forward_dif_mont(a,b,log_,fw0_.p,fw1_.p,offsets_,stream_);
-    }
-    void convolution(const uint32_t* digits,const uint32_t* c0=nullptr,const uint32_t* c1=nullptr) {
-        spectrum(digits,work0_.p,work1_.p);
-        gfpps_ntt::ntt2_inverse_product_dit_mont(work0_.p,work1_.p,log_,iw0_.p,iw1_.p,offsets_,inv0_,inv1_,c0,c1,stream_);
-    }
-    void scan(int count) {
-        cuda_check(cub::DeviceScan::InclusiveScan(scan_temp_.p,scan_bytes_,maps_.p,prefix_.p,CarryCompose{},count,stream_),"carry scan");
-    }
-    void normalize(uint32_t* out,int count,bool discard=false) {
-        // M0<2^58 and B=2^15 imply M3<2B; finish the arbitrary-length
-        // carry chain with a prefix scan, not a finite dependency halo.
-#if GHCWPS_FUSED_RELAX
-        relax3_carry_maps<<<blocks(count),256,0,stream_>>>(ca_.p,cb_.p,maps_.p,count,error_.p);
-#else
-        relax<<<blocks(count),256,0,stream_>>>(ca_.p,cb_.p,count);
-        relax<<<blocks(count),256,0,stream_>>>(cb_.p,ca_.p,count);
-        relax<<<blocks(count),256,0,stream_>>>(ca_.p,cb_.p,count);
-        carry_maps<<<blocks(count),256,0,stream_>>>(cb_.p,maps_.p,count,error_.p);
-#endif
-        scan(count);
-        finish_carry<<<blocks(count),256,0,stream_>>>(cb_.p,prefix_.p,out,count,discard,error_.p);
-    }
-    void reduce() {
-        convolution(t_.p,if0_.p,if1_.p);
-        crt_coeff<<<blocks(m_),256,0,stream_>>>(work0_.p,work1_.p,ca_.p,len_,m_,1,nullptr,0);
-        normalize(q_.p,m_,true); // q=(T mod R)*(-N^-1) mod R.
-        convolution(q_.p,nf0_.p,nf1_.p);
-        const int count=2*m_+1;
-        crt_coeff<<<blocks(count),256,0,stream_>>>(work0_.p,work1_.p,ca_.p,len_,count,1,t_.p,2*m_);
-        normalize(sum_.p,count);
-        prepare_subtract<<<blocks(m_+1),256,0,stream_>>>(sum_.p,mod_.p,maps_.p,m_,error_.p);
-        scan(m_+1);
-        finish_subtract<<<blocks(m_+1),256,0,stream_>>>(sum_.p,mod_.p,prefix_.p,state_.p,m_,error_.p);
-    }
-    void iteration(uint32_t scale) {
-        convolution(state_.p);
-        crt_coeff<<<blocks(2*m_),256,0,stream_>>>(work0_.p,work1_.p,ca_.p,len_,2*m_,scale,nullptr,0);
-        normalize(t_.p,2*m_);
-        reduce();
-    }
-    void destroy_graphs() noexcept {
-        for(int i=0;i<2;++i) {
-            if(exec_[i]) cudaGraphExecDestroy(exec_[i]); exec_[i]=nullptr;
-            if(graphs_[i]) cudaGraphDestroy(graphs_[i]); graphs_[i]=nullptr;
-        }
-    }
+    fast_redc::FastMontgomeryEngine eng_;
 public:
-    Montgomery(const cpp_int& modulus,uint32_t witness,bool use_graphs,int block_cap)
-        : n_(modulus),witness_(witness) {
-        unsigned needed=boost::multiprecision::msb(n_*witness_)+1;
-        m_=int((needed+BITS-1)/BITS);
-        if(m_<1 || m_>int(MAX_LIMBS)) throw std::runtime_error("modulus exceeds supported limb/NTT limit");
-        radix_power_=cpp_int(1)<<(BITS*m_);
-        if(radix_power_<witness_*n_) throw std::runtime_error("Montgomery slack check failed");
-        cpp_int bound=cpp_int(witness_)*m_*MASK*MASK+BASE;
-        if(bound>=(cpp_int(1)<<58) || bound>=cpp_int(P0)*P1) throw std::runtime_error("CRT/carry coefficient bound exceeded");
-        log_=1; while((1<<log_)<2*m_) ++log_; len_=1<<log_;
-        if(log_>21) throw std::runtime_error("NTT length exceeds 2^21");
-        gfpps_ntt::block_cap=block_cap;
-        offsets_=gfpps_ntt::make_twiddle_offsets(log_);
-        r20_=gfpps_ntt::pow_mod_host(2,64,P0); r21_=gfpps_ntt::pow_mod_host(2,64,P1);
-        inv0_=gfpps_ntt::pow_mod_host(len_,P0-2,P0); inv1_=gfpps_ntt::pow_mod_host(len_,P1-2,P1);
-        size_t free_bytes=0,total_bytes=0;
-        cuda_check(cudaMemGetInfo(&free_bytes,&total_bytes),"query GPU memory");
-        if(uint64_t(len_)*96+32*1024*1024 > free_bytes) throw std::runtime_error("insufficient free GPU memory");
-        cuda_check(cudaStreamCreateWithFlags(&stream_,cudaStreamNonBlocking),"create stream");
-        try {
-            for(auto p:{&work0_,&work1_,&nf0_,&nf1_,&if0_,&if1_,&fw0_,&fw1_,&iw0_,&iw1_}) p->allocate(len_);
-            state_.allocate(m_); mod_.allocate(m_+1); t_.allocate(2*m_); q_.allocate(m_);
-            sum_.allocate(2*m_+1); maps_.allocate(2*m_+1); prefix_.allocate(2*m_+1);
-            ca_.allocate(2*m_+1); cb_.allocate(2*m_+1); error_.allocate(1);
-            cuda_check(cudaMemsetAsync(error_.p,0,sizeof(uint32_t),stream_),"clear status");
-            for(int count:{m_,m_+1,2*m_,2*m_+1}) {
-                size_t bytes=0;
-                cuda_check(cub::DeviceScan::InclusiveScan(nullptr,bytes,maps_.p,prefix_.p,CarryCompose{},count,stream_),"scan workspace query");
-                scan_bytes_=std::max(scan_bytes_,bytes);
-            }
-            scan_temp_.allocate(std::max(size_t(1),scan_bytes_));
-            for(int j=0;j<2;++j) for(int inverse=0;inverse<2;++inverse) {
-                uint32_t p=j?P1:P0;
-                auto table=gfpps_ntt::make_twiddle_table_host(log_,p,3,inverse!=0);
-                uint32_t rmod=uint32_t((uint64_t(1)<<32)%p);
-                for(auto& x:table) x=uint32_t(uint64_t(x)*rmod%p);
-                uint32_t* dest=inverse?(j?iw1_.p:iw0_.p):(j?fw1_.p:fw0_.p);
-                cuda_check(cudaMemcpyAsync(dest,table.data(),table.size()*4,cudaMemcpyHostToDevice,stream_),"copy roots");
-                cuda_check(cudaStreamSynchronize(stream_),"upload roots");
-            }
-            auto md=limbs(n_,m_+1);
-            cuda_check(cudaMemcpyAsync(mod_.p,md.data(),md.size()*4,cudaMemcpyHostToDevice,stream_),"upload modulus");
-            spectrum(mod_.p,nf0_.p,nf1_.p);
-            cpp_int inverse=inverse_power2(n_,BITS*m_);
-            cpp_int nprime=(radix_power_-inverse)&(radix_power_-1);
-            if(((n_*nprime+1)&(radix_power_-1))!=0) throw std::runtime_error("Montgomery inverse check failed");
-            auto ni=limbs(nprime,m_);
-            cuda_check(cudaMemcpyAsync(q_.p,ni.data(),ni.size()*4,cudaMemcpyHostToDevice,stream_),"upload inverse");
-            spectrum(q_.p,if0_.p,if1_.p);
-            set(limbs(radix_power_%n_,m_));
-            // Exercise kernels/CUB outside graph capture; reset the state after warmup.
-            iteration(1); check(); set(limbs(radix_power_%n_,m_));
-            if(use_graphs) for(int i=0;i<2;++i) {
-                cuda_check(cudaStreamBeginCapture(stream_,cudaStreamCaptureModeThreadLocal),"begin capture");
-                iteration(i?witness_:1);
-                cuda_check(cudaStreamEndCapture(stream_,&graphs_[i]),"end capture");
-                cuda_check(cudaGraphInstantiate(&exec_[i],graphs_[i],nullptr,nullptr,0),"instantiate graph");
-            }
-        } catch(...) { destroy_graphs(); if(stream_) cudaStreamDestroy(stream_); stream_=nullptr; throw; }
-        std::cout<<"montgomery: radix_bits="<<BITS<<", limbs="<<m_<<", ntt_length="<<len_
-                 <<", ntt_primes=2, products_per_bit=3, graphs="<<(use_graphs?"yes":"no")
-                 <<", ntt_blocks="<<block_cap<<", shared_tile="<<gfpps_ntt::kSharedNttTile
-                 <<", shared_threads="<<gfpps_ntt::kSharedNttThreads
-                 <<", split_shared="<<GFPPS_SPLIT_SHARED_PRIMES<<", split_global="<<GFPPS_SPLIT_GLOBAL_PRIMES
-                 <<", carry_normalize="<<(GHCWPS_FUSED_RELAX?"fused3+scan":"baseline3+scan")<<"\n";
-    }
-    ~Montgomery() { destroy_graphs(); if(stream_) cudaStreamDestroy(stream_); }
-    int size() const { return m_; }
-    const cpp_int& r() const { return radix_power_; }
+    Montgomery(const cpp_int& modulus,uint32_t witness,bool use_graphs,int /*block_cap*/)
+        : eng_(modulus, witness, use_graphs, BITS, &stop_requested) {}
+    int size() const { return eng_.size(); }
+    const cpp_int& r() const { return eng_.r(); }
     void set(const std::vector<uint32_t>& v) {
-        if(v.size()!=size_t(m_)) throw std::runtime_error("state limb count mismatch");
-        cuda_check(cudaMemcpyAsync(state_.p,v.data(),m_*4,cudaMemcpyHostToDevice,stream_),"upload state");
-        cuda_check(cudaStreamSynchronize(stream_),"upload state sync");
+        if(v.size()!=size_t(eng_.size())) throw std::runtime_error("state limb count mismatch");
+        eng_.set_canonical(from_limbs(v));
     }
-    void step(bool multiply) {
-        if(exec_[multiply?1:0]) cuda_check(cudaGraphLaunch(exec_[multiply?1:0],stream_),"launch step");
-        else iteration(multiply?witness_:1);
-    }
-    void check() {
-        cuda_check(cudaGetLastError(),"last launch");
-        uint32_t error=0;
-        cuda_check(cudaMemcpyAsync(&error,error_.p,4,cudaMemcpyDeviceToHost,stream_),"read arithmetic status");
-        cuda_check(cudaStreamSynchronize(stream_),"synchronize");
-        if(error) throw std::runtime_error("GPU arithmetic invariant failed, flags="+std::to_string(error));
-    }
-    std::vector<uint32_t> get() {
-        check(); std::vector<uint32_t> v(m_);
-        cuda_check(cudaMemcpy(v.data(),state_.p,m_*4,cudaMemcpyDeviceToHost),"read state"); return v;
-    }
-    cpp_int decode() {
-        cuda_check(cudaMemsetAsync(t_.p,0,2*m_*4,stream_),"decode clear");
-        cuda_check(cudaMemcpyAsync(t_.p,state_.p,m_*4,cudaMemcpyDeviceToDevice,stream_),"decode input");
-        reduce(); return from_limbs(get());
-    }
+    void step(bool multiply) { eng_.step(multiply); }
+    void check() { eng_.check(); }
+    std::vector<uint32_t> get() { return limbs(eng_.get_ext_mont(), size_t(eng_.size())); }
+    cpp_int decode() { return eng_.decode(); }
 };
 
 uint64_t number(const std::string& s) {

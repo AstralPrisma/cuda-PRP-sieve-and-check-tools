@@ -23,20 +23,84 @@ CSSV_HD inline u64 hd_high(u64 a,u64 b) {
  return u64((static_cast<unsigned __int128>(a)*b)>>64);
 #endif
 }
+#ifdef __CUDACC__
+
+__device__ __forceinline__ uint64_t fast_mont_mul_fast44(uint64_t a, uint64_t b, uint64_t mod, uint64_t ninv) {
+    const uint32_t a0 = static_cast<uint32_t>(a), a1 = static_cast<uint32_t>(a >> 32);
+    const uint32_t b0 = static_cast<uint32_t>(b), b1 = static_cast<uint32_t>(b >> 32);
+    const uint32_t n0 = static_cast<uint32_t>(mod), n1 = static_cast<uint32_t>(mod >> 32);
+    const uint32_t ni = static_cast<uint32_t>(ninv);
+    const uint64_t p00 = static_cast<uint64_t>(a0) * b0;
+    const uint64_t cross = (p00 >> 32) + static_cast<uint64_t>(a0) * b1 + static_cast<uint64_t>(a1) * b0;
+    const uint32_t t0 = static_cast<uint32_t>(p00);
+    uint32_t t1 = static_cast<uint32_t>(cross);
+    uint64_t t2 = (cross >> 32) + static_cast<uint64_t>(a1) * b1;
+    const uint32_t m0 = static_cast<uint32_t>(static_cast<uint64_t>(t0) * ni);
+    const uint64_t u0 = static_cast<uint64_t>(t0) + static_cast<uint64_t>(m0) * n0;
+    const uint64_t u1 = static_cast<uint64_t>(t1) + static_cast<uint64_t>(m0) * n1 + (u0 >> 32);
+    t1 = static_cast<uint32_t>(u1); t2 += (u1 >> 32);
+    const uint32_t m1 = static_cast<uint32_t>(static_cast<uint64_t>(t1) * ni);
+    const uint64_t v0 = static_cast<uint64_t>(t1) + static_cast<uint64_t>(m1) * n0;
+    uint64_t r = t2 + static_cast<uint64_t>(m1) * n1 + (v0 >> 32);
+    if (r >= mod) r -= mod;
+    return r;
+}
+__device__ __forceinline__ uint64_t fast_mont_mul_2x32(uint64_t a, uint64_t b, uint64_t mod, uint64_t ninv) {
+    const uint32_t a0 = static_cast<uint32_t>(a), a1 = static_cast<uint32_t>(a >> 32);
+    const uint32_t b0 = static_cast<uint32_t>(b), b1 = static_cast<uint32_t>(b >> 32);
+    const uint32_t n0 = static_cast<uint32_t>(mod), n1 = static_cast<uint32_t>(mod >> 32);
+    const uint32_t ni = static_cast<uint32_t>(ninv);
+    const uint64_t p00 = static_cast<uint64_t>(a0) * b0;
+    const uint64_t p01 = static_cast<uint64_t>(a0) * b1;
+    const uint64_t p10 = static_cast<uint64_t>(a1) * b0;
+    const uint64_t p11 = static_cast<uint64_t>(a1) * b1;
+    const uint32_t t0 = static_cast<uint32_t>(p00);
+    const uint64_t s1 = (p00 >> 32) + static_cast<uint32_t>(p01) + static_cast<uint32_t>(p10);
+    uint32_t t1 = static_cast<uint32_t>(s1);
+    const uint64_t s2 = (p01 >> 32) + (p10 >> 32) + static_cast<uint32_t>(p11) + (s1 >> 32);
+    uint32_t t2 = static_cast<uint32_t>(s2);
+    const uint64_t s3 = (p11 >> 32) + (s2 >> 32);
+    uint32_t t3 = static_cast<uint32_t>(s3);
+    uint32_t m = static_cast<uint32_t>(static_cast<uint64_t>(t0) * ni);
+    uint64_t u = static_cast<uint64_t>(t0) + static_cast<uint64_t>(m) * n0;
+    uint64_t carry = u >> 32;
+    u = static_cast<uint64_t>(t1) + static_cast<uint64_t>(m) * n1 + carry;
+    t1 = static_cast<uint32_t>(u); carry = u >> 32;
+    u = static_cast<uint64_t>(t2) + carry; t2 = static_cast<uint32_t>(u); carry = u >> 32;
+    u = static_cast<uint64_t>(t3) + carry; t3 = static_cast<uint32_t>(u);
+    m = static_cast<uint32_t>(static_cast<uint64_t>(t1) * ni);
+    u = static_cast<uint64_t>(t1) + static_cast<uint64_t>(m) * n0;
+    carry = u >> 32;
+    u = static_cast<uint64_t>(t2) + static_cast<uint64_t>(m) * n1 + carry;
+    t2 = static_cast<uint32_t>(u); carry = u >> 32;
+    u = static_cast<uint64_t>(t3) + carry; t3 = static_cast<uint32_t>(u);
+    uint64_t r = static_cast<uint64_t>(t2) | (static_cast<uint64_t>(t3) << 32);
+    if (r >= mod) r -= mod;
+    return r;
+}
+__device__ __forceinline__ uint64_t fast_mont_mul_auto(uint64_t a, uint64_t b, uint64_t mod, uint64_t ninv) {
+    if (mod < (1ULL << 44)) return fast_mont_mul_fast44(a, b, mod, ninv);
+    return fast_mont_mul_2x32(a, b, mod, ninv);
+}
+
+#endif
 CSSV_HD inline u64 hd_mul(u64 a,u64 b,const Mod& m) {
- if(m.p<=UINT32_MAX)return a*b%m.p;
- // a,b<p<2^62: REDC quotient <2*p<2^63, high-word sum cannot overflow.
+ if(m.p==2)return (a&b)&1ULL;
+#if defined(__CUDA_ARCH__)
+ return fast_mont_mul_auto(a,b,m.p,m.ninv);
+#else
  u64 lo=a*b,hi=hd_high(a,b),t=lo*m.ninv,mlo=t*m.p,mhi=hd_high(t,m.p);
  u64 out=hi+mhi+u64(lo+mlo<lo);return out>=m.p?out-m.p:out;
+#endif
 }
 inline Mod make_mod(u64 p) {
- if(p<=UINT32_MAX)return {p,0,0,1};
+ if(p==2)return {2,0,0,1};
  u64 inv=1;for(int i=0;i<6;++i)inv*=2-p*inv;
  u64 one=(u64(0)-p)%p,r2=one;for(int i=0;i<64;++i)r2=r2>=p-r2?r2-(p-r2):r2+r2;
  return {p,u64(0)-inv,r2,one};
 }
 CSSV_HD inline u64 hd_power(u64 a,u64 exp,const Mod& m) {
- a%=m.p;if(m.p>UINT32_MAX)a=hd_mul(a,m.r2,m);
+ a%=m.p;if(m.p>2)a=hd_mul(a,m.r2,m);
  u64 value=m.one;while(exp){if(exp&1)value=hd_mul(value,a,m);exp>>=1;if(exp)a=hd_mul(a,a,m);}return value;
 }
 CSSV_HD inline u64 hd_term(u64 a,const Mod& m) {return a%m.p?hd_power(a,(a+1)%(m.p-1),m):0;}
@@ -55,11 +119,31 @@ CSSV_HD inline void hd_match(const Config& c,const Entry& e,u64 product,const Mo
 }
 CSSV_HD inline void hd_scan(const Config& c,const Mod& m,const Entry* entries,u64 count,u64* factors) {
  if(m.p!=2&&c.terms>=m.p)return;
- if(c.reference||c.terms<8) {
+ if(c.reference) {
   for(u64 i=0;i<count;++i){u64 product=m.one;for(u64 j=0;j<c.terms;++j){product=hd_mul(product,hd_term(entries[i].x+c.step*j,m),m);if(!product)break;}hd_match(c,entries[i],product,m,factors);}return;
  }
- // Separate step=2 lanes. Sparse gaps choose rebuild rather than walking
- // large eliminated intervals; dense consecutive starts retain sliding speed.
+ if(c.terms<8) {
+  // Small-terms sliding cache: reuse overlapping hd_term() values across nearby x!
+  u64 cache_a[8], cache_v[8];
+  unsigned cache_n = 0;
+  for(u64 i=0;i<count;++i){
+   const u64 x0 = entries[i].x;
+   u64 next_a[8], next_v[8];
+   u64 product = m.one;
+   for(u64 j=0;j<c.terms;++j){
+    const u64 a = x0 + c.step * j;
+    u64 v = 0; bool hit = false;
+    for(unsigned k=0;k<cache_n;++k) if(cache_a[k]==a){ v=cache_v[k]; hit=true; break; }
+    if(!hit) v = hd_term(a, m);
+    next_a[j]=a; next_v[j]=v;
+    product = hd_mul(product, v, m);
+   }
+   for(u64 j=0;j<c.terms;++j){ cache_a[j]=next_a[j]; cache_v[j]=next_v[j]; }
+   cache_n = static_cast<unsigned>(c.terms);
+   if(product) hd_match(c, entries[i], product, m, factors);
+  }
+  return;
+ }
  for(unsigned lane=0;lane<c.step;++lane){
   bool initialized=false;u64 previous=0,product=m.one,zeros=0;
   for(u64 i=0;i<count;++i){const Entry& e=entries[i];if(e.x%c.step!=lane)continue;

@@ -53,7 +53,7 @@ __global__ void kernel(Config c,const Mod* primes,size_t n,const Entry* entries,
 struct Options {
  Config cfg;std::set<std::string> explicit_fields;std::string backend="auto",generator="auto",format="candidates";bool export_only=false;
  std::filesystem::path out,state,input,stopfile;bool resume=false;double checkpoint=60,progress=1;
- unsigned batch=1024,chunk=256,device=0;
+ unsigned batch=65536,chunk=256,device=0;
 };
 void help(){std::cout<<"Catena Siderum Siever 1.3 CPU/CUDA (p <= 2^62-1)\n"
  <<"New: CSSV --start X --end Y --terms M --step 1|2 --sign +|-|both --pmax 1e10 --out FILE\n"
@@ -132,7 +132,7 @@ int run(int argc,char** argv){if(argc==1){help();return 0;}if(argc==3&&std::stri
  std::cout<<"backend="<<(gpu?"CUDA":"CPU")<<", arithmetic=exact u32 / Montgomery62, compact="<<(c.reference?"no":"yes")<<"\nInitializing prime generator...\n";
  PrimeGenerator generator(s.frontier+1,c.pmax,o.generator,&stopped);std::cout<<"Prime generator: "<<generator.description()<<"\n";
  auto began=Clock::now(),last_save=began,last_report=began;u64 initial_frontier=s.frontier,last_frontier=s.frontier,primes_done=0,last_primes=0;
- unsigned next_batch=gpu?std::min(o.batch,1024u):std::min(o.batch,16u);u64 removed=0,minus_removed=0,plus_removed=0;
+ unsigned next_batch=gpu?std::min(o.batch,16384u):std::min(o.batch,16u);u64 removed=0,minus_removed=0,plus_removed=0;
  auto counts=[&](){removed=minus_removed=plus_removed=0;for(size_t i=0;i<s.factors.size();++i)if(s.factors[i]!=NONE){++removed;if((c.both&&i%2==0)||(!c.both&&c.sign==-1))++minus_removed;else ++plus_removed;}};
  auto report=[&](bool force){if(!force&&seconds(last_report)<o.progress)return;counts();double dt=seconds(last_report);std::cout<<std::fixed<<std::setprecision(3)<<"progress: p="<<s.frontier<<"/"<<c.pmax<<", primes="<<primes_done<<", p/sec="<<(primes_done-last_primes)/std::max(dt,1e-9)<<", removed="<<removed<<", remaining="<<s.factors.size()-removed-not_prime<<", minus_removed="<<minus_removed<<", plus_removed="<<plus_removed<<", active_starts="<<active.size()<<", elapsed_s="<<seconds(began)<<", eta_s=";
   if(s.frontier==c.pmax)std::cout<<0;else if(s.frontier>last_frontier)std::cout<<double(c.pmax-s.frontier)*dt/double(s.frontier-last_frontier);else std::cout<<"n/a";std::cout<<", batch="<<next_batch<<"\n";last_report=Clock::now();last_frontier=s.frontier;last_primes=primes_done;};

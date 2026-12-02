@@ -2004,17 +2004,67 @@ __device__ __forceinline__ uint64_t d_mont_ninv(uint64_t n) {
     return 0 - x;
 }
 
+
+__device__ __forceinline__ uint64_t fast_mont_mul_fast44(uint64_t a, uint64_t b, uint64_t mod, uint64_t ninv) {
+    const uint32_t a0 = static_cast<uint32_t>(a), a1 = static_cast<uint32_t>(a >> 32);
+    const uint32_t b0 = static_cast<uint32_t>(b), b1 = static_cast<uint32_t>(b >> 32);
+    const uint32_t n0 = static_cast<uint32_t>(mod), n1 = static_cast<uint32_t>(mod >> 32);
+    const uint32_t ni = static_cast<uint32_t>(ninv);
+    const uint64_t p00 = static_cast<uint64_t>(a0) * b0;
+    const uint64_t cross = (p00 >> 32) + static_cast<uint64_t>(a0) * b1 + static_cast<uint64_t>(a1) * b0;
+    const uint32_t t0 = static_cast<uint32_t>(p00);
+    uint32_t t1 = static_cast<uint32_t>(cross);
+    uint64_t t2 = (cross >> 32) + static_cast<uint64_t>(a1) * b1;
+    const uint32_t m0 = static_cast<uint32_t>(static_cast<uint64_t>(t0) * ni);
+    const uint64_t u0 = static_cast<uint64_t>(t0) + static_cast<uint64_t>(m0) * n0;
+    const uint64_t u1 = static_cast<uint64_t>(t1) + static_cast<uint64_t>(m0) * n1 + (u0 >> 32);
+    t1 = static_cast<uint32_t>(u1); t2 += (u1 >> 32);
+    const uint32_t m1 = static_cast<uint32_t>(static_cast<uint64_t>(t1) * ni);
+    const uint64_t v0 = static_cast<uint64_t>(t1) + static_cast<uint64_t>(m1) * n0;
+    uint64_t r = t2 + static_cast<uint64_t>(m1) * n1 + (v0 >> 32);
+    if (r >= mod) r -= mod;
+    return r;
+}
+__device__ __forceinline__ uint64_t fast_mont_mul_2x32(uint64_t a, uint64_t b, uint64_t mod, uint64_t ninv) {
+    const uint32_t a0 = static_cast<uint32_t>(a), a1 = static_cast<uint32_t>(a >> 32);
+    const uint32_t b0 = static_cast<uint32_t>(b), b1 = static_cast<uint32_t>(b >> 32);
+    const uint32_t n0 = static_cast<uint32_t>(mod), n1 = static_cast<uint32_t>(mod >> 32);
+    const uint32_t ni = static_cast<uint32_t>(ninv);
+    const uint64_t p00 = static_cast<uint64_t>(a0) * b0;
+    const uint64_t p01 = static_cast<uint64_t>(a0) * b1;
+    const uint64_t p10 = static_cast<uint64_t>(a1) * b0;
+    const uint64_t p11 = static_cast<uint64_t>(a1) * b1;
+    const uint32_t t0 = static_cast<uint32_t>(p00);
+    const uint64_t s1 = (p00 >> 32) + static_cast<uint32_t>(p01) + static_cast<uint32_t>(p10);
+    uint32_t t1 = static_cast<uint32_t>(s1);
+    const uint64_t s2 = (p01 >> 32) + (p10 >> 32) + static_cast<uint32_t>(p11) + (s1 >> 32);
+    uint32_t t2 = static_cast<uint32_t>(s2);
+    const uint64_t s3 = (p11 >> 32) + (s2 >> 32);
+    uint32_t t3 = static_cast<uint32_t>(s3);
+    uint32_t m = static_cast<uint32_t>(static_cast<uint64_t>(t0) * ni);
+    uint64_t u = static_cast<uint64_t>(t0) + static_cast<uint64_t>(m) * n0;
+    uint64_t carry = u >> 32;
+    u = static_cast<uint64_t>(t1) + static_cast<uint64_t>(m) * n1 + carry;
+    t1 = static_cast<uint32_t>(u); carry = u >> 32;
+    u = static_cast<uint64_t>(t2) + carry; t2 = static_cast<uint32_t>(u); carry = u >> 32;
+    u = static_cast<uint64_t>(t3) + carry; t3 = static_cast<uint32_t>(u);
+    m = static_cast<uint32_t>(static_cast<uint64_t>(t1) * ni);
+    u = static_cast<uint64_t>(t1) + static_cast<uint64_t>(m) * n0;
+    carry = u >> 32;
+    u = static_cast<uint64_t>(t2) + static_cast<uint64_t>(m) * n1 + carry;
+    t2 = static_cast<uint32_t>(u); carry = u >> 32;
+    u = static_cast<uint64_t>(t3) + carry; t3 = static_cast<uint32_t>(u);
+    uint64_t r = static_cast<uint64_t>(t2) | (static_cast<uint64_t>(t3) << 32);
+    if (r >= mod) r -= mod;
+    return r;
+}
+__device__ __forceinline__ uint64_t fast_mont_mul_auto(uint64_t a, uint64_t b, uint64_t mod, uint64_t ninv) {
+    if (mod < (1ULL << 44)) return fast_mont_mul_fast44(a, b, mod, ninv);
+    return fast_mont_mul_2x32(a, b, mod, ninv);
+}
+
 __device__ __forceinline__ uint64_t d_mont_mul(uint64_t a, uint64_t b, const Mont64& c) {
-    uint64_t lo = a * b;
-    uint64_t hi = __umul64hi(a, b);
-    uint64_t m = lo * c.ninv;
-    uint64_t mlo = m * c.mod;
-    uint64_t mhi = __umul64hi(m, c.mod);
-    uint64_t sumlo = lo + mlo;
-    uint64_t carry = (sumlo < lo);
-    uint64_t u = hi + mhi + carry;
-    if (u >= c.mod) u -= c.mod;
-    return u;
+    return fast_mont_mul_auto(a, b, c.mod, c.ninv);
 }
 
 __device__ __forceinline__ Mont64 d_make_mont(uint64_t p) {
@@ -2078,12 +2128,7 @@ __device__ __forceinline__ uint64_t d_inverse_base_large(uint32_t base, uint64_t
 // Product-only REDC: low(T + m*p) is zero, so its carry is exactly (lo != 0).
 // Keep the old helper for BN and small fallback paths to isolate this change.
 __device__ __forceinline__ uint64_t d_product_mont_mul(uint64_t a, uint64_t b, const Mont64& c) {
-    const uint64_t lo = a * b;
-    const uint64_t hi = __umul64hi(a, b);
-    const uint64_t m = lo * c.ninv;
-    uint64_t u = hi + __umul64hi(m, c.mod) + static_cast<uint64_t>(lo != 0);
-    if (u >= c.mod) u -= c.mod;
-    return u;
+    return fast_mont_mul_auto(a, b, c.mod, c.ninv);
 }
 
 // Input/output remain Montgomery encoded. No variable division or conversion.

@@ -21,6 +21,7 @@
 #include <fstream>
 #include <functional>
 #include <boost/multiprecision/cpp_int.hpp>
+#include "gprps_fast.cuh"
 #ifdef GPRPS_GMP_DIAGNOSTIC
 #include <gmpxx.h>
 #endif
@@ -2614,9 +2615,285 @@ void ntt2_inverse_product_dit_mont(uint32_t* r0, uint32_t* r1, int log_len,
     }
 }
 
+
+static bool run_gprps_fast_driver(uint64_t k, uint64_t b, uint64_t n, int c, int iterations,
+                                  bool multiply_mode, bool check_mode, uint64_t check_witness) {
+    if (std::getenv("GPRPS_FORCE_LEGACY") != nullptr) return false;
+    const CheckpointOptions& ck_cfg = checkpoint_options();
+    if (check_mode && (ck_cfg.configured || ck_cfg.resume || !ck_cfg.path.empty())) return false; // keep legacy ckpt 100% intact
+    if (check_mode && check_witness >= (1ull << 30)) return false;
+
+    gprps_fast::GeneralPlan plan;
+    if (!gprps_fast::select_general_plan(k, b, n, 0, plan)) return false;
+
+    const auto complete_started = std::chrono::steady_clock::now();
+    const cudaStream_t stream = cudaStreamPerThread;
+    gprps_fast::FastGeneralEngine eng;
+    eng.init(plan, c);
+    const bool use_graphs = (std::getenv("GPRPS_DISABLE_CUDA_GRAPHS") == nullptr);
+
+    if (!check_mode) {
+        // --bench-square / --bench-mul
+        const bool validate_small = (n <= 4000 && iterations <= 64);
+        std::vector<uint32_t> init_d(plan.active, 0), mul_d(plan.active, 0);
+        uint64_t st = 0x123456789abcdef1ull ^ k ^ (b << 17) ^ (n << 3);
+        for (int i = 0; i < plan.low; ++i) { st ^= st << 7; st ^= st >> 9; st ^= st << 8; init_d[i] = static_cast<uint32_t>(st % plan.radix); }
+        uint64_t mst = st ^ 0x9e3779b97f4a7c15ull;
+        for (int i = 0; i < plan.low; ++i) { mst ^= mst << 7; mst ^= mst >> 9; mst ^= mst << 8; mul_d[i] = static_cast<uint32_t>(mst % plan.radix); }
+
+        uint32_t *d_mul0 = nullptr, *d_mul1 = nullptr, *d_mdig = nullptr;
+        if (multiply_mode) {
+            d_mdig = eng.dmalloc<uint32_t>(plan.active);
+            d_mul0 = eng.dmalloc<uint32_t>(plan.len);
+            d_mul1 = eng.dmalloc<uint32_t>(plan.len);
+            fast_redc::ck(cudaMemcpyAsync(d_mdig, mul_d.data(), static_cast<size_t>(plan.active) * 4, cudaMemcpyHostToDevice, stream), "bm cp");
+            eng.ntt.cache<1>(d_mdig, d_mul0, d_mul1, plan.active, stream);
+        }
+        fast_redc::ck(cudaMemcpyAsync(eng.digits_u32, init_d.data(), static_cast<size_t>(plan.active) * 4, cudaMemcpyHostToDevice, stream), "bi cp");
+
+        cudaGraph_t bg = nullptr; cudaGraphExec_t be = nullptr;
+        const int chunk_sz = (use_graphs && iterations >= 16) ? std::min(iterations, 64) : 0;
+        if (chunk_sz > 0) {
+            fast_redc::ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "b cap");
+            for (int i = 0; i < chunk_sz; ++i) {
+                if (multiply_mode) eng.launch_mul_cached(d_mul0, d_mul1, stream);
+                else eng.launch_square(stream);
+            }
+            fast_redc::ck(cudaStreamEndCapture(stream, &bg), "b end");
+            fast_redc::ck(cudaGraphInstantiate(&be, bg, nullptr, nullptr, 0), "b inst");
+        }
+        if (!validate_small) {
+            if (be) fast_redc::ck(cudaGraphLaunch(be, stream), "b warm");
+            else for (int i = 0; i < 2; ++i) {
+                if (multiply_mode) eng.launch_mul_cached(d_mul0, d_mul1, stream);
+                else eng.launch_square(stream);
+            }
+            fast_redc::ck(cudaStreamSynchronize(stream), "b wsync");
+        }
+        cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+        fast_redc::ck(cudaEventCreate(&ev0), "ev0"); fast_redc::ck(cudaEventCreate(&ev1), "ev1");
+        fast_redc::ck(cudaEventRecord(ev0, stream), "r0");
+        int rem = iterations;
+        if (be) while (rem >= chunk_sz) { fast_redc::ck(cudaGraphLaunch(be, stream), "bl"); rem -= chunk_sz; }
+        while (rem-- > 0) {
+            if (multiply_mode) eng.launch_mul_cached(d_mul0, d_mul1, stream);
+            else eng.launch_square(stream);
+        }
+        fast_redc::ck(cudaEventRecord(ev1, stream), "r1");
+        fast_redc::ck(cudaEventSynchronize(ev1), "bsync");
+        float ms_el = 0.0f;
+        fast_redc::ck(cudaEventElapsedTime(&ms_el, ev0, ev1), "elap");
+        cudaEventDestroy(ev1); cudaEventDestroy(ev0);
+        if (be) cudaGraphExecDestroy(be);
+        if (bg) cudaGraphDestroy(bg);
+
+        if (validate_small) {
+            std::vector<uint32_t> got_d(plan.active);
+            fast_redc::ck(cudaMemcpy(got_d.data(), eng.digits_u32, static_cast<size_t>(plan.active) * 4, cudaMemcpyDeviceToHost), "v cp");
+            using boost::multiprecision::cpp_int;
+            cpp_int M = gprps_fast::fast_pow_u64(plan.radix, plan.low);
+            cpp_int N = cpp_int(plan.D) * M + c;
+            cpp_int M_inv = 0;
+            // Compute M_inv mod N via powm? No, M * (-c*D) == 1 (mod N) since D*M + c == N -> D*M == -c (mod N)!
+            // So M^-1 mod N == (-c * D) mod N!!
+            M_inv = (c == -1) ? cpp_int(plan.D) : (N - cpp_int(plan.D));
+            cpp_int x = gprps_fast::digits_to_cpp_int(init_d, plan.active, plan.radix, plan.is_pow2_radix, plan.g);
+            cpp_int y = gprps_fast::digits_to_cpp_int(mul_d, plan.active, plan.radix, plan.is_pow2_radix, plan.g);
+            for (int i = 0; i < iterations; ++i) {
+                x = multiply_mode ? (x * y * M_inv) % N : (x * x * M_inv) % N;
+            }
+            cpp_int got = gprps_fast::digits_to_cpp_int(got_d, plan.active, plan.radix, plan.is_pow2_radix, plan.g) % N;
+            if (got != x) throw std::runtime_error("fast general-base bench validation mismatch");
+        }
+        const double ms_per_sq = static_cast<double>(ms_el) / iterations;
+        const double exponent_bits = static_cast<double>(n) * std::log2(static_cast<double>(b)) + std::log2(static_cast<double>(k));
+        std::cout << "gprps-full-bench: operation=" << (multiply_mode ? "mul-cached" : "square")
+                  << ", k=" << k << ", b=" << b << ", n=" << n << ", c=" << c
+                  << ", g=" << plan.g << ", radix=" << plan.radix << ", fold_divisor=" << plan.D
+                  << ", radix_policy=fast-general-mont-fold, carry=block-warp-scan"
+                  << ", active_limbs=" << plan.active << ", ntt_length=" << plan.len
+                  << ", outer_m=" << plan.outer_m << ", tile=" << (1 << eng.ntt.tile_log)
+                  << ", iterations=" << iterations << ", div_scan=mont-fold"
+                  << ", total_ms_per_square=" << std::fixed << std::setprecision(6) << ms_per_sq
+                  << ", projected_seconds=" << std::setprecision(3) << ms_per_sq * exponent_bits / 1000.0
+                  << ", validation=" << (validate_small ? "PASS" : "not-requested") << "\n";
+        return true;
+    }
+
+    // ==================== --check MODE ====================
+    using boost::multiprecision::cpp_int;
+    const uint32_t w32 = static_cast<uint32_t>(check_witness);
+    cudaGraph_t g_sq = nullptr, g_sqw = nullptr, g_sq8 = nullptr, g_sq64 = nullptr;
+    cudaGraphExec_t e_sq = nullptr, e_sqw = nullptr, e_sq8 = nullptr, e_sq64 = nullptr;
+    auto destroy_g = [&]() {
+        if (e_sq64) cudaGraphExecDestroy(e_sq64); if (g_sq64) cudaGraphDestroy(g_sq64);
+        if (e_sq8)  cudaGraphExecDestroy(e_sq8);  if (g_sq8)  cudaGraphDestroy(g_sq8);
+        if (e_sqw)  cudaGraphExecDestroy(e_sqw);  if (g_sqw)  cudaGraphDestroy(g_sqw);
+        if (e_sq)   cudaGraphExecDestroy(e_sq);   if (g_sq)   cudaGraphDestroy(g_sq);
+    };
+    try {
+        if (use_graphs) {
+            fast_redc::ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "c sq");
+            eng.launch_square(stream);
+            fast_redc::ck(cudaStreamEndCapture(stream, &g_sq), "e sq");
+            fast_redc::ck(cudaGraphInstantiate(&e_sq, g_sq, nullptr, nullptr, 0), "i sq");
+
+            fast_redc::ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "c sqw");
+            eng.launch_square(stream);
+            eng.launch_mul_small(w32, stream);
+            fast_redc::ck(cudaStreamEndCapture(stream, &g_sqw), "e sqw");
+            fast_redc::ck(cudaGraphInstantiate(&e_sqw, g_sqw, nullptr, nullptr, 0), "i sqw");
+
+            fast_redc::ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "c sq8");
+            for (int i = 0; i < 8; ++i) eng.launch_square(stream);
+            fast_redc::ck(cudaStreamEndCapture(stream, &g_sq8), "e sq8");
+            fast_redc::ck(cudaGraphInstantiate(&e_sq8, g_sq8, nullptr, nullptr, 0), "i sq8");
+
+            fast_redc::ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "c sq64");
+            for (int i = 0; i < 64; ++i) eng.launch_square(stream);
+            fast_redc::ck(cudaStreamEndCapture(stream, &g_sq64), "e sq64");
+            fast_redc::ck(cudaGraphInstantiate(&e_sq64, g_sq64, nullptr, nullptr, 0), "i sq64");
+        }
+        auto do_sqs = [&](uint64_t cnt) {
+            if (e_sq64) while (cnt >= 64) { fast_redc::ck(cudaGraphLaunch(e_sq64, stream), "l64"); cnt -= 64; }
+            if (e_sq8)  while (cnt >= 8)  { fast_redc::ck(cudaGraphLaunch(e_sq8, stream), "l8");   cnt -= 8; }
+            while (cnt-- > 0) {
+                if (e_sq) fast_redc::ck(cudaGraphLaunch(e_sq, stream), "l1");
+                else eng.launch_square(stream);
+            }
+        };
+        auto do_sqw = [&]() {
+            if (e_sqw) fast_redc::ck(cudaGraphLaunch(e_sqw, stream), "lsw");
+            else { eng.launch_square(stream); eng.launch_mul_small(w32, stream); }
+        };
+
+        eng.upload_mont_one(stream);
+        const auto wall_started = std::chrono::steady_clock::now();
+        uint64_t total_bits = 0, sq_cnt = 0, mul_cnt = 0;
+        if (b == 2) {
+            // Smooth chain: compute witness^k via bits of k, then n squarings (if c == +1: exact a^(k*2^n);
+            // if c == -1: a^(k*2^n - 2) = a^(N-1) -> multiply by a^-2? No, standard binary on N-1 = k*2^n + c - 1!)
+            // Wait: for c == +1, N-1 = k*2^n! For c == -1, N-1 = k*2^n - 2 = (k*2^(n-1) - 1)*2!
+            // Actually binary with do_sqw/do_sqs on k*2^n + c - 1 is exact AND for c == -1 has trailing 1s ->
+            // EVEN BETTER: for b == 2, compute a^(k*2^n) via a^k + n squarings (1.00 sq/bit!), and if c == -1,
+            // notice a^(N-1) == 1 iff a^(k*2^n) == a^2 (mod N)!
+            // WAIT: GPRPS outputs `checksum` of a^(N-1) mod N! So for c == -1 we want exact a^(N-1) mod N!
+            // Check: if a^(k*2^n) = R, then a^(N-1) = R * a^(-2) mod N (computed on host in 0.01 ms via small modular inv!!).
+            int top_k = 63; while (top_k > 0 && ((k >> top_k) & 1ull) == 0) --top_k;
+            for (int bit = top_k; bit >= 0; --bit) {
+                if ((k >> bit) & 1ull) { do_sqw(); ++mul_cnt; }
+                else do_sqs(1);
+                ++sq_cnt;
+            }
+            const uint64_t report_step = std::max<uint64_t>(1, n / 20);
+            uint64_t done = 0;
+            total_bits = n + static_cast<uint64_t>(top_k) + 1;
+            while (done < n) {
+                if (g_check_stop_requested != 0) throw GprpsInterrupted("interrupted");
+                const uint64_t step = std::min<uint64_t>(report_step, n - done);
+                do_sqs(step);
+                done += step; sq_cnt += step;
+                fast_redc::ck(cudaStreamSynchronize(stream), "psync");
+            }
+        } else {
+            // General base b > 2: exact binary exponentiation on N - 1 = k * b^n + c - 1 using fast 6us mul_small!
+            cpp_int exp_n = cpp_int(k) * gprps_fast::fast_pow_u64(b, n) + c - 1;
+            total_bits = boost::multiprecision::msb(exp_n) + 1;
+            uint64_t done = 0, last_sync = 0;
+            while (done < total_bits) {
+                if (g_check_stop_requested != 0) throw GprpsInterrupted("interrupted");
+                const unsigned bit = static_cast<unsigned>(total_bits - 1 - done);
+                if (boost::multiprecision::bit_test(exp_n, bit)) {
+                    do_sqw(); ++sq_cnt; ++mul_cnt; ++done;
+                } else {
+                    uint64_t run = 1;
+                    while (done + run < total_bits && !boost::multiprecision::bit_test(exp_n, static_cast<unsigned>(total_bits - 1 - (done + run)))) ++run;
+                    do_sqs(run); sq_cnt += run; done += run;
+                }
+                if (done - last_sync >= 4096 || done == total_bits) {
+                    fast_redc::ck(cudaStreamSynchronize(stream), "gsync");
+                    last_sync = done;
+                }
+            }
+        }
+        std::vector<uint32_t> res_d;
+        eng.decode_to_host(res_d, stream);
+        int subs = gprps_fast::canonicalize_general(res_d, plan.low, plan.active, plan.radix, plan.D, c);
+        destroy_g();
+
+        // For b == 2 and c == -1: res_d holds a^(k*2^n) mod N; divide by w^2 mod N on host to get exact a^(N-1) mod N!
+        cpp_int final_res = 0;
+        uint64_t ck0 = 0, ck1 = 0;
+        bool is_one = false;
+        if (b == 2 && c == -1) {
+            cpp_int val = gprps_fast::digits_to_cpp_int(res_d, plan.active, plan.radix, true, plan.g);
+            cpp_int N = (cpp_int(k) << n) - 1;
+            cpp_int w2 = cpp_int(check_witness) * check_witness;
+            // Exact small division modulo N: divide by w twice using exact inverse of w mod N!
+            // Since gcd(w, N) == 1 (or if not, composite!), compute val / w^2 mod N via 2 linear steps!
+            for (int t = 0; t < 2; ++t) {
+                uint64_t nw = static_cast<uint64_t>(N % check_witness);
+                if (nw == 0) { val = 0; break; }
+                // Find s in [0, w-1] such that (val + s*N) % w == 0
+                uint64_t vw = static_cast<uint64_t>(val % check_witness);
+                if (vw != 0) {
+                    uint64_t inv_nw = 1;
+                    for (uint64_t u = 1; u < check_witness; ++u) if ((nw * u) % check_witness == 1) { inv_nw = u; break; }
+                    uint64_t s = ((check_witness - vw) * inv_nw) % check_witness;
+                    val += N * s;
+                }
+                val /= check_witness;
+            }
+            val %= N;
+            is_one = (val == 1);
+            ck0 = static_cast<uint64_t>(val % 1000000007ull);
+            ck1 = static_cast<uint64_t>(val % 1000000009ull);
+            final_res = std::move(val);
+        } else {
+            auto mod_d = [&](uint64_t m_val) {
+                uint64_t acc = 0;
+                for (int i = plan.active - 1; i >= 0; --i) {
+                    acc = static_cast<uint64_t>((boost::multiprecision::uint128_t(acc) * (plan.radix % m_val) + res_d[i]) % m_val);
+                }
+                return acc;
+            };
+            ck0 = mod_d(1000000007ull); ck1 = mod_d(1000000009ull);
+            is_one = (res_d[0] == 1u);
+            for (int i = 1; i < plan.active && is_one; ++i) if (res_d[i] != 0u) is_one = false;
+        }
+        const auto exp_fin = std::chrono::steady_clock::now();
+        const bool verify_cpp = cpp_int_verification_enabled();
+        double ver_s = 0.0;
+        if (verify_cpp) {
+            const auto vs = std::chrono::steady_clock::now();
+            cpp_int mod_n = cpp_int(k) * gprps_fast::fast_pow_u64(b, n) + c;
+            cpp_int ref = boost::multiprecision::powm(cpp_int(check_witness), mod_n - 1, mod_n);
+            ver_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - vs).count();
+            uint64_t r0 = static_cast<uint64_t>(ref % 1000000007ull);
+            uint64_t r1 = static_cast<uint64_t>(ref % 1000000009ull);
+            if ((ref == 1) != is_one || r0 != ck0 || r1 != ck1)
+                throw std::runtime_error("fast general-base check disagrees with cpp_int powm");
+            std::cout << "cpp-int-verification: PASS, elapsed_s=" << std::fixed << std::setprecision(3) << ver_s << "\n";
+        }
+        const auto fin = std::chrono::steady_clock::now();
+        std::cout << "gprps-check: N=" << k << "*" << b << "^" << n << (c == 1 ? "+1" : "-1")
+                  << ", witness=" << check_witness << ", exponent_bits=" << total_bits
+                  << ", squares=" << sq_cnt << ", cached_multiplies=" << mul_cnt
+                  << ", window_bits=1, engine=fast-general-mont-fold"
+                  << ", exponentiation_seconds=" << std::fixed << std::setprecision(3) << std::chrono::duration<double>(exp_fin - wall_started).count()
+                  << ", total_seconds=" << std::chrono::duration<double>(fin - complete_started).count()
+                  << ", host_canonical_subtractions=" << subs
+                  << ", checksum=" << ck0 << ":" << ck1
+                  << ", verification=" << (verify_cpp ? "cpp_int-PASS" : "not-requested")
+                  << ", result=" << (is_one ? "PRP" : "COMPOSITE") << "\n";
+        return true;
+    } catch (...) { destroy_g(); throw; }
+}
+
 void run_bench_gprps_full(uint64_t k, uint64_t b, uint64_t n, int c, int iterations,
                           bool multiply_mode = false, bool check_mode = false,
                           uint64_t check_witness = 2) {
+    if (run_gprps_fast_driver(k, b, n, c, iterations, multiply_mode, check_mode, check_witness)) return;
     const auto complete_started = std::chrono::steady_clock::now();
     const cudaStream_t stream = cudaStreamPerThread;
     if (k == 0 || b < 2) throw std::runtime_error("full path requires k >= 1 and b >= 2");

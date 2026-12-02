@@ -16,6 +16,7 @@
 #include <filesystem>
 #include <fstream>
 #include <boost/multiprecision/cpp_int.hpp>
+#include "gfps_fast_ntt.cuh"
 #include <iostream>
 #include <iomanip>
 #include <limits>
@@ -1157,76 +1158,60 @@ __device__ U128 d_divmod_u128_u64_bitwise(U128 a, uint64_t d,
     return q;
 }
 
-__device__ U128 d_divmod_u128_u64(U128 a, uint64_t d, double inv_d, uint64_t& rem) {
-    if (d <= 0xffffffffull) {
-        const uint32_t limbs[4] = {
-            static_cast<uint32_t>(a.lo),
-            static_cast<uint32_t>(a.lo >> 32),
-            static_cast<uint32_t>(a.hi),
-            static_cast<uint32_t>(a.hi >> 32),
-        };
-        uint32_t q[4] = {};
-        uint64_t r = 0;
-        for (int i = 3; i >= 0; --i) {
-            const uint64_t cur = (r << 32) | limbs[i];
-            q[i] = static_cast<uint32_t>(cur / d);
-            r = cur - static_cast<uint64_t>(q[i]) * d;
+__constant__ uint64_t g_gfps_div_d = 0;
+__constant__ uint64_t g_gfps_div_dn = 0;
+__constant__ uint64_t g_gfps_div_v = 0;
+__constant__ int g_gfps_div_s = 0;
+
+static void upload_gfps_fast_div(uint64_t d) {
+    if (d == 0 || d >= (1ull << 63)) return;
+    int s = 0;
+    uint64_t t = d;
+    while ((t & (1ull << 63)) == 0) { t <<= 1; ++s; }
+    const uint64_t dn = t;
+    const boost::multiprecision::cpp_int num = (boost::multiprecision::cpp_int(1) << 128) - 1;
+    const uint64_t v = ((num / dn) - (boost::multiprecision::cpp_int(1) << 64)).convert_to<uint64_t>();
+    cudaMemcpyToSymbol(g_gfps_div_d, &d, sizeof(d));
+    cudaMemcpyToSymbol(g_gfps_div_dn, &dn, sizeof(dn));
+    cudaMemcpyToSymbol(g_gfps_div_v, &v, sizeof(v));
+    cudaMemcpyToSymbol(g_gfps_div_s, &s, sizeof(s));
+}
+
+__device__ __forceinline__ void div2x1_gm(uint64_t u1, uint64_t u0, uint64_t dn, uint64_t v,
+                                          uint64_t& q_out, uint64_t& r_out) {
+    const uint64_t q0 = u1 * v;
+    const uint64_t q1 = __umul64hi(u1, v);
+    const uint64_t s0 = q0 + u0;
+    uint64_t s1 = q1 + u1 + static_cast<uint64_t>(s0 < q0);
+    const uint64_t p_lo = s1 * dn;
+    const uint64_t p_hi = __umul64hi(s1, dn);
+    uint64_t r_lo = u0 - p_lo;
+    uint64_t r_hi = u1 - p_hi - static_cast<uint64_t>(u0 < p_lo);
+    if (r_hi != 0 || r_lo >= dn) {
+        ++s1;
+        const uint64_t nb = static_cast<uint64_t>(r_lo < dn);
+        r_lo -= dn; r_hi -= nb;
+        if (r_hi != 0 || r_lo >= dn) {
+            ++s1; r_lo -= dn;
         }
-        rem = r;
-        return U128{
-            (static_cast<uint64_t>(q[1]) << 32) | q[0],
-            (static_cast<uint64_t>(q[3]) << 32) | q[2],
-        };
     }
+    q_out = s1; r_out = r_lo;
+}
 
-    if (d <= (1ull << 53)) {
-        const uint32_t limbs[4] = {
-            static_cast<uint32_t>(a.lo),
-            static_cast<uint32_t>(a.lo >> 32),
-            static_cast<uint32_t>(a.hi),
-            static_cast<uint32_t>(a.hi >> 32),
-        };
-        uint32_t q[4] = {};
-        // Here d > UINT32_MAX: the top numerator limb is strictly below d.
-        // Its quotient digit is exactly zero; seed the remainder directly.
-        uint64_t r = limbs[3];
-        for (int i = 2; i >= 0; --i) {
-            const U128 cur{(r << 32) | limbs[i], r >> 32};
-#if GFPS_USE_RECIPROCAL_DIV
-            uint64_t qi = static_cast<uint64_t>(
-                ((static_cast<double>(r) * 4294967296.0) +
-                 static_cast<double>(limbs[i])) * inv_d);
-#else
-            uint64_t qi = static_cast<uint64_t>(
-                ((static_cast<double>(r) * 4294967296.0) +
-                 static_cast<double>(limbs[i])) / static_cast<double>(d));
-#endif
-            if (qi > 0xffffffffull) qi = 0xffffffffull;
-
-            U128 prod = d_mul64_u128(d, static_cast<uint32_t>(qi));
-            while (d_cmp_u128(prod, cur) > 0) {
-                --qi;
-                prod = d_sub_u128(prod, d_from_u64(d));
-            }
-            U128 rem_u = d_sub_u128(cur, prod);
-            while (d_cmp_u128(rem_u, d_from_u64(d)) >= 0 &&
-                   qi < 0xffffffffull) {
-                rem_u = d_sub_u128(rem_u, d_from_u64(d));
-                ++qi;
-            }
-            if (rem_u.hi != 0 || rem_u.lo >= d) {
-                return d_divmod_u128_u64_bitwise(a, d, rem);
-            }
-            q[i] = static_cast<uint32_t>(qi);
-            r = rem_u.lo;
-        }
-        rem = r;
-        return U128{
-            (static_cast<uint64_t>(q[1]) << 32) | q[0],
-            (static_cast<uint64_t>(q[3]) << 32) | q[2],
-        };
+__device__ __forceinline__ U128 d_divmod_u128_u64(U128 a, uint64_t d, double inv_d, uint64_t& rem) {
+    if (d == g_gfps_div_d) {
+        const int s = g_gfps_div_s;
+        const uint64_t dn = g_gfps_div_dn;
+        const uint64_t v = g_gfps_div_v;
+        const uint64_t u2 = s ? (a.hi >> (64 - s)) : 0ull;
+        const uint64_t u1 = (a.hi << s) | (s ? (a.lo >> (64 - s)) : 0ull);
+        const uint64_t u0 = a.lo << s;
+        uint64_t qhi = 0, r1 = 0, qlo = 0, r0 = 0;
+        div2x1_gm(u2, u1, dn, v, qhi, r1);
+        div2x1_gm(r1, u0, dn, v, qlo, r0);
+        rem = r0 >> s;
+        return U128{qlo, qhi};
     }
-
     return d_divmod_u128_u64_bitwise(a, d, rem);
 }
 
@@ -1264,29 +1249,49 @@ __device__ uint32_t d_sub_mod_u32(uint32_t a, uint32_t b, uint32_t p) {
     return a >= b ? a - b : a + p - b;
 }
 
-__device__ uint32_t d_i64_to_mod(int64_t v, uint32_t p) {
-    int64_t r = v % static_cast<int64_t>(p);
-    if (r < 0) r += p;
-    return static_cast<uint32_t>(r);
+__device__ __forceinline__ uint32_t d_i64_to_mod(int64_t v, uint32_t p) {
+    const bool neg = (v < 0);
+    const uint64_t mag = neg ? (static_cast<uint64_t>(-(v + 1)) + 1ull) : static_cast<uint64_t>(v);
+    uint64_t recip = 0;
+    if (p == 998244353u)       recip = 18479187002ull;
+    else if (p == 1004535809u) recip = 18363450967ull;
+    else if (p == 469762049u)  recip = 39268272336ull;
+    else if (p == 1224736769u) recip = 15061803107ull;
+    else {
+        int64_t r = v % static_cast<int64_t>(p);
+        if (r < 0) r += p;
+        return static_cast<uint32_t>(r);
+    }
+    const uint64_t q = __umul64hi(mag, recip);
+    uint64_t r = mag - q * static_cast<uint64_t>(p);
+    if (r >= p) r -= p;
+    if (r >= p) r -= p;
+    uint32_t ru = static_cast<uint32_t>(r);
+    return (neg && ru != 0u) ? (p - ru) : ru;
 }
 
+__device__ __forceinline__ uint32_t d_shoup32(uint32_t a, uint32_t w, uint32_t ws, uint32_t p) {
+    uint32_t r = a * w - __umulhi(a, ws) * p;
+    return (r >= p) ? (r - p) : r;
+}
+__device__ __forceinline__ uint32_t d_red32(uint32_t a, uint32_t p) {
+    if (a >= 2u * p) a -= 2u * p;
+    if (a >= p) a -= p;
+    return a;
+}
 __device__ S128 d_crt3_signed(uint32_t r0, uint32_t r1, uint32_t r2) {
-    constexpr uint64_t p0 = 998244353ull;
-    constexpr uint64_t p1 = 1004535809ull;
-    constexpr uint64_t p2 = 469762049ull;
-    constexpr uint64_t inv_p0_p1 = 669690699ull;
-    constexpr uint64_t inv_p01_p2 = 354521948ull;
+    constexpr uint32_t p0 = 998244353u, p1 = 1004535809u, p2 = 469762049u;
     constexpr uint64_t p01 = 1002772198720536577ull;
     constexpr U128 mod = U128{1943602308845666305ull, 25536448ull};
     constexpr U128 half = U128{971801154422833152ull, 12768224ull};
-
-    uint64_t t1 = (r1 + p1 - (r0 % p1)) % p1;
-    t1 = (t1 * inv_p0_p1) % p1;
-
-    uint64_t x_mod_p2 = (r0 + (p0 % p2) * (t1 % p2)) % p2;
-    uint64_t t2 = (r2 + p2 - x_mod_p2) % p2;
-    t2 = (t2 * inv_p01_p2) % p2;
-
+    const uint32_t d1 = (r1 >= r0) ? (r1 - r0) : (r1 + p1 - r0);
+    const uint32_t t1 = d_shoup32(d1, 669690699u, 2863312213u, p1);
+    const uint32_t r0_p2 = d_red32(r0, p2);
+    const uint32_t t1_p2 = d_red32(t1, p2);
+    uint32_t x_p2 = r0_p2 + d_shoup32(t1_p2, 58720255u, 536870901u, p2);
+    if (x_p2 >= p2) x_p2 -= p2;
+    const uint32_t d2 = (r2 >= x_p2) ? (r2 - x_p2) : (r2 + p2 - x_p2);
+    const uint32_t t2 = d_shoup32(d2, 354521948u, 3241343517u, p2);
     U128 x = d_from_u64(r0);
     x = d_add_u128(x, d_mul64_u128(p0, t1));
     x = d_add_u128(x, d_mul64_u128(p01, t2));
@@ -1295,36 +1300,29 @@ __device__ S128 d_crt3_signed(uint32_t r0, uint32_t r1, uint32_t r2) {
 }
 
 __device__ S128 d_crt4_signed(uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3) {
-    constexpr uint64_t p0 = 998244353ull;
-    constexpr uint64_t p1 = 1004535809ull;
-    constexpr uint64_t p2 = 469762049ull;
-    constexpr uint64_t p3 = 1224736769ull;
-    constexpr uint64_t inv_p0_p1 = 669690699ull;
-    constexpr uint64_t inv_p01_p2 = 354521948ull;
-    constexpr uint64_t p01_mod_p3 = 378708305ull;
-    constexpr uint64_t inv_p012_p3 = 125636969ull;
+    constexpr uint32_t p0 = 998244353u, p1 = 1004535809u, p2 = 469762049u, p3 = 1224736769u;
     constexpr uint64_t p01 = 1002772198720536577ull;
     constexpr U128 p012 = U128{1943602308845666305ull, 25536448ull};
     constexpr U128 mod = U128{4971815662639906817ull, 31275426944298320ull};
     constexpr U128 half = U128{2485907831319953408ull, 15637713472149160ull};
-
-    uint64_t t1 = (r1 + p1 - (r0 % p1)) % p1;
-    t1 = (t1 * inv_p0_p1) % p1;
-
-    uint64_t x_mod_p2 = (r0 + (p0 % p2) * (t1 % p2)) % p2;
-    uint64_t t2 = (r2 + p2 - x_mod_p2) % p2;
-    t2 = (t2 * inv_p01_p2) % p2;
-
-    uint64_t x_mod_p3 = r0 % p3;
-    x_mod_p3 = (x_mod_p3 + (p0 % p3) * (t1 % p3)) % p3;
-    x_mod_p3 = (x_mod_p3 + p01_mod_p3 * (t2 % p3)) % p3;
-    uint64_t t3 = (r3 + p3 - x_mod_p3) % p3;
-    t3 = (t3 * inv_p012_p3) % p3;
-
+    const uint32_t d1 = (r1 >= r0) ? (r1 - r0) : (r1 + p1 - r0);
+    const uint32_t t1 = d_shoup32(d1, 669690699u, 2863312213u, p1);
+    const uint32_t r0_p2 = d_red32(r0, p2);
+    const uint32_t t1_p2 = d_red32(t1, p2);
+    uint32_t x_p2 = r0_p2 + d_shoup32(t1_p2, 58720255u, 536870901u, p2);
+    if (x_p2 >= p2) x_p2 -= p2;
+    const uint32_t d2 = (r2 >= x_p2) ? (r2 - x_p2) : (r2 + p2 - x_p2);
+    const uint32_t t2 = d_shoup32(d2, 354521948u, 3241343517u, p2);
+    uint32_t x_p3 = r0 + d_shoup32(t1, p0, 3500692522u, p3);
+    if (x_p3 >= p3) x_p3 -= p3;
+    x_p3 += d_shoup32(t2, 378708305u, 1328072958u, p3);
+    if (x_p3 >= p3) x_p3 -= p3;
+    const uint32_t d3 = (r3 >= x_p3) ? (r3 - x_p3) : (r3 + p3 - x_p3);
+    const uint32_t t3 = d_shoup32(d3, 125636969u, 440589918u, p3);
     U128 x = d_from_u64(r0);
     x = d_add_u128(x, d_mul64_u128(p0, t1));
     x = d_add_u128(x, d_mul64_u128(p01, t2));
-    x = d_add_u128(x, d_mul_u128_u32(p012, static_cast<uint32_t>(t3)));
+    x = d_add_u128(x, d_mul_u128_u32(p012, t3));
     if (d_cmp_u128(x, half) > 0) return S128{true, d_sub_u128(mod, x)};
     return S128{false, x};
 }
@@ -2655,6 +2653,11 @@ public:
                           << ", fast_carry_passes=" << _fast_carry_passes
                           << ", exact adaptive replay on carry failure\n";
             }
+            upload_gfps_fast_div(_base);
+            if (_negacyclic && _dif && _fused_tile && _square_log_len >= 11 &&
+                std::getenv("GFPS_DISABLE_FAST_NTT") == nullptr) {
+                _fast_ntt.init(_square_log_len, _mod_count);
+            }
             _graphs_enabled = GFPS_USE_CUDA_GRAPHS != 0 &&
                               std::getenv("GFPS_DISABLE_CUDA_GRAPHS") == nullptr;
             if (_graphs_enabled) {
@@ -2910,6 +2913,7 @@ private:
             cudaFreeHost(_h_changed);
             _h_changed = nullptr;
         }
+        _fast_ntt.release();
         cudaFree(_d_status); _d_status = nullptr;
         cudaFree(_d_neg_rev); _d_neg_rev = nullptr;
         cudaFree(_d_twist); _d_twist = nullptr;
@@ -2949,6 +2953,13 @@ private:
     }
 
     void launch_square3_prefix(uint32_t scale, bool speculative = false) {
+        if (_fast_ntt.enabled) {
+            _fast_ntt.launch_negacyclic_square(_d_r[0], _d_r[1], _d_r[2], nullptr, _stream);
+            if (speculative && _fused_carry) { launch_fused_carry(scale); return; }
+            launch_normalize3_relaxed_prefix(_d_r[0], _d_r[1], _d_r[2], _m, _base, _inv_base, scale,
+                _d_coeff, _d_digits, _d_carry_in, _d_carry_out, _d_changed, _stream);
+            return;
+        }
         const int threads = 256;
         const int blocks = (_square_len + threads - 1) / threads;
         if (_negacyclic) launch_twist(false);
@@ -2981,6 +2992,13 @@ private:
     }
 
     void launch_square4_prefix(uint32_t scale, bool speculative = false) {
+        if (_fast_ntt.enabled) {
+            _fast_ntt.launch_negacyclic_square(_d_r[0], _d_r[1], _d_r[2], _d_r[3], _stream);
+            if (speculative && _fused_carry) { launch_fused_carry(scale); return; }
+            launch_normalize4_relaxed_prefix(_d_r[0], _d_r[1], _d_r[2], _d_r[3], _m, _base, _inv_base, scale,
+                _d_coeff, _d_digits, _d_carry_in, _d_carry_out, _d_changed, _stream);
+            return;
+        }
         const int threads = 256;
         const int blocks = (_square_len + threads - 1) / threads;
         if (_negacyclic) launch_twist(false);
@@ -3216,6 +3234,7 @@ private:
     int* _d_batch_failed = nullptr;
     std::vector<unsigned char> _pending_dups;
     cudaStream_t _stream = nullptr;
+    gfps_fast::FastNegacyclicNtt _fast_ntt;
     bool _graphs_enabled = false;
     cudaGraph_t _square_graph[2] = {};
     cudaGraphExec_t _square_graph_exec[2] = {};

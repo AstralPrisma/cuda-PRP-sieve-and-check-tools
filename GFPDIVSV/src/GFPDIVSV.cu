@@ -253,7 +253,25 @@ void verify_gpu_hits(const State& s,const Integer& a,const std::vector<Hit>& hit
  if(checked.size()>=16){
   std::vector<uint64_t> moduli;moduli.reserve(checked.size());
   for(auto [p,value]:checked)moduli.push_back(p);
-  auto values=remainders(a,moduli);size_t i=0;
+  std::vector<uint64_t> values(moduli.size(), 0);
+  const size_t nthr = (moduli.size() >= 64) ? std::min<size_t>(8, std::max<size_t>(1, std::thread::hardware_concurrency())) : 1;
+  if(nthr > 1){
+   std::vector<std::thread> pool;
+   const size_t step = (moduli.size() + nthr - 1) / nthr;
+   for(size_t t = 0; t < nthr; ++t){
+    size_t lo = t * step, hi = std::min(moduli.size(), lo + step);
+    if(lo >= hi) break;
+    pool.emplace_back([&, lo, hi](){
+     std::vector<uint64_t> sub(moduli.begin() + lo, moduli.begin() + hi);
+     auto res = remainders(a, sub);
+     for(size_t k = 0; k < res.size(); ++k) values[lo + k] = res[k];
+    });
+   }
+   for(auto& th : pool) th.join();
+  } else {
+   values = remainders(a, moduli);
+  }
+  size_t i=0;
   for(auto& row:checked)row.second=values[i++];
  }else for(auto& row:checked){Integer residue=a%row.first;row.second=residue.convert_to<uint64_t>();}
  for(auto h:hits){

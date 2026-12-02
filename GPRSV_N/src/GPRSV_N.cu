@@ -2367,6 +2367,60 @@ __device__ __forceinline__ void d_clear_candidate(
 // match can never remove a candidate.  Duplicate baby values (small
 // multiplicative order) are chained through next[], so every j stays
 // reachable.  The 32-bit layout halves shared memory versus 64-bit entries.
+
+template<int Mode>
+__device__ __forceinline__ uint64_t d_prod_mul_m(uint64_t a, uint64_t b, const Mont64& c) {
+    if constexpr (Mode == 0) {
+        // Pure 32-bit Montgomery for odd p < 2^31 (hi + mp_hi + 1 < 2*p < 2^32, ZERO overflow!)
+        // Note: Mont64 uses R = 2^64, so Mont32 needs R32 = 2^32 -> wait: keeping R = 2^64 via fast44 with a1=b1=n1=0!
+        // With a, b, mod < 2^32: a1 == b1 == n1 == 0! TWO 32-bit REDC steps collapse to:
+        const uint32_t p = static_cast<uint32_t>(c.mod);
+        const uint32_t ni = static_cast<uint32_t>(c.ninv);
+        const uint32_t a0 = static_cast<uint32_t>(a), b0 = static_cast<uint32_t>(b);
+        const uint32_t lo = a0 * b0, hi = __umulhi(a0, b0);
+        const uint32_t m0 = lo * ni;
+        uint32_t u = hi + __umulhi(m0, p) + static_cast<uint32_t>(lo != 0u);
+        if (u >= p) u -= p;
+        // Second 32-bit REDC (since R = 2^64 = (2^32)^2): REDC32(u) = (u + (u*ni)*p) >> 32!
+        const uint32_t m1 = u * ni;
+        uint32_t r = __umulhi(m1, p) + static_cast<uint32_t>(u != 0u);
+        if (r >= p) r -= p;
+        return static_cast<uint64_t>(r);
+    } else if constexpr (Mode == 1) {
+        const uint32_t a0 = static_cast<uint32_t>(a), a1 = static_cast<uint32_t>(a >> 32);
+        const uint32_t b0 = static_cast<uint32_t>(b), b1 = static_cast<uint32_t>(b >> 32);
+        const uint32_t n0 = static_cast<uint32_t>(c.mod), n1 = static_cast<uint32_t>(c.mod >> 32);
+        const uint32_t ni = static_cast<uint32_t>(c.ninv);
+        const uint64_t p00 = static_cast<uint64_t>(a0) * b0;
+        const uint64_t cross = (p00 >> 32) + static_cast<uint64_t>(a0) * b1 + static_cast<uint64_t>(a1) * b0;
+        const uint32_t t0 = static_cast<uint32_t>(p00);
+        uint32_t t1 = static_cast<uint32_t>(cross);
+        uint64_t t2 = (cross >> 32) + static_cast<uint64_t>(a1) * b1;
+        const uint32_t m0 = static_cast<uint32_t>(static_cast<uint64_t>(t0) * ni);
+        const uint64_t u0 = static_cast<uint64_t>(t0) + static_cast<uint64_t>(m0) * n0;
+        const uint64_t u1 = static_cast<uint64_t>(t1) + static_cast<uint64_t>(m0) * n1 + (u0 >> 32);
+        t1 = static_cast<uint32_t>(u1); t2 += (u1 >> 32);
+        const uint32_t m1 = static_cast<uint32_t>(static_cast<uint64_t>(t1) * ni);
+        const uint64_t v0 = static_cast<uint64_t>(t1) + static_cast<uint64_t>(m1) * n0;
+        uint64_t r = t2 + static_cast<uint64_t>(m1) * n1 + (v0 >> 32);
+        return r >= c.mod ? r - c.mod : r;
+    } else {
+        const uint64_t lo = a * b, hi = __umul64hi(a, b), m = lo * c.ninv;
+        uint64_t u = hi + __umul64hi(m, c.mod) + static_cast<uint64_t>(lo != 0);
+        return u >= c.mod ? u - c.mod : u;
+    }
+}
+template<int Mode>
+__device__ __forceinline__ uint64_t d_pow_mont_m(uint64_t x, uint64_t e, const Mont64& c) {
+    uint64_t r = c.rmod;
+    while (e) {
+        if (e & 1ULL) r = d_prod_mul_m<Mode>(r, x, c);
+        e >>= 1;
+        if (e) x = d_prod_mul_m<Mode>(x, x, c);
+    }
+    return r;
+}
+template<int Mode>
 __global__ void gprn_bsgs_kernel(
     const uint64_t* __restrict__ primes, uint64_t prime_count, GprnArgs a) {
     extern __shared__ uint32_t smem[];
@@ -2391,14 +2445,14 @@ __global__ void gprn_bsgs_kernel(
         const uint64_t base_m = d_to_mont(a.base, mc);
         uint64_t f = 0, g0 = 0;
         if (lane == 0) {
-            const uint64_t bm = d_pow_mont_encoded(base_m, m, mc);          // b^m
+            const uint64_t bm = d_pow_mont_m<Mode>(base_m, m, mc);          // b^m
             const uint64_t km = d_to_mont(a.k % p, mc);
-            const uint64_t inv = d_pow_mont_encoded(
-                d_product_mont_mul(bm, km, mc), p - 2, mc);                 // 1/(b^m*k)
-            f = d_product_mont_mul(inv, km, mc);                            // b^-m
-            const uint64_t c = d_product_mont_mul(inv, bm, mc);             // k^-1
-            const uint64_t fq = (a.q == 0) ? mc.rmod : d_pow_mont_encoded(f, a.q, mc);
-            g0 = d_product_mont_mul(c, fq, mc);                             // k^-1 * b^-base_n
+            const uint64_t inv = d_pow_mont_m<Mode>(
+                d_prod_mul_m<Mode>(bm, km, mc), p - 2, mc);                 // 1/(b^m*k)
+            f = d_prod_mul_m<Mode>(inv, km, mc);                            // b^-m
+            const uint64_t c = d_prod_mul_m<Mode>(inv, bm, mc);             // k^-1
+            const uint64_t fq = (a.q == 0) ? mc.rmod : d_pow_mont_m<Mode>(f, a.q, mc);
+            g0 = d_prod_mul_m<Mode>(c, fq, mc);                             // k^-1 * b^-base_n
         }
         f = __shfl_sync(0xffffffffU, f, 0);
         g0 = __shfl_sync(0xffffffffU, g0, 0);
@@ -2406,8 +2460,8 @@ __global__ void gprn_bsgs_kernel(
         for (uint32_t s = lane; s < 2 * m; s += 32) tab[s] = TAB_EMPTY32;
         __syncwarp();
 
-        const uint64_t step32 = d_pow_mont_encoded(base_m, 32, mc);         // b^32
-        uint64_t v = d_pow_mont_encoded(base_m, lane, mc);                  // b^lane
+        const uint64_t step32 = d_pow_mont_m<Mode>(base_m, 32, mc);         // b^32
+        uint64_t v = d_pow_mont_m<Mode>(base_m, lane, mc);                  // b^lane
         for (uint32_t j = lane; j < m; j += 32) {
             const uint32_t key = static_cast<uint32_t>(v) & TAB_KEY_MASK;
             const uint32_t entry = (j << 16) | key;
@@ -2428,13 +2482,13 @@ __global__ void gprn_bsgs_kernel(
                 }
                 slot = (slot + 1) & mask;
             }
-            v = d_product_mont_mul(v, step32, mc);
+            v = d_prod_mul_m<Mode>(v, step32, mc);
         }
         __syncwarp();
 
-        const uint64_t fl = d_pow_mont_encoded(f, lane, mc);                // f^lane
-        const uint64_t f32 = d_pow_mont_encoded(f, 32, mc);                 // f^32
-        uint64_t g = d_product_mont_mul(g0, fl, mc);
+        const uint64_t fl = d_pow_mont_m<Mode>(f, lane, mc);                // f^lane
+        const uint64_t f32 = d_pow_mont_m<Mode>(f, 32, mc);                 // f^32
+        uint64_t g = d_prod_mul_m<Mode>(g0, fl, mc);
         for (uint64_t i = lane; i < a.giants; i += 32) {
             for (int sign = -1; sign <= 1; sign += 2) {
                 const uint64_t value = sign < 0 ? g : p - g;
@@ -2446,7 +2500,7 @@ __global__ void gprn_bsgs_kernel(
                     if ((e & TAB_KEY_MASK) == key) {
                         for (uint32_t j = static_cast<uint32_t>(e >> 16);
                              j != TAB_NONE; j = nxt[j]) {
-                            if (d_pow_mont_encoded(base_m, j, mc) != value) continue;
+                            if (d_pow_mont_m<Mode>(base_m, j, mc) != value) continue;
                             const uint64_t n = a.base_n + i * static_cast<uint64_t>(m) + j;
                             if (n < a.nmin || n > a.nmax) continue;
                             if (d_term_equals_prime(p, a.k, a.base, n, sign)) continue;
@@ -2457,7 +2511,7 @@ __global__ void gprn_bsgs_kernel(
                     slot = (slot + 1) & mask;
                 }
             }
-            g = d_product_mont_mul(g, f32, mc);
+            g = d_prod_mul_m<Mode>(g, f32, mc);
         }
         __syncwarp();
     }
@@ -2554,9 +2608,9 @@ public:
                 fail(oss.str());
             }
             if (shared_bytes_ > 48 * 1024) {
-                CUDA_CHECK(cudaFuncSetAttribute(gprn_bsgs_kernel,
-                                                cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                                static_cast<int>(shared_bytes_)));
+                CUDA_CHECK(cudaFuncSetAttribute(gprn_bsgs_kernel<0>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(shared_bytes_)));
+                CUDA_CHECK(cudaFuncSetAttribute(gprn_bsgs_kernel<1>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(shared_bytes_)));
+                CUDA_CHECK(cudaFuncSetAttribute(gprn_bsgs_kernel<2>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(shared_bytes_)));
             }
         }
 
@@ -2706,8 +2760,14 @@ public:
             gprn_walk_kernel<<<p_.opt.blocks, p_.opt.threads, 0, s.stream>>>(
                 s.d_primes.ptr, prime_count, args);
         } else {
-            gprn_bsgs_kernel<<<p_.opt.blocks, p_.opt.threads, shared_bytes_, s.stream>>>(
-                s.d_primes.ptr, prime_count, args);
+            const uint64_t p_last = prime_count ? primes[prime_count - 1] : 0;
+            if (p_last < (1ULL << 31)) {
+                gprn_bsgs_kernel<0><<<p_.opt.blocks, p_.opt.threads, shared_bytes_, s.stream>>>(s.d_primes.ptr, prime_count, args);
+            } else if (p_last < (1ULL << 44)) {
+                gprn_bsgs_kernel<1><<<p_.opt.blocks, p_.opt.threads, shared_bytes_, s.stream>>>(s.d_primes.ptr, prime_count, args);
+            } else {
+                gprn_bsgs_kernel<2><<<p_.opt.blocks, p_.opt.threads, shared_bytes_, s.stream>>>(s.d_primes.ptr, prime_count, args);
+            }
         }
         CUDA_CHECK(cudaGetLastError());
         CUDA_CHECK(cudaEventRecord(s.kernel_done, s.stream));

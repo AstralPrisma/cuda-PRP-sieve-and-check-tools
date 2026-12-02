@@ -32,7 +32,71 @@ struct Mont { u64 p, negative_inverse, one, r2; };
 
 // a<p, b<2^64 => a*b<p*R. REDC needs only one subtraction.
 // p<2^62 also bounds hi(T)+hi(m*p)+carry below 2^63.
+
+__device__ __forceinline__ uint64_t fast_mont_mul_fast44(uint64_t a, uint64_t b, uint64_t mod, uint64_t ninv) {
+    const uint32_t a0 = static_cast<uint32_t>(a), a1 = static_cast<uint32_t>(a >> 32);
+    const uint32_t b0 = static_cast<uint32_t>(b), b1 = static_cast<uint32_t>(b >> 32);
+    const uint32_t n0 = static_cast<uint32_t>(mod), n1 = static_cast<uint32_t>(mod >> 32);
+    const uint32_t ni = static_cast<uint32_t>(ninv);
+    const uint64_t p00 = static_cast<uint64_t>(a0) * b0;
+    const uint64_t cross = (p00 >> 32) + static_cast<uint64_t>(a0) * b1 + static_cast<uint64_t>(a1) * b0;
+    const uint32_t t0 = static_cast<uint32_t>(p00);
+    uint32_t t1 = static_cast<uint32_t>(cross);
+    uint64_t t2 = (cross >> 32) + static_cast<uint64_t>(a1) * b1;
+    const uint32_t m0 = static_cast<uint32_t>(static_cast<uint64_t>(t0) * ni);
+    const uint64_t u0 = static_cast<uint64_t>(t0) + static_cast<uint64_t>(m0) * n0;
+    const uint64_t u1 = static_cast<uint64_t>(t1) + static_cast<uint64_t>(m0) * n1 + (u0 >> 32);
+    t1 = static_cast<uint32_t>(u1); t2 += (u1 >> 32);
+    const uint32_t m1 = static_cast<uint32_t>(static_cast<uint64_t>(t1) * ni);
+    const uint64_t v0 = static_cast<uint64_t>(t1) + static_cast<uint64_t>(m1) * n0;
+    uint64_t r = t2 + static_cast<uint64_t>(m1) * n1 + (v0 >> 32);
+    if (r >= mod) r -= mod;
+    return r;
+}
+__device__ __forceinline__ uint64_t fast_mont_mul_2x32(uint64_t a, uint64_t b, uint64_t mod, uint64_t ninv) {
+    const uint32_t a0 = static_cast<uint32_t>(a), a1 = static_cast<uint32_t>(a >> 32);
+    const uint32_t b0 = static_cast<uint32_t>(b), b1 = static_cast<uint32_t>(b >> 32);
+    const uint32_t n0 = static_cast<uint32_t>(mod), n1 = static_cast<uint32_t>(mod >> 32);
+    const uint32_t ni = static_cast<uint32_t>(ninv);
+    const uint64_t p00 = static_cast<uint64_t>(a0) * b0;
+    const uint64_t p01 = static_cast<uint64_t>(a0) * b1;
+    const uint64_t p10 = static_cast<uint64_t>(a1) * b0;
+    const uint64_t p11 = static_cast<uint64_t>(a1) * b1;
+    const uint32_t t0 = static_cast<uint32_t>(p00);
+    const uint64_t s1 = (p00 >> 32) + static_cast<uint32_t>(p01) + static_cast<uint32_t>(p10);
+    uint32_t t1 = static_cast<uint32_t>(s1);
+    const uint64_t s2 = (p01 >> 32) + (p10 >> 32) + static_cast<uint32_t>(p11) + (s1 >> 32);
+    uint32_t t2 = static_cast<uint32_t>(s2);
+    const uint64_t s3 = (p11 >> 32) + (s2 >> 32);
+    uint32_t t3 = static_cast<uint32_t>(s3);
+    uint32_t m = static_cast<uint32_t>(static_cast<uint64_t>(t0) * ni);
+    uint64_t u = static_cast<uint64_t>(t0) + static_cast<uint64_t>(m) * n0;
+    uint64_t carry = u >> 32;
+    u = static_cast<uint64_t>(t1) + static_cast<uint64_t>(m) * n1 + carry;
+    t1 = static_cast<uint32_t>(u); carry = u >> 32;
+    u = static_cast<uint64_t>(t2) + carry; t2 = static_cast<uint32_t>(u); carry = u >> 32;
+    u = static_cast<uint64_t>(t3) + carry; t3 = static_cast<uint32_t>(u);
+    m = static_cast<uint32_t>(static_cast<uint64_t>(t1) * ni);
+    u = static_cast<uint64_t>(t1) + static_cast<uint64_t>(m) * n0;
+    carry = u >> 32;
+    u = static_cast<uint64_t>(t2) + static_cast<uint64_t>(m) * n1 + carry;
+    t2 = static_cast<uint32_t>(u); carry = u >> 32;
+    u = static_cast<uint64_t>(t3) + carry; t3 = static_cast<uint32_t>(u);
+    uint64_t r = static_cast<uint64_t>(t2) | (static_cast<uint64_t>(t3) << 32);
+    if (r >= mod) r -= mod;
+    return r;
+}
+__device__ __forceinline__ uint64_t fast_mont_mul_auto(uint64_t a, uint64_t b, uint64_t mod, uint64_t ninv) {
+    if (mod < (1ULL << 44)) return fast_mont_mul_fast44(a, b, mod, ninv);
+    return fast_mont_mul_2x32(a, b, mod, ninv);
+}
+
 __device__ __forceinline__ u64 multiply(u64 a, u64 b, const Mont& c) {
+    // Note: in GFPDIVSV product_tile, b = chunks[j+k] can be up to 2^64-1 (NOT < p)!
+    // Check: fast44 requires BOTH a < 2^44 AND b < 2^44; 2x32 requires a < p < 2^62 and b < 2^64 (r < 2*p)!
+    // WAIT: verify 2x32 when b can be up to 2^64-1! If b >= 2^62, t4 can be nonzero!
+    // So ONLY use fast44 when c.p < (1ULL<<44) AND b < (1ULL<<44), else exact 2x32/umul64hi!
+    if (c.p < (1ULL << 44) && b < (1ULL << 44)) return fast_mont_mul_fast44(a, b, c.p, c.negative_inverse);
     const u64 low = a*b;
     const u64 m = low*c.negative_inverse;
     u64 value = __umul64hi(a,b) + __umul64hi(m,c.p) + u64(low != 0);
@@ -164,7 +228,6 @@ struct Backend::Impl {
                 const uint32_t end=uint32_t(std::min<uint64_t>(size,uint64_t(begin)+tile));
                 product_tile<C><<<blocks,128,0,stream>>>(contexts.p,n,chunks.p+offset,begin,end,size,accumulators.p);
                 check(cudaGetLastError(),"CUDA product tile");
-                check(cudaStreamSynchronize(stream),"complete CUDA product tile");
                 begin=end;
             }
             finish_group<C><<<blocks,128,0,stream>>>(contexts.p,n,accumulators.p,totals.p);

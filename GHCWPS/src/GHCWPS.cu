@@ -125,8 +125,8 @@ int run(int argc,char** argv) {
     // Avoid even device discovery when a transform reduction cannot apply.
     if(old.safe && fast.safe && fast.length<=old.length && witness==2 && graphs && blocks==256) {
         int device=0;cudaDeviceProp prop{};
-        gfpps_ntt::cuda_check(cudaGetDevice(&device),"select radix get device");
-        gfpps_ntt::cuda_check(cudaGetDeviceProperties(&prop,device),"select radix device properties");
+        fast_redc::ck(cudaGetDevice(&device),"select radix get device");
+        fast_redc::ck(cudaGetDeviceProperties(&prop,device),"select radix device properties");
         chosen=choose(old,fast,prop.major*10+prop.minor,witness,graphs,blocks);
         // RTX4060 follow-up: retain existing policy at equal lengths. Admit
         // only measured21-bit transform reductions with exact CRT bounds.

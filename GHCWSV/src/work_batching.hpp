@@ -9,7 +9,7 @@
 namespace ghcw_work {
 class Batching {
 public:
-    static constexpr std::size_t term_budget = 2000000;
+    static constexpr std::size_t term_budget = 16000000;
     Batching(std::uint64_t limit, std::size_t n_values, bool adaptive)
         : limit_(limit), basis_(n_values), adaptive_(adaptive) {
         if (!limit || !n_values) throw std::invalid_argument("nonempty batch/workset required");
