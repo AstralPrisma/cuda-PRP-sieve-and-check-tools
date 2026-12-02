@@ -1,3 +1,32 @@
+# 2026.12.2
+
+- PRPS 1.2 replaces the generic exponentiation path with an engine specialised
+  for `N = D*M + c` (`M = 2^(g*low)`, `D = k*2^(n mod g) < 2^32`).  A single
+  folded Montgomery pass replaces CRT → 64-bit carry array → three CUB scans →
+  weighted-prefix long division, keeping `0 <= X < (D+1)*M` with no conditional
+  subtraction inside the loop.
+- Use a hybrid `{1, 3, 5, 6} × 2^s` two-prime NTT over `P0 = 880803841` and
+  `P1 = 943718401` (`inv(P0) mod P1 = 15`).  Outer stages use single-root
+  Montgomery twiddles; fused shared-memory tiles use `uint2` Harvey-Shoup
+  twiddles.  At n = 3.5M the transform is 393,216 points instead of 524,288.
+- Build certificates and proof notes from a GPU-resident product tree, with GMP
+  used only for final serialisation; certificate generation for
+  `4787*2^4096-1` drops from 11.3 s to 0.8 s.  Sixty-six CUDA Graphs become nine
+  power-of-two graphs, and the unused 127-entry sliding-window table is removed.
+- Add a schema-2 `.gprps_tuning_cache` that records `(tile_log, outer_m)` per GPU
+  and workload.  The original engine remains as the automatic fallback outside
+  the fast-path envelope, or with `PRPS_FORCE_LEGACY=1`.
+- Fix the `--selftest` false failures previously reported for non-base-2 cases.
+- Measured on RTX 4060 Laptop including certificates: `4787*2^4096-1`
+  32.3 s → 1.06 s; `7985*2^100000-1` 17.7 s → 2.99 s; `7985*2^1000000-1`
+  130.5 s → 28.70 s; `2393*2^3500000-1` 961 s → 205.0 s.  These are single-host
+  before/after measurements, not a cross-GPU scaling claim.
+- Validation: `--selftest` passes on Windows and WSL2 Linux; for
+  `4787*2^4096-1` the RES64, certificate, point dump and all 22 proof-note files
+  are byte-identical to the `prst` reference; the 12-case suite, nine boundary
+  cases and an interrupted checkpoint/resume run also match.
+- Other tools and their binaries are unchanged.
+
 # 2026.11.16
 
 - Add GPRSV_N 1.1, a CUDA sieve for `k*b^n+/-1` with a fixed `k` and an exponent

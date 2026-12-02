@@ -26,6 +26,37 @@ Both build scripts therefore produce exactly one artifact:
 No PTX is embedded, so support for a future SM architecture requires a rebuild
 (or adding `-gencode arch=compute_120,code=compute_120` for driver-side JIT).
 
+## Fast base-2 engine
+
+PRPS 1.2 replaces the former generic exponentiation path with an engine
+specialised for `N = D*M + c`, where `M = 2^(g*low)` and
+`D = k*2^(n mod g) < 2^32`:
+
+* **2-kernel Montgomery fold** instead of the former CRT → 64-bit carry array →
+  three CUB scans → weighted-prefix long division chain.  The linear convolution
+  output is reduced in one folded pass that keeps the redundant invariant
+  `0 <= X < (D+1)*M`, so the inner loop has no conditional subtraction, no CUB
+  prefix scan and no 64-bit intermediate array.
+* **Hybrid `{1, 3, 5, 6} × 2^s` two-prime NTT** over `P0 = 880803841` and
+  `P1 = 943718401` (chosen so that `inv(P0) mod P1 = 15`).  Outer global stages
+  use single-root Montgomery twiddles; fused shared-memory tiles use `uint2`
+  Harvey-Shoup twiddles.  At n = 3.5M the transform is 393,216 points instead
+  of 524,288.
+* **Certificates and proof notes from a GPU-resident product tree**; GMP only
+  serialises the final bytes.  Sixty-six per-shape CUDA Graphs become nine
+  power-of-two graphs, and the unused 127-entry sliding-window table is gone.
+* A schema-2 tuning cache (`.gprps_tuning_cache`) selects `(tile_log, outer_m)`
+  per GPU, so a new card is tuned once rather than on every run.
+
+The fast path covers base 2, `n >= 128`, `D < 2^32` and at most 1,048,576 active
+limbs.  Outside that envelope, or with `PRPS_FORCE_LEGACY=1`, the original
+generic implementation runs instead, so the output format is unchanged.
+
+Measured on an RTX 4060 Laptop (24 MB L2, CUDA 13.3), including certificate
+generation: `4787*2^4096-1` 32.3 s → 1.06 s; `7985*2^100000-1` 17.7 s → 2.99 s;
+`7985*2^1000000-1` 130.5 s → 28.70 s; `2393*2^3500000-1` 961 s → 205 s.  These
+are single-host before/after measurements, not a cross-GPU scaling claim.
+
 ## Build
 
 Additional requirement compared with GPRPS: **GMP**, because PRPS serialises
@@ -124,7 +155,9 @@ checker therefore needs the *notes* produced during the test, not the finished
 certificate.
 
 Setting `PRPS_PROOFNOTES=<directory>` writes exactly the eleven files that
-`prst -proof save 512` writes, in the same binary format:
+`prst -proof save 512` writes, in the same binary format.  The directory must
+already exist; PRPS reports `PRPS_PROOFNOTES: cannot write ...` instead of
+creating it.
 
 | File | `type` | `index` | Value |
 | --- | --- | --- | --- |
@@ -174,6 +207,14 @@ Byte-identical certificates against `prst` at n = 1024, 4096, 4097, 100000,
 `sm_120` hardware. Residues also match GPRPS's independent chain on the same
 candidates. The Linux and Windows binaries produce identical residues and
 identical certificate files.
+
+The 1.2 engine was re-verified from a clean build.  `--selftest` passes on
+Windows and WSL2 Linux.  For `4787*2^4096-1` the RES64 `03E0C01440B1A03C`, the
+544-byte certificate, the 357,072-byte point dump and all 22 proof-note files
+are byte-identical to the `prst` reference, and `prst -proof build 512` followed
+by `prst -proof cert` accepts the rebuilt certificate.  The 12-case suite
+(including `--force-ntt-blocks` and scale-100k/1m), nine boundary cases and an
+interrupted `n = 500,000` checkpoint/resume run also match `prst`.
 
 Proof notes were checked at two sizes: all 22 files for
 `4787*2^4096-1` are byte-identical to `prst -proof save 512`, and for

@@ -4,6 +4,12 @@ This repository collects twelve CUDA programs for experimental large-integer
 searches. Source code is tracked in Git. Prebuilt Linux and Windows executables
 are published as GitHub Release assets rather than committed to the repository.
 
+The [v2026.12.2 release](docs/releases/v2026.12.2.md) ships PRPS 1.2, which
+replaces the base-2 exponentiation path with a folded Montgomery reduction and a
+hybrid `{1, 3, 5, 6} × 2^s` two-prime NTT.  Certificates, point dumps and proof
+notes keep their format and remain byte-identical to `prst`.  Other tools and
+their binaries are unchanged.
+
 The [v2026.11.16 release](docs/releases/v2026.11.16.md) adds GPRSV_N 1.1, a CUDA
 sieve for `k*b^n+/-1` with a fixed `k` and a variable exponent interval, and
 renames GPRSV to GPRSV_K to make the direction explicit (fixed `n`, variable
@@ -48,7 +54,7 @@ executables; GFPS's separate experimental optimization is not promoted.
 | --- | ---: | --- |
 | [`GFPS/`](GFPS/) | 4.5 | Checks generalized Fermat candidates `b^(2^n)+1` with CUDA NTT arithmetic. |
 | [`GPRPS/`](GPRPS/) | 2.4 | Checks generalized Proth/Riesel candidates `k*b^n+1` and `k*b^n-1`. |
-| [`PRPS/`](PRPS/) | 1.1 | Checks base-2 Proth/Riesel candidates `k*2^n+1` and `k*2^n-1`, with checkpoint/resume and prst-verifiable certificates. Ships as one unified binary covering every supported SM target. |
+| [`PRPS/`](PRPS/) | 1.2 | Checks base-2 Proth/Riesel candidates `k*2^n+1` and `k*2^n-1`, with checkpoint/resume and prst-verifiable certificates. Ships as one unified binary covering every supported SM target; the 1.2 engine uses a 2-kernel Montgomery fold and a hybrid two-prime NTT. |
 | [`GFPPS/`](GFPPS/) | 1.1 | Checks factorial/primorial multiplication and exact single-factor-removal candidates. |
 | [`GFPDIVSV/`](GFPDIVSV/) | 1.1 | Adaptive CUDA sieve for `n!/d±1` and `n#/q±1`, with checked recovery and offline task conversion. |
 | [`CSPS/`](CSPS/) | 1.0 | Checks consecutive/alternate Catena Siderum power-product candidates. |
@@ -86,9 +92,10 @@ just the `b < 2^63` storage limit. **Current production modes support only
 
 GFPS 4.5 retains half-length negacyclic NTT and checked carry batches, and
 fuses carry rotation, convergence checking, and RNS export for 100%-duty
-batches. PRPS 1.0 specialises GPRPS to base 2 with a simplified `a^k` plus
+batches. PRPS 1.2 specialises GPRPS to base 2 with a simplified `a^k` plus
 `n`-squarings chain, prst-verifiable certificates, and checkpoint/resume
-that also carries the proof-point dump. GPRPS 2.4 uses condition-checked
+that also carries the proof-point dump; its fast path adds a 2-kernel
+Montgomery fold and a hybrid two-prime NTT. GPRPS 2.4 uses condition-checked
 weighted scans and compact carry
 reduction, retaining the exact fallback where required. GFNSV 1.1 provides GPU
 sieving with portable single-file recovery, progress/ETA, and optional
@@ -115,7 +122,7 @@ timings and the limits of validation are in
 | GPRSV_N 1.1 | [CUDA 13.3](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.11.16/gprsv_n-1.1-linux-x86_64-cuda13.3.tar.xz) | [CUDA 13.3](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.11.16/gprsv_n-1.1-windows-x86_64-cuda13.3.zip) |
 | GHCWSV 1.3 | [CUDA 13.3](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.10.29/ghcwsv-1.3-linux-x86_64-cuda13.3.tar.xz) | [CUDA 13.3](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.10.29/ghcwsv-1.3-windows-x86_64-cuda13.3.zip) |
 | GPRPS 2.4 | [CUDA 12.8](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.09.12/gprps-2.4-linux-x86_64-cuda12.8.tar.xz) | [CUDA 13.3](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.09.12/gprps-2.4-windows-x86_64-cuda13.3.zip) |
-| PRPS 1.0 | [CUDA 13.3](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.11.17/prps-1.0-linux-x86_64-cuda13.3.tar.xz) | [CUDA 13.3](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.11.17/prps-1.0-windows-x86_64-cuda13.3.zip) |
+| PRPS 1.2 | [CUDA 13.3](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.2/prps-1.2-linux-x86_64-cuda13.3.tar.xz) | [CUDA 13.3](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.2/prps-1.2-windows-x86_64-cuda13.3.zip) |
 
 Each archive includes `SHA256SUMS` and build metadata. The GPRSV_K and GPRSV_N
 Linux archives include primesieve 12.x and its BSD license. The PRPS Linux
