@@ -23,6 +23,10 @@ Both build scripts therefore produce exactly one artifact:
 | Windows x64 | `PRPS.exe` | `libgmp-gw1.dll` next to it |
 | Linux x86-64 | `PRPS` | system `libgmp` / `libgmpxx` |
 
+The 1.2 Linux binary is built on Ubuntu 24.04 and requires GLIBC 2.38 and
+GLIBCXX 3.4.32.  The PRPS 1.0 Linux package (GLIBC 2.34) remains the option for
+Ubuntu 22.04 hosts.
+
 No PTX is embedded, so support for a future SM architecture requires a rebuild
 (or adding `-gencode arch=compute_120,code=compute_120` for driver-side JIT).
 
