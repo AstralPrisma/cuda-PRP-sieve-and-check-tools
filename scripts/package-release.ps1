@@ -255,6 +255,11 @@ try {
 
             $compiler = $buildRecord.compiler
             $testedTargets = @($binaryRecords | Where-Object { $_.runtime_tested } | ForEach-Object { $_.target })
+            $unifiedNote = if ($buildRecord.unified_binary) {
+                "This package ships one unified executable covering every supported SM target."
+            } else {
+                "Separate binaries are used instead of one universal executable for all GPU generations."
+            }
             $buildInfo = @(
                 "Suite release: $SuiteVersion"
                 "Component: $tool $version"
@@ -271,7 +276,7 @@ try {
                 "Supporting file hashes: $($supportingFiles | ConvertTo-Json -Compress)"
                 "Runtime test evidence: $($buildRecord.binaries | ConvertTo-Json -Depth 5 -Compress)"
                 "Each binary contains native cubins and compiler-emitted PTX matched to its named target."
-                "Separate binaries are used instead of one universal executable for all GPU generations."
+                $unifiedNote
             )
             if ($buildRecord.reused_from) {
                 $buildInfo += "Reused binary provenance: $($buildRecord.reused_from | ConvertTo-Json -Depth 8 -Compress)"
