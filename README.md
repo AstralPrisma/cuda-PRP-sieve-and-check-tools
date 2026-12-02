@@ -129,6 +129,10 @@ Linux archives include primesieve 12.x and its BSD license. The PRPS Linux
 archive includes the GMP 6.3.0 source it links against, and the Windows
 archive carries `libgmp-gw1.dll` next to the executable.
 
+The PRPS 1.2 Linux binary was built on Ubuntu 24.04 and requires GLIBC 2.38 and
+GLIBCXX 3.4.32; the PRPS 1.0 Linux package (GLIBC 2.34) remains available for
+Ubuntu 22.04 hosts.
+
 Release packages are separated by operating system. Each package contains the
 native CUDA architectures shown below; select the executable matching the
 target GPU.
