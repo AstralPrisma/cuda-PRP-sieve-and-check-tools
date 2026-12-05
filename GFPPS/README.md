@@ -1,6 +1,6 @@
-# GFPPS 1.1
+# GFPPS 1.2
 
-Version1.1 also supports exact `n!/d+/-1` and `n#/q+/-1`, with independently
+Version 1.2 also supports exact `n!/d+/-1` and `n#/q+/-1`, with independently
 bound divisor checkpoints. See [quotient inputs and host-library packaging](QUOTIENTS.md).
 
 **Generalized Factorial / Primorial Prime Seeker** performs a Fermat

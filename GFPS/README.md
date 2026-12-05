@@ -1,4 +1,4 @@
-# GFPS 4.5
+# GFPS 4.6
 
 This general-purpose release removes a redundant leading quotient digit in the
 large-base reciprocal division path. Exact correction, CRT bounds, checkpoint

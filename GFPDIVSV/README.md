@@ -1,4 +1,4 @@
-# GFPDIVSV 1.1 CUDA
+# GFPDIVSV 1.2 CUDA
 
 Generalized Factorial / Primorial Factor-Removal Siever.
 Fix `A=n!` or `A=n#`, remove one allowed divisor, and sieve `A/d-1`,

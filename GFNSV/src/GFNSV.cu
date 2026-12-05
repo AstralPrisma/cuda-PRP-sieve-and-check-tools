@@ -519,7 +519,7 @@ void display_banner() {
     printf("%s\n","      `Y8bood8P'   Y8P o888o        Y8P o8o        `8  Y8P 8''88888P'  Y8P     `8'     Y8P      ");
     printf("%s\n","════════════════════════════════════════════════════════════════════════════════════════════════");
     printf("%s\n","                                Generalized-Fermat-Number-Siever                                ");
-    printf("%s\n","                               Version 1.1 CUDA by A.P. Sept 2026                               ");
+    printf("%s\n","                               Version 1.1 CUDA by A.P. Dec 2026                                ");
 }
 
 #include "console_utf8.hpp"

@@ -1,4 +1,4 @@
-# GHCWPS 1.2
+# GHCWPS 1.3
 
 新增 `--radix-bits auto|15|18|21`，默认按精确 CRT/进位上界及已验证的显卡区间选择。
 现有15/18-bit断点继续按原位宽恢复，21-bit断点使用独立格式标记。
@@ -6,7 +6,7 @@
 本机约18.9万位完整对照中，21-bit减少一个NTT长度档位，吞吐提高约40%；
 该结果不能推广为全部输入或全部显卡的固定提升。
 
-Generalized Hyper-Cullen / Woodall Prime Seeker, by A.P., Sept 2026.
+Generalized Hyper-Cullen / Woodall Prime Seeker, by A.P., Dec 2026.
 
 用于 `b^n*n^b±1` 的 Fermat PRP
 检验，复用 GFPPS 的整数 NTT / Montgomery 算术；PRP 不是素性证明。

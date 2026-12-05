@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Catena Siderum Siever 1.2, A.P. 2026.
+// Catena Siderum Siever 1.3, A.P. Dec 2026.
 #include "cssv_common.hpp"
 #include "cssv_arithmetic.cuh"
 #include "cssv_state.hpp"
@@ -55,7 +55,7 @@ struct Options {
  std::filesystem::path out,state,input,stopfile;bool resume=false;double checkpoint=60,progress=1;
  unsigned batch=65536,chunk=256,device=0;
 };
-void help(){std::cout<<"Catena Siderum Siever 1.3 CPU/CUDA (p <= 2^62-1)\n"
+void help(){std::cout<<"Catena Siderum Siever 1.3 CPU/CUDA (Dec 2026, p <= 2^62-1)\n"
  <<"New: CSSV --start X --end Y --terms M --step 1|2 --sign +|-|both --pmax 1e10 --out FILE\n"
  <<"Resume: same command + --resume (may increase --pmax; state defaults to FILE.state)\n"
  <<"Continue elsewhere: CSSV -i FILE.state -P 2e10 -o NEWFILE\n"

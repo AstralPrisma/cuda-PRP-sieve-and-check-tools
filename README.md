@@ -1,12 +1,19 @@
 # CUDA PRP: sieve and check tools
 
-This repository collects twelve CUDA programs for experimental large-integer
+This repository collects thirteen CUDA programs for experimental large-integer
 searches. Source code is tracked in Git. Prebuilt Linux and Windows executables
 are published as GitHub Release assets rather than committed to the repository.
 
 ## Release history
 
 Newest first.
+
+The **2026-12-05** [v2026.12.5 release](docs/releases/v2026.12.5.md) updates all
+thirteen public components to their Dec 2026 versions, rebuilds Windows (CUDA
+13.3) and Ubuntu 22.04 / CUDA 12.8 Linux packages for every supported SM target,
+and refreshes the version banners and `--version`/`--help`/capability output.
+It also fixes the GHCWPS `--version` string (1.2 → 1.3) and the GFPPS internal
+version string (1.1 → 1.2).
 
 The **2026-12-02** [v2026.12.2.2 release](docs/releases/v2026.12.2.2.md) rebuilds
 every Linux executable on Ubuntu 22.04 with CUDA 12.8.  The runtime, libstdc++
@@ -66,19 +73,19 @@ executables; GFPS's separate experimental optimization is not promoted.
 
 | Directory | Version | Purpose |
 | --- | ---: | --- |
-| [`GFPS/`](GFPS/) | 4.5 | Checks generalized Fermat candidates `b^(2^n)+1` with CUDA NTT arithmetic. |
-| [`GPRPS/`](GPRPS/) | 2.4 | Checks generalized Proth/Riesel candidates `k*b^n+1` and `k*b^n-1`. |
-| [`PRPS/`](PRPS/) | 1.2 | Checks base-2 Proth/Riesel candidates `k*2^n+1` and `k*2^n-1`, with checkpoint/resume and prst-verifiable certificates. Ships as one unified binary covering every supported SM target; the 1.2 engine uses a 2-kernel Montgomery fold and a hybrid two-prime NTT. |
-| [`GFPPS/`](GFPPS/) | 1.1 | Checks factorial/primorial multiplication and exact single-factor-removal candidates. |
-| [`GFPDIVSV/`](GFPDIVSV/) | 1.1 | Adaptive CUDA sieve for `n!/d±1` and `n#/q±1`, with checked recovery and offline task conversion. |
-| [`CSPS/`](CSPS/) | 1.0 | Checks consecutive/alternate Catena Siderum power-product candidates. |
+| [`GFPS/`](GFPS/) | 4.6 | Checks generalized Fermat candidates `b^(2^n)+1` with CUDA NTT arithmetic. |
+| [`GPRPS/`](GPRPS/) | 2.5 | Checks generalized Proth/Riesel candidates `k*b^n+1` and `k*b^n-1`. |
+| [`PRPS/`](PRPS/) | 2.5 | Checks base-2 Proth/Riesel candidates `k*2^n+1` and `k*2^n-1`, with checkpoint/resume and prst-verifiable certificates. Ships as one unified binary covering every supported SM target; the 2.5 engine uses a 2-kernel Montgomery fold and a hybrid two-prime NTT. |
+| [`GFPPS/`](GFPPS/) | 1.2 | Checks factorial/primorial multiplication and exact single-factor-removal candidates. |
+| [`GFPDIVSV/`](GFPDIVSV/) | 1.2 | Adaptive CUDA sieve for `n!/d±1` and `n#/q±1`, with checked recovery and offline task conversion. |
+| [`CSPS/`](CSPS/) | 1.1 | Checks consecutive/alternate Catena Siderum power-product candidates. |
 | [`CSSV/`](CSSV/) | 1.3 | CPU/CUDA sieve for Catena Siderum candidates, with independent signs and checked continuation. |
 | [`GFNSV/`](GFNSV/) | 1.1 | GPU-sieves even bases for `b^(2^n)+1`, with single-file continuation and offline task conversion. |
-| [`GPRSV_K/`](GPRSV_K/) | 2.3 | Sieves `k*b^n+/-1`, `k*n#+/-1`, and `k*n!+/-1` for a fixed `n` and a `k` interval. |
+| [`GPRSV_K/`](GPRSV_K/) | 2.4 | Sieves `k*b^n+/-1`, `k*n#+/-1`, and `k*n!+/-1` for a fixed `n` and a `k` interval. |
 | [`GPRSV_N/`](GPRSV_N/) | 1.1 | Sieves `k*b^n+/-1` for a fixed `k` over an exponent interval (discrete-log BSGS). |
 | [`GNCWSV/`](GNCWSV/) | 1.2.0 | Sieves generalized Cullen/Woodall and near-Cullen/near-Woodall families. |
-| [`GHCWSV/`](GHCWSV/) | 1.3 | Sieves generalized hyper-Cullen/Woodall candidates `b^n*n^b±1`. |
-| [`GHCWPS/`](GHCWPS/) | 1.2 | Checks the same family with NTT arithmetic and safe checkpoints. |
+| [`GHCWSV/`](GHCWSV/) | 1.4 | Sieves generalized hyper-Cullen/Woodall candidates `b^n*n^b±1`. |
+| [`GHCWPS/`](GHCWPS/) | 1.3 | Checks the same family with NTT arithmetic and safe checkpoints. |
 
 ## 中文简介
 

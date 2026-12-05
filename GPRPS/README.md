@@ -1,4 +1,4 @@
-# GPRPS 2.4
+# GPRPS 2.5
 
 GPRPS is a CUDA Fermat probable-prime checker for generalized Proth/Riesel candidates
 

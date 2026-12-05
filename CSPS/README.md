@@ -1,4 +1,4 @@
-# Catena Siderum Prime Search (CSPS 1.0)
+# Catena Siderum Prime Search (CSPS 1.1)
 
 CUDA Fermat PRP checking for
 

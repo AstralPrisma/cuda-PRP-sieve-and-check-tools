@@ -47,7 +47,7 @@ namespace ghcwps {
 using boost::multiprecision::cpp_int;
 using fast_redc::ck;
 inline void cuda_check(cudaError_t e, const char* m) { fast_redc::ck(e, m); }
-constexpr char kVersion[]="1.2";
+constexpr char kVersion[]="1.3";
 #ifndef GHCWPS_RADIX_BITS
 #define GHCWPS_RADIX_BITS 15
 #endif

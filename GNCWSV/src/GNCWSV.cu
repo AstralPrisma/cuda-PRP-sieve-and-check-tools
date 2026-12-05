@@ -3503,7 +3503,7 @@ void display_banner() {
     printf("%s\n","       `Y8bood8P'   Y8P o8o        `8  Y8P  `Y8bood8P'  Y8P     `8'      `8'     Y8P 8''88888P'  Y8P     `8'     Y8P      ");
     printf("%s\n","══════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════");
     printf("%s\n","                                        Generalized (Near) Cullen / Woodall Siever                                        ");
-    printf("%s\n","                                           Version 1.2.0 CUDA by A.P. Sept 2026                                           ");
+    printf("%s\n","                                           Version 1.2.0 CUDA by A.P. Dec 2026                                            ");
 }
 
 #include "console_utf8.hpp"

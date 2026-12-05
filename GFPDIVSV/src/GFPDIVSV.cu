@@ -107,7 +107,7 @@ Options options(int argc,char**argv){
   else if(arg=="--checkpoint-seconds")o.checkpoint=number(next());
   else if(arg=="--progress-seconds")o.progress=number(next());
   else if(arg=="-h"||arg=="--help"){
-   std::cout<<"GFPDIVSV 1.1 CUDA - Generalized Factorial/Primorial Factor-Removal Siever\n"
+   std::cout<<"GFPDIVSV 1.2 CUDA (Dec 2026) - Generalized Factorial/Primorial Factor-Removal Siever\n"
     <<"Generate: GFPDIVSV --n N --family factorial|primorial --sign +|-|both\n"
     <<"Resume: GFPDIVSV -i FILE -P 1e11 [-o NEWFILE]\n"
     <<"Default -P 1e8; automatically named output; existing files are never silently overwritten.\n"
@@ -587,7 +587,7 @@ int run(int argc,char**argv){
   for(const auto& name:std::vector<std::string>{o.output,o.input,o.factors,o.stop_file})if(!name.empty()&&overlap(profile,fs::u8path(name)))throw std::runtime_error("tuning cache must not overlap candidates, factor logs or stop files");
  }
  std::ofstream log;if(!o.factors.empty()){log.open(fs::u8path(o.factors),std::ios::app);if(!log)throw std::runtime_error("cannot open factor log");}
- auto start=Clock::now();std::cout<<"GFPDIVSV 1.1 n="<<s.n<<s.family<<", divisors="<<s.low<<".."<<s.high<<", signs="<<s.signs<<"\nconstructing fixed product...\n";
+ auto start=Clock::now();std::cout<<"GFPDIVSV 1.2 n="<<s.n<<s.family<<", divisors="<<s.low<<".."<<s.high<<", signs="<<s.signs<<"\nconstructing fixed product...\n";
  cpp_int exact;Integer a;
 #ifdef GFPDIVSV_USE_GMP
  // GMP has tuned factorial/primorial product construction (including FFT at

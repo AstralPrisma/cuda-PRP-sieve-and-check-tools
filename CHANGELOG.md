@@ -1,3 +1,16 @@
+# 2026.12.5
+
+- Update GFPS 4.6, GPRPS 2.5, PRPS 2.5, GFPPS 1.2, GPRSV_K 2.4, GHCWSV 1.4,
+  GHCWPS 1.3, CSPS 1.1 and GFPDIVSV 1.2; GFNSV 1.1, GPRSV_N 1.1, GNCWSV 1.2.0
+  and CSSV 1.3 receive the Dec 2026 banner/date refresh.
+- Refresh every Windows (CUDA 13.3) and Ubuntu 22.04 / CUDA 12.8 Linux package
+  for `sm_86`, `sm_89`, `sm_100` and `sm_120`.
+- Fix GHCWPS `--version` to report 1.3 (the initial Dec 2026 build still printed
+  1.2) and GFPPS's internal `kVersion` to 1.2 so logs agree with the banner and
+  `--capabilities`.
+- CudaPrimeProver 0.1.4 is released in its separate repository; it is not part
+  of this suite's 13 component packages.
+
 # 2026.12.2.2
 
 - Rebuild every Linux executable on Ubuntu 22.04.5 with CUDA 12.8.93 so the

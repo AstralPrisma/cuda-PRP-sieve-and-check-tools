@@ -1,6 +1,6 @@
-# GHCWSV 1.3
+# GHCWSV 1.4
 
-Generalized Hyper-Cullen / Woodall Siever, by A.P., Sept 2026.
+Generalized Hyper-Cullen / Woodall Siever, by A.P., Dec 2026.
 
 固定 b，扫描 n，筛选
 `b^n*n^b+1`、`b^n*n^b-1`，或使用 `--sign both` 同时筛选两者。一个文件固定一个 b，包含单个符号或两种符号的剩余候选。
