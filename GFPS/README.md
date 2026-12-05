@@ -1,11 +1,13 @@
-# GFPS 4.6
+# GFPS 4.7
 
-This general-purpose release removes a redundant leading quotient digit in the
-large-base reciprocal division path. Exact correction, CRT bounds, checkpoint
-format and the supported input range are unchanged. Windows RTX4060 tests around
-million-digit GFN16 inputs measured approximately5–6% higher throughput; gains
-depend on the GPU and workload. Selftests, division-boundary inputs, old checkpoint
-resume and authenticated-state rejection were checked.
+Version 4.7 introduces four `< 2^30` NTT primes (`998244353`, `1004535809`,
+`975175681`, `943718401`) enabling 100% branchless lazy Montgomery/Shoup
+arithmetic across all four planes, a 1-pass shared-memory carry kernel that
+eliminates 20-80 MB of global `S128` carry buffers, DFT-merged negacyclic
+twist/untwist, and SM-aware outer threadblock sizing. `BGFNCK2` checkpoints and
+supported input ranges remain 100% compatible. Controlled A/B benchmarks with
+bit-for-bit `hash64` parity measured **1.66x-2.84x** speedup on RTX 4060 Laptop
+(`sm_89`) and **1.40x-3.25x** on RTX 5090 (`sm_120`) across GFN-16 through GFN-20.
 
 GFPS is a CUDA probable-prime checker for generalized Fermat numbers
 

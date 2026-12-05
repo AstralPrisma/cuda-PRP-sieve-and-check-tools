@@ -10,8 +10,8 @@ namespace ghcw_work {
 class Batching {
 public:
     static constexpr std::size_t term_budget = 16000000;
-    Batching(std::uint64_t limit, std::size_t n_values, bool adaptive)
-        : limit_(limit), basis_(n_values), adaptive_(adaptive) {
+    Batching(std::uint64_t limit, std::size_t n_values, bool adaptive, std::size_t budget = term_budget)
+        : limit_(limit), basis_(n_values), adaptive_(adaptive), budget_(budget) {
         if (!limit || !n_values) throw std::invalid_argument("nonempty batch/workset required");
         selected_ = choose(n_values);
     }
@@ -27,11 +27,12 @@ public:
     std::size_t basis() const { return basis_; }
 private:
     std::uint64_t choose(std::size_t n_values) const {
-        return std::min(limit_, std::max<std::uint64_t>(1, term_budget / n_values));
+        return std::min(limit_, std::max<std::uint64_t>(1, budget_ / n_values));
     }
     std::uint64_t limit_, selected_;
     std::size_t basis_;
     bool adaptive_;
+    std::size_t budget_;
 };
 
 // Split one immutable producer batch without discarding its unused tail.

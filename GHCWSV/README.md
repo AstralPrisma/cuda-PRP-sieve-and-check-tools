@@ -1,9 +1,13 @@
-# GHCWSV 1.4
+# GHCWSV 1.5
 
 Generalized Hyper-Cullen / Woodall Siever, by A.P., Dec 2026.
 
 固定 b，扫描 n，筛选
 `b^n*n^b+1`、`b^n*n^b-1`，或使用 `--sign both` 同时筛选两者。一个文件固定一个 b，包含单个符号或两种符号的剩余候选。
+
+## 1.5：2D 共享内存分块、零局部内存溢出与 SM 自适应批量
+
+将 GPU 核心改写为 2D 网格共享内存分块（`tile = 1024`），在块内共享缓存候选 `n` 与间隔，用寄存器 `s1..s8` 替代原局部内存 `gaps[16]` 数组，消除 `n < p` 时的 64-bit 取模，新增 `b = 2` 双乘快速路径，并按显卡 SM 数量动态放大批次预算。在 RTX 4060 Laptop 上实测提速 **1.11x–1.59x**，在 RTX 5090 上实测提速 **1.53x–2.25x**（输出 SHA-256 完全一致，v1/v2 检查点完全兼容）。
 
 ## 1.3：生成与消费流水线
 
@@ -66,8 +70,8 @@ ABC 7^$a*$a^7$b // GHCWSV v2 sieved_to=100000000 count=...
 - 默认每60秒自动保存，`--checkpoint-seconds N` 可改；结束时也保存。
 - 输出使用原子替换，并保留上一份 `.previous`。恢复只需候选文件，不需因子文件。
 - `-O factors.txt` 可选保存因子；不能与候选输入/输出共用路径。
-- `--prime-threads N` 限1～16，默认8；`--batch-primes N` 上限默认8192。
-  生成批量和GPU工作批量分离；不同 n 减少后默认动态增大GPU质数批量，n 按256个一组并行，每次核函数至多计算200万个 `(p,n)` 对；both 模式从每个模积检查两种符号。
+- `--prime-threads N` 限 1～16，默认 8；`--batch-primes N` 上限默认 65536。
+  生成批量和 GPU 工作批量分离；不同 `n` 减少后默认动态增大 GPU 质数批量，`n` 按 1024 个一组在共享内存并行处理，批次预算按显卡 SM 数自动缩放；`both` 模式共用模积同时检查正负两项。
 - Linux 优先加载程序旁 `lib/libprimesieve.so.12`；仅接受匹配的12.x迭代器。
   若无兼容库，auto 使用内建分段筛。Windows 可提供12.x的 primesieve.dll。
 - `--cpu-reference` 是小规模参考测试模式，不调用 CUDA；不是日常性能模式。

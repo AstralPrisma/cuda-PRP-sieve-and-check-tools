@@ -101,8 +101,9 @@ struct Mont {
 };
 __device__ __forceinline__ u64 mm(u64 a, u64 b, const Mont& m) {
     u64 lo=a*b, hi=__umul64hi(a,b), t=lo*m.ni;
-    u64 tl=t*m.p, th=__umul64hi(t,m.p);
-    u64 v=hi+th+(lo+tl<lo);
+    u64 th=__umul64hi(t,m.p);
+    // Exact REDC carry: lo + low(t*p) == 0 (mod 2^64), so carry is (lo != 0)!
+    u64 v=hi+th+(lo!=0ULL);
     return v>=m.p?v-m.p:v;
 }
 __device__ __forceinline__ Mont make_mont(u64 p) {
@@ -110,9 +111,16 @@ __device__ __forceinline__ Mont make_mont(u64 p) {
 #pragma unroll
     for (int i=0;i<6;++i) x*=2-p*x;
     Mont m{p,0-x,0,(0ULL-p)%p};
+    // 4 doublings (16*R) + 4 Montgomery squarings = 2^64*R = R^2 mod p.
     x=m.one;
-#pragma unroll 1
-    for (int i=0;i<64;++i) x=x>=p-x?x-(p-x):x+x;
+    x=x>=p-x?x-(p-x):x+x;
+    x=x>=p-x?x-(p-x):x+x;
+    x=x>=p-x?x-(p-x):x+x;
+    x=x>=p-x?x-(p-x):x+x;
+    x=mm(x,x,m);
+    x=mm(x,x,m);
+    x=mm(x,x,m);
+    x=mm(x,x,m);
     m.r2=x;
     return m;
 }
@@ -153,7 +161,7 @@ __global__ void prepare(u64 kfirst, unsigned count, unsigned n, u64 bstart,
     unsigned idx=blockIdx.x*blockDim.x+threadIdx.x;
     if(idx>=count) return;
     u64 p=((kfirst+idx)<<(n+1))+1;
-    const unsigned trial_primes[]={3,5,7,11,13,17,19,23,29,31,37,41,43,47};
+    const unsigned trial_primes[]={3,5,7,11,13,17,19,23,29,31,37,41,43,47,53,59,61,67,71,73,79,83,89,97};
     for(unsigned s:trial_primes) if(p!=s && p%s==0) return;
     Mont m=make_mont(p);
     if(!prime(p,m)) return;
@@ -178,34 +186,78 @@ __device__ bool same_as_factor(u64 b, unsigned n, u64 p) {
     }
     return v==target;
 }
-__device__ __forceinline__ void mark_root(u64 r,const Prime& rec,unsigned n,u64 bstart,u64 slots,
-                                         u64* first_factor,u64* removed_total) {
-    u64 delta=r>=rec.start_mod?r-rec.start_mod:rec.m.p-(rec.start_mod-r);
-    if(delta&1) delta+=rec.m.p;
-    u64 idx=delta>>1;
-    while(idx<slots) {
-        u64 b=bstart+2*idx;
-        // Only the thread that removes this candidate for the first time counts
-        // it. Repeated roots, factors and resumed removals cannot double-count.
-        if(!same_as_factor(b,n,rec.m.p) && atomicCAS(first_factor+idx,0ULL,rec.m.p)==0ULL)
+__device__ __noinline__ void record_root_hit(u64 idx, u64 p, unsigned n, u64 bstart, u64 slots,
+                                             u64* first_factor, u64* removed_total) {
+    do {
+        u64 b=bstart+(idx<<1);
+        if(!same_as_factor(b,n,p) && atomicCAS(first_factor+idx,0ULL,p)==0ULL)
             atomicAdd(removed_total,1ULL);
-        // slots <= 64M, p <= 2^62-1: no overflow.
-        idx+=rec.m.p;
+        idx+=p;
+    } while(idx<slots);
+}
+__device__ __forceinline__ void check_root_general(u64 r, u64 p, u64 sm, unsigned n, u64 bstart, u64 slots,
+                                                   u64* first_factor, u64* removed_total) {
+    u64 delta = (r >= sm) ? (r - sm) : (r + (p - sm));
+    if (delta & 1ULL) delta += p;
+    u64 idx = delta >> 1;
+    if (idx < slots) record_root_hit(idx, p, n, bstart, slots, first_factor, removed_total);
+}
+// When p >= bstart + 2*slots (99.9999% of batches!), bstart <= b < p for every even candidate b.
+// For PairRoots: r and p-r have opposite parity (p odd), so ONLY the even one can match b!
+// That reduces BOTH roots (r and -r) to ONE branchless select + ONE unsigned compare!
+template<bool PairRoots, bool FastRange>
+__device__ __forceinline__ void check_root_opt(u64 r, u64 p, u64 sm, u64 span2, unsigned n, u64 bstart, u64 slots,
+                                               u64* first_factor, u64* removed_total) {
+    if constexpr (FastRange && PairRoots) {
+        const u64 cand = (r & 1ULL) ? (p - r) : r;
+        const u64 d = cand - bstart;
+        if (d < span2) record_root_hit(d >> 1, p, n, bstart, slots, first_factor, removed_total);
+    } else if constexpr (FastRange && !PairRoots) {
+        const u64 d = r - bstart;
+        if (d < span2 && !(d & 1ULL)) record_root_hit(d >> 1, p, n, bstart, slots, first_factor, removed_total);
+    } else {
+        check_root_general(r, p, sm, n, bstart, slots, first_factor, removed_total);
+        if constexpr (PairRoots) check_root_general(p - r, p, sm, n, bstart, slots, first_factor, removed_total);
     }
 }
-template<bool PairRoots>
-__global__ void sieve_roots(const Prime* primes, unsigned n, u64 bstart,
+// Ordinary-domain stepping (deletes per-root mm(root,1,m)) + 4-chain ILP + branchless FastRange!
+template<bool PairRoots, bool FastRange>
+__global__ __launch_bounds__(256, 4) void sieve_roots(const Prime* primes, unsigned n, u64 bstart,
                            u64 slots, u64* first_factor, u64* removed_total) {
-    Prime rec=primes[blockIdx.x];
-    const Mont& m=rec.m;
-    u64 root=mm(rec.h,mpow(rec.mult,threadIdx.x,m),m);
-    // For E=2^n, -h^(2j+1)=h^(2(j+E/2)+1); this halves modular multiplications.
-    unsigned total=1U<<(n-(PairRoots?1:0));
-    for(unsigned j=threadIdx.x;j<total;j+=ROOT_THREADS) {
-        u64 r=mm(root,1,m);
-        mark_root(r,rec,n,bstart,slots,first_factor,removed_total);
-        if(PairRoots)mark_root(m.p-r,rec,n,bstart,slots,first_factor,removed_total);
-        root=mm(root,rec.stride,m);
+    const Prime rec = primes[blockIdx.x];
+    const Mont m = rec.m;
+    const u64 p = m.p;
+    const u64 sm = rec.start_mod;
+    const u64 span2 = slots << 1;
+    const u64 stride1 = rec.stride;
+    // Start in ordinary domain: mm(r_ord, stride_mont) = r_ord * stride mod p stays ordinary!
+    u64 r0 = mm(mm(rec.h, mpow(rec.mult, threadIdx.x, m), m), 1ULL, m);
+    const unsigned total = 1U << (n - (PairRoots ? 1 : 0));
+    if (total >= 4U * ROOT_THREADS) {
+        u64 r1 = mm(r0, stride1, m);
+        u64 r2 = mm(r1, stride1, m);
+        u64 r3 = mm(r2, stride1, m);
+        const u64 stride2 = mm(stride1, stride1, m);
+        const u64 stride4 = mm(stride2, stride2, m);
+        const unsigned iters = total / (4U * ROOT_THREADS);
+        for (unsigned it = 0; it < iters; ++it) {
+            check_root_opt<PairRoots, FastRange>(r0, p, sm, span2, n, bstart, slots, first_factor, removed_total);
+            check_root_opt<PairRoots, FastRange>(r1, p, sm, span2, n, bstart, slots, first_factor, removed_total);
+            check_root_opt<PairRoots, FastRange>(r2, p, sm, span2, n, bstart, slots, first_factor, removed_total);
+            check_root_opt<PairRoots, FastRange>(r3, p, sm, span2, n, bstart, slots, first_factor, removed_total);
+            if (it + 1U < iters) {
+                const u64 n0 = mm(r0, stride4, m);
+                const u64 n1 = mm(r1, stride4, m);
+                const u64 n2 = mm(r2, stride4, m);
+                const u64 n3 = mm(r3, stride4, m);
+                r0 = n0; r1 = n1; r2 = n2; r3 = n3;
+            }
+        }
+    } else {
+        for (unsigned j = threadIdx.x; j < total; j += ROOT_THREADS) {
+            check_root_opt<PairRoots, FastRange>(r0, p, sm, span2, n, bstart, slots, first_factor, removed_total);
+            r0 = mm(r0, stride1, m);
+        }
     }
 }
 
@@ -267,7 +319,7 @@ struct Options {
     gfnsv_efficiency::Config efficiency;
 };
 static void usage() {
-    std::cout<<"GFNSV CUDA 1.1 (integer-only, root/prime parallelism)\n"
+    std::cout<<"GFNSV CUDA 1.2 (integer-only, root/prime parallelism)\n"
       <<"  -n N -b BMIN -B BMAX -P PMAX [options]\n"
       <<"Ranges are inclusive. Only even b>=2 are considered. n=1..20; p<=2^62-1.\n"
       <<"  -b, --bmin B       minimum base\n"
@@ -519,7 +571,7 @@ void display_banner() {
     printf("%s\n","      `Y8bood8P'   Y8P o888o        Y8P o8o        `8  Y8P 8''88888P'  Y8P     `8'     Y8P      ");
     printf("%s\n","════════════════════════════════════════════════════════════════════════════════════════════════");
     printf("%s\n","                                Generalized-Fermat-Number-Siever                                ");
-    printf("%s\n","                               Version 1.1 CUDA by A.P. Dec 2026                                ");
+    printf("%s\n","                               Version 1.2 CUDA by A.P. Dec 2026                                ");
 }
 
 #include "console_utf8.hpp"
@@ -649,8 +701,16 @@ int main(int argc,char**argv) {
             prep_s+=seconds(t);
             t=Clock::now();
             if(found) {
-                if(o.pairs)sieve_roots<true><<<found,ROOT_THREADS>>>(primes.p,o.n,first,slots,factors.p,removed_total.p);
-                else sieve_roots<false><<<found,ROOT_THREADS>>>(primes.p,o.n,first,slots,factors.p,removed_total.p);
+                const u64 min_batch_p = (k << (o.n + 1)) + 1ULL;
+                const u64 b_end_excl = first + (slots << 1);
+                const bool fast_range = (b_end_excl >= first) && (min_batch_p >= b_end_excl);
+                if(o.pairs) {
+                    if(fast_range) sieve_roots<true,true><<<found,ROOT_THREADS>>>(primes.p,o.n,first,slots,factors.p,removed_total.p);
+                    else sieve_roots<true,false><<<found,ROOT_THREADS>>>(primes.p,o.n,first,slots,factors.p,removed_total.p);
+                } else {
+                    if(fast_range) sieve_roots<false,true><<<found,ROOT_THREADS>>>(primes.p,o.n,first,slots,factors.p,removed_total.p);
+                    else sieve_roots<false,false><<<found,ROOT_THREADS>>>(primes.p,o.n,first,slots,factors.p,removed_total.p);
+                }
                 CUDA(cudaGetLastError());CUDA(cudaDeviceSynchronize());
             }
             sieve_s+=seconds(t);np+=found;nk+=batch;

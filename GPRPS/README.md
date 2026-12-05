@@ -1,4 +1,12 @@
-# GPRPS 2.5
+# GPRPS 2.6
+
+Version 2.6 fuses small-witness multiplication (`scale_w`) directly into the
+Montgomery-fold kernel with 4-bit CUDA Graph batching, automatically reduces
+power-of-two bases (`b = 2^m -> b = 2, n' = n*m`), fixes the `5793 <= b <= 16384`
+legacy fallback, and adds stage-minimizing `tile4096` and SM-aware outer launches.
+Dual-GPU benchmarks with exact checksum and `cpp_int` verification measured
+**1.23x-1.26x** on general `b > 2`, **1.65x-1.70x** on `b = 2^m`, and
+**2.43x-2.84x** on `5793 <= b <= 16384` across RTX 4060 Laptop and RTX 5090.
 
 GPRPS is a CUDA Fermat probable-prime checker for generalized Proth/Riesel candidates
 

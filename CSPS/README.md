@@ -1,4 +1,4 @@
-# Catena Siderum Prime Search (CSPS 1.1)
+# Catena Siderum Prime Search (CSPS 1.2)
 
 CUDA Fermat PRP checking for
 
@@ -23,8 +23,14 @@ Release archives include Windows and Linux executables for sm_86, sm_89,
 sm_100 and sm_120. Native compilation/CPU startup tests do not establish
 physical-GPU validation on every target; consult release provenance.
 
+Version 1.2 upgrades the shared `fast_montgomery_core.cuh` backend (fused carry
+resolve/patch, transparent 4-bit CUDA Graph batching, `tile4096`, and SM-aware
+outer launches; **1.04x-1.06x** at 4.6M-bit scale and **1.11x-1.18x** on medium
+inputs across RTX 4060 Laptop and RTX 5090).
+
 Build scripts use CUDA C++17 and Boost headers (`BOOST_ROOT`). Linux release
-builds target Ubuntu22.04/glibc2.35 compatibility and link C++ runtimes statically.
+builds target Ubuntu 22.04 / GLIBC 2.34 compatibility with static CUDA and C++
+runtimes.
 
 ## 中文
 

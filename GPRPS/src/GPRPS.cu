@@ -2623,8 +2623,15 @@ static bool run_gprps_fast_driver(uint64_t k, uint64_t b, uint64_t n, int c, int
     if (check_mode && (ck_cfg.configured || ck_cfg.resume || !ck_cfg.path.empty())) return false; // keep legacy ckpt 100% intact
     if (check_mode && check_witness >= (1ull << 30)) return false;
 
+    uint64_t eff_b = b, eff_n = n;
+    if (b > 2 && (b & (b - 1ull)) == 0) {
+        unsigned shift_m = 0;
+        uint64_t tb = b;
+        while (tb > 1) { tb >>= 1; ++shift_m; }
+        if (n <= UINT64_MAX / shift_m) { eff_b = 2; eff_n = n * shift_m; }
+    }
     gprps_fast::GeneralPlan plan;
-    if (!gprps_fast::select_general_plan(k, b, n, 0, plan)) return false;
+    if (!gprps_fast::select_general_plan(k, eff_b, eff_n, 0, plan)) return false;
 
     const auto complete_started = std::chrono::steady_clock::now();
     const cudaStream_t stream = cudaStreamPerThread;
@@ -2634,7 +2641,7 @@ static bool run_gprps_fast_driver(uint64_t k, uint64_t b, uint64_t n, int c, int
 
     if (!check_mode) {
         // --bench-square / --bench-mul
-        const bool validate_small = (n <= 4000 && iterations <= 64);
+        const bool validate_small = (eff_n <= 4000 && iterations <= 64);
         std::vector<uint32_t> init_d(plan.active, 0), mul_d(plan.active, 0);
         uint64_t st = 0x123456789abcdef1ull ^ k ^ (b << 17) ^ (n << 3);
         for (int i = 0; i < plan.low; ++i) { st ^= st << 7; st ^= st >> 9; st ^= st << 8; init_d[i] = static_cast<uint32_t>(st % plan.radix); }
@@ -2723,9 +2730,50 @@ static bool run_gprps_fast_driver(uint64_t k, uint64_t b, uint64_t n, int c, int
     // ==================== --check MODE ====================
     using boost::multiprecision::cpp_int;
     const uint32_t w32 = static_cast<uint32_t>(check_witness);
+    const bool fuse_w = eng.can_fuse_scale_w(w32);
+    auto pow_mod_u64 = [](uint64_t base, uint64_t exp, uint64_t mod) -> uint64_t {
+        uint64_t r = 1 % mod, a = base % mod;
+        while (exp) {
+            if (exp & 1ull) r = static_cast<uint64_t>((boost::multiprecision::uint128_t(r) * a) % mod);
+            exp >>= 1;
+            if (exp) a = static_cast<uint64_t>((boost::multiprecision::uint128_t(a) * a) % mod);
+        }
+        return r;
+    };
+    auto gcd_u64 = [](uint64_t a, uint64_t b_val) -> uint64_t {
+        while (b_val) { uint64_t t = a % b_val; a = b_val; b_val = t; }
+        return a;
+    };
+    auto mod_inv_u64 = [](uint64_t a, uint64_t m) -> uint64_t {
+        int64_t t = 0, nt = 1, r = static_cast<int64_t>(m), nr = static_cast<int64_t>(a % m);
+        while (nr != 0) {
+            int64_t q = r / nr;
+            int64_t tmp = t - q * nt; t = nt; nt = tmp;
+            tmp = r - q * nr; r = nr; nr = tmp;
+        }
+        if (t < 0) t += static_cast<int64_t>(m);
+        return static_cast<uint64_t>(t);
+    };
+    bool use_b2_smooth = (eff_b == 2);
+    if (use_b2_smooth && c == -1 && check_witness > 1) {
+        const uint64_t mod_w = (static_cast<uint64_t>((boost::multiprecision::uint128_t(k % check_witness) * pow_mod_u64(2, eff_n, check_witness)) % check_witness) + check_witness - 1) % check_witness;
+        if (gcd_u64(mod_w, check_witness) != 1) use_b2_smooth = false;
+    }
+
     cudaGraph_t g_sq = nullptr, g_sqw = nullptr, g_sq8 = nullptr, g_sq64 = nullptr;
     cudaGraphExec_t e_sq = nullptr, e_sqw = nullptr, e_sq8 = nullptr, e_sq64 = nullptr;
+    cudaGraph_t g_pat4[16]{};
+    cudaGraphExec_t e_pat4[16]{};
+    bool have_pat4 = false;
+    auto launch_sqw_raw = [&]() {
+        if (fuse_w) eng.launch_square_scaled(w32, stream);
+        else { eng.launch_square(stream); eng.launch_mul_small(w32, stream); }
+    };
     auto destroy_g = [&]() {
+        for (int p = 0; p < 16; ++p) {
+            if (e_pat4[p]) cudaGraphExecDestroy(e_pat4[p]);
+            if (g_pat4[p]) cudaGraphDestroy(g_pat4[p]);
+        }
         if (e_sq64) cudaGraphExecDestroy(e_sq64); if (g_sq64) cudaGraphDestroy(g_sq64);
         if (e_sq8)  cudaGraphExecDestroy(e_sq8);  if (g_sq8)  cudaGraphDestroy(g_sq8);
         if (e_sqw)  cudaGraphExecDestroy(e_sqw);  if (g_sqw)  cudaGraphDestroy(g_sqw);
@@ -2739,8 +2787,7 @@ static bool run_gprps_fast_driver(uint64_t k, uint64_t b, uint64_t n, int c, int
             fast_redc::ck(cudaGraphInstantiate(&e_sq, g_sq, nullptr, nullptr, 0), "i sq");
 
             fast_redc::ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "c sqw");
-            eng.launch_square(stream);
-            eng.launch_mul_small(w32, stream);
+            launch_sqw_raw();
             fast_redc::ck(cudaStreamEndCapture(stream, &g_sqw), "e sqw");
             fast_redc::ck(cudaGraphInstantiate(&e_sqw, g_sqw, nullptr, nullptr, 0), "i sqw");
 
@@ -2753,6 +2800,19 @@ static bool run_gprps_fast_driver(uint64_t k, uint64_t b, uint64_t n, int c, int
             for (int i = 0; i < 64; ++i) eng.launch_square(stream);
             fast_redc::ck(cudaStreamEndCapture(stream, &g_sq64), "e sq64");
             fast_redc::ck(cudaGraphInstantiate(&e_sq64, g_sq64, nullptr, nullptr, 0), "i sq64");
+
+            if (!use_b2_smooth) {
+                for (int p = 0; p < 16; ++p) {
+                    fast_redc::ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "c p4");
+                    for (int bit = 3; bit >= 0; --bit) {
+                        if ((p >> bit) & 1) launch_sqw_raw();
+                        else eng.launch_square(stream);
+                    }
+                    fast_redc::ck(cudaStreamEndCapture(stream, &g_pat4[p]), "e p4");
+                    fast_redc::ck(cudaGraphInstantiate(&e_pat4[p], g_pat4[p], nullptr, nullptr, 0), "i p4");
+                }
+                have_pat4 = true;
+            }
         }
         auto do_sqs = [&](uint64_t cnt) {
             if (e_sq64) while (cnt >= 64) { fast_redc::ck(cudaGraphLaunch(e_sq64, stream), "l64"); cnt -= 64; }
@@ -2764,53 +2824,62 @@ static bool run_gprps_fast_driver(uint64_t k, uint64_t b, uint64_t n, int c, int
         };
         auto do_sqw = [&]() {
             if (e_sqw) fast_redc::ck(cudaGraphLaunch(e_sqw, stream), "lsw");
-            else { eng.launch_square(stream); eng.launch_mul_small(w32, stream); }
+            else launch_sqw_raw();
         };
 
         eng.upload_mont_one(stream);
         const auto wall_started = std::chrono::steady_clock::now();
         uint64_t total_bits = 0, sq_cnt = 0, mul_cnt = 0;
-        if (b == 2) {
-            // Smooth chain: compute witness^k via bits of k, then n squarings (if c == +1: exact a^(k*2^n);
-            // if c == -1: a^(k*2^n - 2) = a^(N-1) -> multiply by a^-2? No, standard binary on N-1 = k*2^n + c - 1!)
-            // Wait: for c == +1, N-1 = k*2^n! For c == -1, N-1 = k*2^n - 2 = (k*2^(n-1) - 1)*2!
-            // Actually binary with do_sqw/do_sqs on k*2^n + c - 1 is exact AND for c == -1 has trailing 1s ->
-            // EVEN BETTER: for b == 2, compute a^(k*2^n) via a^k + n squarings (1.00 sq/bit!), and if c == -1,
-            // notice a^(N-1) == 1 iff a^(k*2^n) == a^2 (mod N)!
-            // WAIT: GPRPS outputs `checksum` of a^(N-1) mod N! So for c == -1 we want exact a^(N-1) mod N!
-            // Check: if a^(k*2^n) = R, then a^(N-1) = R * a^(-2) mod N (computed on host in 0.01 ms via small modular inv!!).
+        if (use_b2_smooth) {
             int top_k = 63; while (top_k > 0 && ((k >> top_k) & 1ull) == 0) --top_k;
             for (int bit = top_k; bit >= 0; --bit) {
                 if ((k >> bit) & 1ull) { do_sqw(); ++mul_cnt; }
                 else do_sqs(1);
                 ++sq_cnt;
             }
-            const uint64_t report_step = std::max<uint64_t>(1, n / 20);
+            const uint64_t report_step = std::max<uint64_t>(1, eff_n / 20);
             uint64_t done = 0;
-            total_bits = n + static_cast<uint64_t>(top_k) + 1;
-            while (done < n) {
+            total_bits = eff_n + static_cast<uint64_t>(top_k) + 1;
+            while (done < eff_n) {
                 if (g_check_stop_requested != 0) throw GprpsInterrupted("interrupted");
-                const uint64_t step = std::min<uint64_t>(report_step, n - done);
+                const uint64_t step = std::min<uint64_t>(report_step, eff_n - done);
                 do_sqs(step);
                 done += step; sq_cnt += step;
                 fast_redc::ck(cudaStreamSynchronize(stream), "psync");
             }
         } else {
-            // General base b > 2: exact binary exponentiation on N - 1 = k * b^n + c - 1 using fast 6us mul_small!
+            // General base b > 2: exact binary exponentiation on N - 1 = k * b^n + c - 1 with fused scale_w + 4-bit graph batching!
             cpp_int exp_n = cpp_int(k) * gprps_fast::fast_pow_u64(b, n) + c - 1;
             total_bits = boost::multiprecision::msb(exp_n) + 1;
             uint64_t done = 0, last_sync = 0;
             while (done < total_bits) {
                 if (g_check_stop_requested != 0) throw GprpsInterrupted("interrupted");
-                const unsigned bit = static_cast<unsigned>(total_bits - 1 - done);
-                if (boost::multiprecision::bit_test(exp_n, bit)) {
-                    do_sqw(); ++sq_cnt; ++mul_cnt; ++done;
+                if (have_pat4 && done + 4 <= total_bits) {
+                    unsigned pat = 0;
+                    for (int j = 0; j < 4; ++j) {
+                        pat = (pat << 1) | (boost::multiprecision::bit_test(exp_n, static_cast<unsigned>(total_bits - 1 - (done + j))) ? 1u : 0u);
+                    }
+                    if (pat == 0u && done + 8 <= total_bits) {
+                        uint64_t run = 4;
+                        while (done + run < total_bits && !boost::multiprecision::bit_test(exp_n, static_cast<unsigned>(total_bits - 1 - (done + run)))) ++run;
+                        do_sqs(run); sq_cnt += run; done += run;
+                    } else {
+                        fast_redc::ck(cudaGraphLaunch(e_pat4[pat], stream), "lp4");
+                        sq_cnt += 4;
+                        mul_cnt += (pat & 1u) + ((pat >> 1) & 1u) + ((pat >> 2) & 1u) + ((pat >> 3) & 1u);
+                        done += 4;
+                    }
                 } else {
-                    uint64_t run = 1;
-                    while (done + run < total_bits && !boost::multiprecision::bit_test(exp_n, static_cast<unsigned>(total_bits - 1 - (done + run)))) ++run;
-                    do_sqs(run); sq_cnt += run; done += run;
+                    const unsigned bit = static_cast<unsigned>(total_bits - 1 - done);
+                    if (boost::multiprecision::bit_test(exp_n, bit)) {
+                        do_sqw(); ++sq_cnt; ++mul_cnt; ++done;
+                    } else {
+                        uint64_t run = 1;
+                        while (done + run < total_bits && !boost::multiprecision::bit_test(exp_n, static_cast<unsigned>(total_bits - 1 - (done + run)))) ++run;
+                        do_sqs(run); sq_cnt += run; done += run;
+                    }
                 }
-                if (done - last_sync >= 4096 || done == total_bits) {
+                if (done - last_sync >= 16384 || done == total_bits) {
                     fast_redc::ck(cudaStreamSynchronize(stream), "gsync");
                     last_sync = done;
                 }
@@ -2821,25 +2890,20 @@ static bool run_gprps_fast_driver(uint64_t k, uint64_t b, uint64_t n, int c, int
         int subs = gprps_fast::canonicalize_general(res_d, plan.low, plan.active, plan.radix, plan.D, c);
         destroy_g();
 
-        // For b == 2 and c == -1: res_d holds a^(k*2^n) mod N; divide by w^2 mod N on host to get exact a^(N-1) mod N!
+        // For eff_b == 2 and c == -1: res_d holds a^(k*2^eff_n) mod N; divide by w^2 mod N on host to get exact a^(N-1) mod N!
         cpp_int final_res = 0;
         uint64_t ck0 = 0, ck1 = 0;
         bool is_one = false;
-        if (b == 2 && c == -1) {
+        if (use_b2_smooth && c == -1) {
             cpp_int val = gprps_fast::digits_to_cpp_int(res_d, plan.active, plan.radix, true, plan.g);
-            cpp_int N = (cpp_int(k) << n) - 1;
-            cpp_int w2 = cpp_int(check_witness) * check_witness;
-            // Exact small division modulo N: divide by w twice using exact inverse of w mod N!
-            // Since gcd(w, N) == 1 (or if not, composite!), compute val / w^2 mod N via 2 linear steps!
+            cpp_int N = (cpp_int(k) << eff_n) - 1;
             for (int t = 0; t < 2; ++t) {
                 uint64_t nw = static_cast<uint64_t>(N % check_witness);
                 if (nw == 0) { val = 0; break; }
-                // Find s in [0, w-1] such that (val + s*N) % w == 0
                 uint64_t vw = static_cast<uint64_t>(val % check_witness);
                 if (vw != 0) {
-                    uint64_t inv_nw = 1;
-                    for (uint64_t u = 1; u < check_witness; ++u) if ((nw * u) % check_witness == 1) { inv_nw = u; break; }
-                    uint64_t s = ((check_witness - vw) * inv_nw) % check_witness;
+                    uint64_t inv_nw = mod_inv_u64(nw, check_witness);
+                    uint64_t s = static_cast<uint64_t>((boost::multiprecision::uint128_t(check_witness - vw) * inv_nw) % check_witness);
                     val += N * s;
                 }
                 val /= check_witness;
@@ -4871,7 +4935,7 @@ void display_banner() {
     printf("%s\n","    `Y8bood8P'   Y8P o888o       Y8P o888o  o888o Y8P o888o       Y8P 8''88888P'  Y8P  ");
     printf("%s\n","\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220");
     printf("%s\n","                         Generalized-Proth/Riesel-Prime-Seeker                         ");
-    printf("%s\n","                           Version 2.5 CUDA by A.P. Dec 2026                           ");
+    printf("%s\n","                           Version 2.6 CUDA by A.P. Dec 2026                           ");
 }
 
 void usage(const char* argv0) {

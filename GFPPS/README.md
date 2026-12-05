@@ -1,7 +1,11 @@
-# GFPPS 1.2
+# GFPPS 1.3
 
-Version 1.2 also supports exact `n!/d+/-1` and `n#/q+/-1`, with independently
-bound divisor checkpoints. See [quotient inputs and host-library packaging](QUOTIENTS.md).
+Version 1.3 upgrades the shared `fast_montgomery_core.cuh` backend with fused
+single-block carry resolve/patch, transparent 4-bit CUDA Graph batching,
+stage-minimizing `tile4096` selection, and SM-aware outer threadblock sizing
+(**1.11x-1.13x** on RTX 4060 Laptop, **1.17x-1.18x** on RTX 5090; `GFPPS001` and
+`GFPPS002` checkpoints remain 100% compatible). Exact `n!/d+/-1` and `n#/q+/-1`
+divisor checks remain supported; see [quotient inputs and host-library packaging](QUOTIENTS.md).
 
 **Generalized Factorial / Primorial Prime Seeker** performs a Fermat
 probable-prime check of one explicit `k*n!+1`, `k*n!-1`, `k*n#+1`, or `k*n#-1`.

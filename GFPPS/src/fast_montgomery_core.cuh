@@ -1278,6 +1278,118 @@ __global__ __launch_bounds__(128, 6) void crt_cyclic_add_carry_kernel(
     }
 }
 
+// Fused single-block warp-shuffle carry resolver + inline head patch + cooperative parallel long-block patch!
+// Eliminates 3 full-grid patch_unsigned_carry_kernel launches per bit (100% exact even on all-mask padding blocks).
+template<bool CyclicWrap>
+__global__ void resolve_and_patch_unsigned_kernel(
+    const UCarryMap* __restrict__ block_maps,
+    uint32_t* __restrict__ out_u32,
+    int out_len, int num_blocks, int g) {
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int num_warps = (num_blocks + 31) >> 5;
+    const uint32_t mask = (1u << g) - 1u;
+    __shared__ UCarryMap warp_agg[32];
+    __shared__ uint64_t sh_wrap;
+    __shared__ uint32_t sh_long_cnt;
+    __shared__ int sh_long_blk[1024];
+    __shared__ uint32_t sh_long_c[1024];
+    __shared__ uint32_t sh_first_non_mask;
+
+    if (tid == 0) { sh_wrap = 0ull; sh_long_cnt = 0u; }
+    __syncthreads();
+
+    UCarryMap v = (tid < num_blocks) ? block_maps[tid] : UCarryMap{0, UINT64_MAX};
+    UCarryMap wscan = warp_scan_ucm(v, lane);
+    const int last_lane = min(31, num_blocks - 1 - (warp << 5));
+    if (warp < num_warps && lane == last_lane) warp_agg[warp] = wscan;
+    __syncthreads();
+
+    if (warp == 0) {
+        UCarryMap wa = (lane < num_warps) ? warp_agg[lane] : UCarryMap{0, UINT64_MAX};
+        wa = warp_scan_ucm(wa, lane);
+        if (lane < num_warps) warp_agg[lane] = wa;
+        if constexpr (CyclicWrap) {
+            if (lane == num_warps - 1) {
+                const uint64_t w1 = eval_ucm(wa, 0);
+                const uint64_t w2 = eval_ucm(wa, w1);
+                sh_wrap = w2;
+            }
+        }
+    }
+    __syncthreads();
+
+    UCarryMap total_incl = (warp > 0 && tid < num_blocks) ? compose_ucm(warp_agg[warp - 1], wscan) : wscan;
+    UCarryMap prev_in_warp = shfl_up_ucm(total_incl, 1);
+    if (tid < num_blocks) {
+        const uint64_t wrap_in = CyclicWrap ? sh_wrap : 0ull;
+        uint64_t cin = wrap_in;
+        if (tid > 0) {
+            UCarryMap excl = (lane == 0) ? warp_agg[warp - 1] : prev_in_warp;
+            cin = eval_ucm(excl, wrap_in);
+        }
+        if (cin != 0ull) {
+            const int b_start = tid * kCarryBlockLimbs;
+            const int b_end = min(out_len, b_start + kCarryBlockLimbs);
+            const int head_end = min(b_end, b_start + 8);
+            uint64_t c = cin;
+            for (int i = b_start; i < head_end && c != 0ull; ++i) {
+                const uint64_t val = static_cast<uint64_t>(out_u32[i]) + c;
+                out_u32[i] = static_cast<uint32_t>(val & mask);
+                c = val >> g;
+            }
+            if (c != 0ull && head_end < b_end) {
+                const uint32_t slot = atomicAdd(&sh_long_cnt, 1u);
+                sh_long_blk[slot] = tid;
+                sh_long_c[slot] = static_cast<uint32_t>(c);
+            }
+        }
+    }
+    __syncthreads();
+
+    const uint32_t long_cnt = sh_long_cnt;
+    for (uint32_t li = 0; li < long_cnt; ++li) {
+        const int blk = sh_long_blk[li];
+        const uint32_t c_in = sh_long_c[li];
+        const int b_start = blk * kCarryBlockLimbs;
+        const int b_len = min(kCarryBlockLimbs, out_len - b_start);
+        const int active_threads = b_len >> 3;
+        if (tid == 0) sh_first_non_mask = static_cast<uint32_t>(active_threads);
+        __syncthreads();
+
+        uint32_t d[8];
+        if (tid >= 1 && tid < active_threads) {
+            const int base = b_start + (tid << 3);
+            bool all_mask = true;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                d[j] = out_u32[base + j];
+                all_mask &= (d[j] == mask);
+            }
+            if (!all_mask) atomicMin(&sh_first_non_mask, static_cast<uint32_t>(tid));
+        }
+        __syncthreads();
+
+        const int stop_tid = static_cast<int>(sh_first_non_mask);
+        if (tid >= 1 && tid < active_threads) {
+            const int base = b_start + (tid << 3);
+            if (tid < stop_tid) {
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) out_u32[base + j] = 0u;
+            } else if (tid == stop_tid) {
+                uint64_t c = c_in;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    if (c == 0ull) break;
+                    const uint64_t val = static_cast<uint64_t>(d[j]) + c;
+                    out_u32[base + j] = static_cast<uint32_t>(val & mask);
+                    c = val >> g;
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
 // Single-block warp-shuffle block-carry-in resolver (supports up to 1024 blocks = 20M+ bits)!
 template<bool CyclicWrap>
 __global__ void resolve_unsigned_block_cin_kernel(
@@ -1642,8 +1754,26 @@ static std::vector<uint2> make_small_pyramid_twiddles(int tile_log, uint32_t p, 
 }
 
 struct NttPlan {
-    int outer_m = 1, pow2_log = 5, len = 32, tile_log = 5;
+    int outer_m = 1, pow2_log = 5, len = 32, tile_log = 5, sm_count = 64;
     bool outer_radix6 = false;
+
+    static int count_outer_stages(int om, int s, int tl) {
+        int cnt = (om > 1) ? 1 : 0;
+        const bool r6 = (om == 3) && (s > tl) && (((s - tl) % 4) == 1);
+        int st = s - (r6 ? 1 : 0);
+        const bool pref16 = ((st - tl) % 3) != 0;
+        if (pref16) while (st - 4 >= tl) { ++cnt; st -= 4; }
+        while (st - 3 >= tl) { ++cnt; st -= 3; }
+        while (st - 2 >= tl) { ++cnt; st -= 2; }
+        while (st - 1 >= tl) { ++cnt; st -= 1; }
+        return cnt;
+    }
+
+    int outer_th(int work) const {
+        if (work <= sm_count * 64) return 64;
+        if (work <= sm_count * 128) return 128;
+        return 256;
+    }
     uint2 scale_inv0{}, scale_inv1{};
     uint32_t *outer_fwd0 = nullptr, *outer_fwd1 = nullptr, *outer_inv0 = nullptr, *outer_inv1 = nullptr;
     std::vector<StagePlan> stages;
@@ -1653,8 +1783,12 @@ struct NttPlan {
 
     void init(int om, int s, std::vector<void*>& allocs) {
         outer_m = om; pow2_log = s; len = om * (1 << s);
-        // Pick optimal tile_log: 12 if radix6 benefits (3*2^17 -> 17-12=5=1+4), else 11 if s>=11, else s (5..10)!
-        if (s >= 12 && om == 3 && ((s - 12) % 4) == 1) tile_log = 12;
+        int dev = 0, sms = 64;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && sms > 0) {
+            sm_count = sms;
+        }
+        if (s >= 12 && count_outer_stages(om, s, 12) < count_outer_stages(om, s, 11)) tile_log = 12;
         else if (s >= 11) tile_log = 11;
         else tile_log = s;
         outer_radix6 = (om == 3) && (s > tile_log) && (((s - tile_log) % 4) == 1);
@@ -1724,24 +1858,24 @@ struct NttPlan {
     template<int FirstMode>
     void launch_outer_dif(const uint32_t* u32_src, uint32_t* dst0, uint32_t* dst1,
                           int active, bool& consumed, cudaStream_t stream) const {
-        const int th = 256;
-        auto gx = [th](int w) { return std::max(1, (w + th - 1) / th); };
+        auto gx = [](int w, int th) { return std::max(1, (w + th - 1) / th); };
         consumed = false;
         if (outer_radix6) {
-            const int U = 1 << (pow2_log - 1);
-            ntt_radix6_dif_kernel<FirstMode><<<dim3(gx(U), 2), th, 0, stream>>>(u32_src, dst0, dst1, outer_fwd0, outer_fwd1, U, active);
+            const int U = 1 << (pow2_log - 1), th = outer_th(U);
+            ntt_radix6_dif_kernel<FirstMode><<<dim3(gx(U, th), 2), th, 0, stream>>>(u32_src, dst0, dst1, outer_fwd0, outer_fwd1, U, active);
             consumed = true;
         } else if (outer_m == 3) {
-            const int n2 = 1 << pow2_log;
-            ntt_radix3_dif_kernel<FirstMode><<<dim3(gx(n2), 2), th, 0, stream>>>(u32_src, dst0, dst1, outer_fwd0, outer_fwd1, n2, active);
+            const int n2 = 1 << pow2_log, th = outer_th(n2);
+            ntt_radix3_dif_kernel<FirstMode><<<dim3(gx(n2, th), 2), th, 0, stream>>>(u32_src, dst0, dst1, outer_fwd0, outer_fwd1, n2, active);
             consumed = true;
         } else if (outer_m == 5) {
-            const int n2 = 1 << pow2_log;
-            ntt_radix5_dif_kernel<FirstMode><<<dim3(gx(n2), 2), th, 0, stream>>>(u32_src, dst0, dst1, outer_fwd0, outer_fwd1, n2, active);
+            const int n2 = 1 << pow2_log, th = outer_th(n2);
+            ntt_radix5_dif_kernel<FirstMode><<<dim3(gx(n2, th), 2), th, 0, stream>>>(u32_src, dst0, dst1, outer_fwd0, outer_fwd1, n2, active);
             consumed = true;
         }
         for (const auto& sp : stages) {
-            const dim3 gr(gx(sp.groups), 2);
+            const int th = outer_th(sp.groups);
+            const dim3 gr(gx(sp.groups, th), 2);
             if (!consumed) {
                 if (sp.radix == 16) ntt_radix16_dif_kernel<FirstMode><<<gr, th, 0, stream>>>(u32_src, dst0, dst1, sp.w_fwd0, sp.w_fwd1, sp.unit_log, sp.groups, active);
                 else if (sp.radix == 8) ntt_radix8_dif_kernel<FirstMode><<<gr, th, 0, stream>>>(u32_src, dst0, dst1, sp.w_fwd0, sp.w_fwd1, sp.unit_log, sp.groups, active);
@@ -1785,25 +1919,25 @@ struct NttPlan {
     }
 
     void launch_outer_dit(uint32_t* dst0, uint32_t* dst1, cudaStream_t stream) const {
-        const int th = 256;
-        auto gx = [th](int w) { return std::max(1, (w + th - 1) / th); };
+        auto gx = [](int w, int th) { return std::max(1, (w + th - 1) / th); };
         for (int i = static_cast<int>(stages.size()) - 1; i >= 0; --i) {
             const auto& sp = stages[i];
-            const dim3 gr(gx(sp.groups), 2);
+            const int th = outer_th(sp.groups);
+            const dim3 gr(gx(sp.groups, th), 2);
             if (sp.radix == 16) ntt_radix16_dit_kernel<<<gr, th, 0, stream>>>(dst0, dst1, sp.w_inv0, sp.w_inv1, sp.unit_log, sp.groups);
             else if (sp.radix == 8) ntt_radix8_dit_kernel<<<gr, th, 0, stream>>>(dst0, dst1, sp.w_inv0, sp.w_inv1, sp.unit_log, sp.groups);
             else if (sp.radix == 4) ntt_radix4_dit_kernel<<<gr, th, 0, stream>>>(dst0, dst1, sp.w_inv0, sp.w_inv1, sp.unit_log, sp.groups);
             else ntt_radix2_dit_kernel<<<gr, th, 0, stream>>>(dst0, dst1, sp.w_inv0, sp.w_inv1, sp.unit_log, sp.groups);
         }
         if (outer_radix6) {
-            const int U = 1 << (pow2_log - 1);
-            ntt_radix6_dit_kernel<<<dim3(gx(U), 2), th, 0, stream>>>(dst0, dst1, outer_inv0, outer_inv1, U);
+            const int U = 1 << (pow2_log - 1), th = outer_th(U);
+            ntt_radix6_dit_kernel<<<dim3(gx(U, th), 2), th, 0, stream>>>(dst0, dst1, outer_inv0, outer_inv1, U);
         } else if (outer_m == 3) {
-            const int n2 = 1 << pow2_log;
-            ntt_radix3_dit_kernel<<<dim3(gx(n2), 2), th, 0, stream>>>(dst0, dst1, outer_inv0, outer_inv1, n2);
+            const int n2 = 1 << pow2_log, th = outer_th(n2);
+            ntt_radix3_dit_kernel<<<dim3(gx(n2, th), 2), th, 0, stream>>>(dst0, dst1, outer_inv0, outer_inv1, n2);
         } else if (outer_m == 5) {
-            const int n2 = 1 << pow2_log;
-            ntt_radix5_dit_kernel<<<dim3(gx(n2), 2), th, 0, stream>>>(dst0, dst1, outer_inv0, outer_inv1, n2);
+            const int n2 = 1 << pow2_log, th = outer_th(n2);
+            ntt_radix5_dit_kernel<<<dim3(gx(n2, th), 2), th, 0, stream>>>(dst0, dst1, outer_inv0, outer_inv1, n2);
         }
     }
 
@@ -1892,6 +2026,11 @@ class FastMontgomeryEngine {
 
     cudaGraph_t graphs_[2]{nullptr, nullptr};
     cudaGraphExec_t exec_[2]{nullptr, nullptr};
+    cudaGraph_t graphs4_[16]{};
+    cudaGraphExec_t exec4_[16]{};
+    bool have_graphs4_ = false;
+    uint32_t pending_pat_ = 0u;
+    int pending_bits_ = 0;
 
     template<typename T>
     T* dmalloc(size_t count) {
@@ -1902,18 +2041,27 @@ class FastMontgomeryEngine {
     }
 
     int rth(int nb) const { return std::max(32, std::min(1024, ((nb + 31) / 32) * 32)); }
+    int rth_fused(int nb) const { return std::max(128, std::min(1024, ((nb + 31) / 32) * 32)); }
+
+    template<bool CyclicWrap>
+    void launch_resolve_patch(uint32_t* out_u32, int out_len, int nb) {
+        if (nb <= (CyclicWrap ? 32 : 1024)) {
+            fast_detail::resolve_and_patch_unsigned_kernel<CyclicWrap><<<1, rth_fused(nb), 0, stream_>>>(
+                u_maps_, out_u32, out_len, nb, g_);
+        } else {
+            fast_detail::resolve_unsigned_block_cin_kernel<CyclicWrap><<<1, rth(nb), 0, stream_>>>(
+                u_maps_, u_cin_, nb);
+            fast_detail::patch_unsigned_carry_kernel<<<nb, fast_detail::kCarryThreads, 0, stream_>>>(
+                out_u32, u_cin_, out_len, g_);
+        }
+    }
 
     void full_mul_mod_R(const uint32_t* x_u32, const uint32_t* c0, const uint32_t* c1,
                         uint32_t* out_u32, uint32_t add0 = 0) {
         ntt_full_.convolve<false, 1>(x_u32, r0_, r1_, c0, c1, m_, stream_);
         fast_detail::crt_linear_scale_carry_kernel<<<nb_m_, fast_detail::kCarryThreads, 0, stream_>>>(
             r0_, r1_, out_u32, u_maps_, 2 * m_ - 1, m_, g_, 1u, add0);
-        if (nb_m_ > 1) {
-            fast_detail::resolve_unsigned_block_cin_kernel<false><<<1, rth(nb_m_), 0, stream_>>>(
-                u_maps_, u_cin_, nb_m_);
-            fast_detail::patch_unsigned_carry_kernel<<<nb_m_, fast_detail::kCarryThreads, 0, stream_>>>(
-                out_u32, u_cin_, m_, g_);
-        }
+        if (nb_m_ > 1) launch_resolve_patch<false>(out_u32, m_, nb_m_);
     }
 
     void mont(const uint32_t* x, const uint32_t* y, uint32_t* out,
@@ -1929,28 +2077,15 @@ class FastMontgomeryEngine {
         }
         fast_detail::crt_linear_scale_carry_kernel<<<nb_2m_, fast_detail::kCarryThreads, 0, stream_>>>(
             r0_, r1_, t_u32_, u_maps_, 2 * m_ - 1, 2 * m_, g_, scale_a, 0u);
-        if (nb_2m_ > 1) {
-            fast_detail::resolve_unsigned_block_cin_kernel<false><<<1, rth(nb_2m_), 0, stream_>>>(
-                u_maps_, u_cin_, nb_2m_);
-            fast_detail::patch_unsigned_carry_kernel<<<nb_2m_, fast_detail::kCarryThreads, 0, stream_>>>(
-                t_u32_, u_cin_, 2 * m_, g_);
-        }
+        if (nb_2m_ > 1) launch_resolve_patch<false>(t_u32_, 2 * m_, nb_2m_);
         ntt_full_.convolve<false, 1>(t_u32_, r0_, r1_, fi0_, fi1_, m_, stream_);
         fast_detail::crt_linear_scale_carry_kernel<<<nb_m_, fast_detail::kCarryThreads, 0, stream_>>>(
             r0_, r1_, q_u32_, u_maps_, 2 * m_ - 1, m_, g_, 1u, 0u);
-        if (nb_m_ > 1) {
-            fast_detail::resolve_unsigned_block_cin_kernel<false><<<1, rth(nb_m_), 0, stream_>>>(
-                u_maps_, u_cin_, nb_m_);
-            fast_detail::patch_unsigned_carry_kernel<<<nb_m_, fast_detail::kCarryThreads, 0, stream_>>>(
-                q_u32_, u_cin_, m_, g_);
-        }
+        if (nb_m_ > 1) launch_resolve_patch<false>(q_u32_, m_, nb_m_);
         ntt_half_.convolve<false, 2>(q_u32_, r0_, r1_, hn0_, hn1_, m_, stream_);
         fast_detail::crt_cyclic_add_carry_kernel<<<nb_m_, fast_detail::kCarryThreads, 0, stream_>>>(
             r0_, r1_, t_u32_, out, u_maps_, m_, g_);
-        fast_detail::resolve_unsigned_block_cin_kernel<true><<<1, rth(nb_m_), 0, stream_>>>(
-            u_maps_, u_cin_, nb_m_);
-        fast_detail::patch_unsigned_carry_kernel<<<nb_m_, fast_detail::kCarryThreads, 0, stream_>>>(
-            out, u_cin_, m_, g_);
+        launch_resolve_patch<true>(out, m_, nb_m_);
     }
 
     void put_raw(uint32_t* dst, const cpp_int& z) {
@@ -1976,7 +2111,26 @@ class FastMontgomeryEngine {
         }
     }
 
+    void flush_pending() {
+        if (pending_bits_ == 0) return;
+        for (int b = pending_bits_ - 1; b >= 0; --b) {
+            const bool mul = ((pending_pat_ >> b) & 1u) != 0u;
+            if (exec_[mul ? 1 : 0]) {
+                ck(cudaGraphLaunch(exec_[mul ? 1 : 0], stream_), "launch step flush");
+            } else {
+                mont(d_state_, d_state_, d_state_, true, mul ? witness_ : 1u);
+            }
+        }
+        pending_pat_ = 0u;
+        pending_bits_ = 0;
+    }
+
     void release() noexcept {
+        for (int p = 0; p < 16; ++p) {
+            if (exec4_[p]) { cudaGraphExecDestroy(exec4_[p]); exec4_[p] = nullptr; }
+            if (graphs4_[p]) { cudaGraphDestroy(graphs4_[p]); graphs4_[p] = nullptr; }
+        }
+        have_graphs4_ = false;
         for (int i = 0; i < 2; ++i) {
             if (exec_[i]) { cudaGraphExecDestroy(exec_[i]); exec_[i] = nullptr; }
             if (graphs_[i]) { cudaGraphDestroy(graphs_[i]); graphs_[i] = nullptr; }
@@ -2129,6 +2283,17 @@ public:
                     ck(cudaStreamEndCapture(stream_, &graphs_[i]), "end step");
                     ck(cudaGraphInstantiate(&exec_[i], graphs_[i], nullptr, nullptr, 0), "inst step");
                 }
+                if (nbits >= 1024) {
+                    for (int p = 0; p < 16; ++p) {
+                        ck(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal), "cap step4");
+                        for (int bit = 3; bit >= 0; --bit) {
+                            mont(d_state_, d_state_, d_state_, true, ((p >> bit) & 1) ? witness_ : 1u);
+                        }
+                        ck(cudaStreamEndCapture(stream_, &graphs4_[p]), "end step4");
+                        ck(cudaGraphInstantiate(&exec4_[p], graphs4_[p], nullptr, nullptr, 0), "inst step4");
+                    }
+                    have_graphs4_ = true;
+                }
             }
             ck(cudaStreamSynchronize(stream_), "init sync");
             std::cout << "montgomery: ext_radix_bits=" << ext_bits_ << ", ext_limbs=" << m_ext_
@@ -2145,6 +2310,7 @@ public:
     const cpp_int& r() const { return radix_power_; }
 
     void set_canonical(const cpp_int& val_in) {
+        pending_pat_ = 0u; pending_bits_ = 0;
         cpp_int val = val_in;
         if (val >= n_) val %= n_;
         put_raw(d_tmp_, val);
@@ -2153,6 +2319,15 @@ public:
     }
 
     void step(bool multiply) {
+        if (have_graphs4_) {
+            pending_pat_ = (pending_pat_ << 1) | (multiply ? 1u : 0u);
+            if (++pending_bits_ == 4) {
+                ck(cudaGraphLaunch(exec4_[pending_pat_], stream_), "launch step4");
+                pending_pat_ = 0u;
+                pending_bits_ = 0;
+            }
+            return;
+        }
         if (exec_[multiply ? 1 : 0]) {
             ck(cudaGraphLaunch(exec_[multiply ? 1 : 0], stream_), "launch step");
         } else {
@@ -2161,6 +2336,7 @@ public:
     }
 
     void check() {
+        flush_pending();
         ck(cudaGetLastError(), "last launch");
         ck(cudaStreamSynchronize(stream_), "synchronize");
     }

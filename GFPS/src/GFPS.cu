@@ -68,8 +68,8 @@ struct ModInfo {
 constexpr ModInfo kMods[] = {
     {998244353u, 3u},
     {1004535809u, 3u},
-    {469762049u, 3u},
-    {1224736769u, 3u},
+    {975175681u, 17u},
+    {943718401u, 7u},
 };
 
 // Runtime throttling controls. NTT blocks are selected from transform size and
@@ -795,7 +795,7 @@ __global__ void ntt_stage_3_kernel(uint32_t* r0, uint32_t* r1, uint32_t* r2,
                                    int len, int butterflies) {
     constexpr uint32_t p0 = 998244353u;
     constexpr uint32_t p1 = 1004535809u;
-    constexpr uint32_t p2 = 469762049u;
+    constexpr uint32_t p2 = 975175681u;
     const int id = blockIdx.x * blockDim.x + threadIdx.x;
     const int total = gridDim.x * blockDim.x;
     for (int idx = id + blockIdx.y * total; idx < butterflies; idx += total * gridDim.y) {
@@ -811,7 +811,7 @@ __global__ void ntt_stage2_3_kernel(uint32_t* r0, uint32_t* r1, uint32_t* r2,
                                     int len, int groups) {
     constexpr uint32_t p0 = 998244353u;
     constexpr uint32_t p1 = 1004535809u;
-    constexpr uint32_t p2 = 469762049u;
+    constexpr uint32_t p2 = 975175681u;
     const int id = blockIdx.x * blockDim.x + threadIdx.x;
     const int total = gridDim.x * blockDim.x;
     for (int idx = id + blockIdx.y * total; idx < groups; idx += total * gridDim.y) {
@@ -824,7 +824,7 @@ __global__ void ntt_stage2_3_kernel(uint32_t* r0, uint32_t* r1, uint32_t* r2,
 __global__ void pointwise_square3_kernel(uint32_t* r0, uint32_t* r1, uint32_t* r2, int len) {
     constexpr uint32_t p0 = 998244353u;
     constexpr uint32_t p1 = 1004535809u;
-    constexpr uint32_t p2 = 469762049u;
+    constexpr uint32_t p2 = 975175681u;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= len) return;
     r0[i] = static_cast<uint32_t>((static_cast<uint64_t>(r0[i]) * r0[i]) % p0);
@@ -836,7 +836,7 @@ __global__ void scale3_kernel(uint32_t* r0, uint32_t* r1, uint32_t* r2, int len,
                               uint32_t inv0, uint32_t inv1, uint32_t inv2) {
     constexpr uint32_t p0 = 998244353u;
     constexpr uint32_t p1 = 1004535809u;
-    constexpr uint32_t p2 = 469762049u;
+    constexpr uint32_t p2 = 975175681u;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= len) return;
     r0[i] = static_cast<uint32_t>((static_cast<uint64_t>(r0[i]) * inv0) % p0);
@@ -874,8 +874,8 @@ __global__ void ntt_stage_4_kernel(uint32_t* r0, uint32_t* r1, uint32_t* r2, uin
                                    int len, int butterflies) {
     constexpr uint32_t p0 = 998244353u;
     constexpr uint32_t p1 = 1004535809u;
-    constexpr uint32_t p2 = 469762049u;
-    constexpr uint32_t p3 = 1224736769u;
+    constexpr uint32_t p2 = 975175681u;
+    constexpr uint32_t p3 = 943718401u;
     const int id = blockIdx.x * blockDim.x + threadIdx.x;
     const int total = gridDim.x * blockDim.x;
     for (int idx = id + blockIdx.y * total; idx < butterflies; idx += total * gridDim.y) {
@@ -894,8 +894,8 @@ __global__ void ntt_stage2_4_kernel(uint32_t* r0, uint32_t* r1, uint32_t* r2, ui
                                     int len, int groups) {
     constexpr uint32_t p0 = 998244353u;
     constexpr uint32_t p1 = 1004535809u;
-    constexpr uint32_t p2 = 469762049u;
-    constexpr uint32_t p3 = 1224736769u;
+    constexpr uint32_t p2 = 975175681u;
+    constexpr uint32_t p3 = 943718401u;
     const int id = blockIdx.x * blockDim.x + threadIdx.x;
     const int total = gridDim.x * blockDim.x;
     for (int idx = id + blockIdx.y * total; idx < groups; idx += total * gridDim.y) {
@@ -909,8 +909,8 @@ __global__ void ntt_stage2_4_kernel(uint32_t* r0, uint32_t* r1, uint32_t* r2, ui
 __global__ void pointwise_square4_kernel(uint32_t* r0, uint32_t* r1, uint32_t* r2, uint32_t* r3, int len) {
     constexpr uint32_t p0 = 998244353u;
     constexpr uint32_t p1 = 1004535809u;
-    constexpr uint32_t p2 = 469762049u;
-    constexpr uint32_t p3 = 1224736769u;
+    constexpr uint32_t p2 = 975175681u;
+    constexpr uint32_t p3 = 943718401u;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= len) return;
     r0[i] = static_cast<uint32_t>((static_cast<uint64_t>(r0[i]) * r0[i]) % p0);
@@ -928,17 +928,17 @@ __global__ void twist_rns_kernel(uint32_t* r0, uint32_t* r1, uint32_t* r2,
     if (i >= m) return;
     r0[i] = static_cast<uint32_t>((static_cast<uint64_t>(r0[i]) * twist[i]) % 998244353u);
     r1[i] = static_cast<uint32_t>((static_cast<uint64_t>(r1[i]) * twist[m + i]) % 1004535809u);
-    r2[i] = static_cast<uint32_t>((static_cast<uint64_t>(r2[i]) * twist[2*m + i]) % 469762049u);
+    r2[i] = static_cast<uint32_t>((static_cast<uint64_t>(r2[i]) * twist[2*m + i]) % 975175681u);
     if (mod_count == 4)
-        r3[i] = static_cast<uint32_t>((static_cast<uint64_t>(r3[i]) * twist[3*m + i]) % 1224736769u);
+        r3[i] = static_cast<uint32_t>((static_cast<uint64_t>(r3[i]) * twist[3*m + i]) % 943718401u);
 }
 
 __global__ void scale4_kernel(uint32_t* r0, uint32_t* r1, uint32_t* r2, uint32_t* r3, int len,
                               uint32_t inv0, uint32_t inv1, uint32_t inv2, uint32_t inv3) {
     constexpr uint32_t p0 = 998244353u;
     constexpr uint32_t p1 = 1004535809u;
-    constexpr uint32_t p2 = 469762049u;
-    constexpr uint32_t p3 = 1224736769u;
+    constexpr uint32_t p2 = 975175681u;
+    constexpr uint32_t p3 = 943718401u;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= len) return;
     r0[i] = static_cast<uint32_t>((static_cast<uint64_t>(r0[i]) * inv0) % p0);
@@ -976,8 +976,8 @@ __global__ void ntt_dif_stage2_rns_kernel(uint32_t* r0, uint32_t* r1,
          idx+=blockDim.x*gridDim.x) {
         dif_stage2_apply<998244353u>(r0,tw0+off_big,tw0+off_small,len,idx);
         dif_stage2_apply<1004535809u>(r1,tw1+off_big,tw1+off_small,len,idx);
-        dif_stage2_apply<469762049u>(r2,tw2+off_big,tw2+off_small,len,idx);
-        if(mod_count==4) dif_stage2_apply<1224736769u>(r3,tw3+off_big,tw3+off_small,len,idx);
+        dif_stage2_apply<975175681u>(r2,tw2+off_big,tw2+off_small,len,idx);
+        if(mod_count==4) dif_stage2_apply<943718401u>(r3,tw3+off_big,tw3+off_small,len,idx);
     }
 }
 
@@ -1009,15 +1009,15 @@ __global__ void ntt_shared1024_rns_kernel(uint32_t* r0, uint32_t* r1,
         if(forward) {
             dif_stage2_apply<998244353u>(a0,tr0+off_big,tr0+off_small,1<<high,lane);
             dif_stage2_apply<1004535809u>(a1,tr1+off_big,tr1+off_small,1<<high,lane);
-            dif_stage2_apply<469762049u>(a2,tr2+off_big,tr2+off_small,1<<high,lane);
+            dif_stage2_apply<975175681u>(a2,tr2+off_big,tr2+off_small,1<<high,lane);
             if(mod_count==4)
-                dif_stage2_apply<1224736769u>(a3,tr3+off_big,tr3+off_small,1<<high,lane);
+                dif_stage2_apply<943718401u>(a3,tr3+off_big,tr3+off_small,1<<high,lane);
         } else {
             ntt_stage2_apply(a0,tr0+off_small,tr0+off_big,1<<high,lane,998244353u);
             ntt_stage2_apply(a1,tr1+off_small,tr1+off_big,1<<high,lane,1004535809u);
-            ntt_stage2_apply(a2,tr2+off_small,tr2+off_big,1<<high,lane,469762049u);
+            ntt_stage2_apply(a2,tr2+off_small,tr2+off_big,1<<high,lane,975175681u);
             if(mod_count==4)
-                ntt_stage2_apply(a3,tr3+off_small,tr3+off_big,1<<high,lane,1224736769u);
+                ntt_stage2_apply(a3,tr3+off_small,tr3+off_big,1<<high,lane,943718401u);
         }
         __syncthreads();
     }
@@ -1025,8 +1025,8 @@ __global__ void ntt_shared1024_rns_kernel(uint32_t* r0, uint32_t* r1,
         for(int i=lane;i<1024;i+=256) {
             a0[i]=static_cast<uint32_t>(uint64_t(a0[i])*a0[i]%998244353u);
             a1[i]=static_cast<uint32_t>(uint64_t(a1[i])*a1[i]%1004535809u);
-            a2[i]=static_cast<uint32_t>(uint64_t(a2[i])*a2[i]%469762049u);
-            if(mod_count==4) a3[i]=static_cast<uint32_t>(uint64_t(a3[i])*a3[i]%1224736769u);
+            a2[i]=static_cast<uint32_t>(uint64_t(a2[i])*a2[i]%975175681u);
+            if(mod_count==4) a3[i]=static_cast<uint32_t>(uint64_t(a3[i])*a3[i]%943718401u);
         }
         __syncthreads();
     }
@@ -1054,8 +1054,8 @@ __global__ void ntt_dif_stage_rns_kernel(uint32_t* r0, uint32_t* r1,
     for(int idx=blockIdx.x*blockDim.x+threadIdx.x; idx<butterflies;idx+=gridDim.x*blockDim.x) {
         dif_stage_apply<998244353u>(r0,tw0+offset,len,idx);
         dif_stage_apply<1004535809u>(r1,tw1+offset,len,idx);
-        dif_stage_apply<469762049u>(r2,tw2+offset,len,idx);
-        if(mod_count==4) dif_stage_apply<1224736769u>(r3,tw3+offset,len,idx);
+        dif_stage_apply<975175681u>(r2,tw2+offset,len,idx);
+        if(mod_count==4) dif_stage_apply<943718401u>(r3,tw3+offset,len,idx);
     }
 }
 
@@ -1207,7 +1207,11 @@ __device__ __forceinline__ U128 d_divmod_u128_u64(U128 a, uint64_t d, double inv
         const uint64_t u1 = (a.hi << s) | (s ? (a.lo >> (64 - s)) : 0ull);
         const uint64_t u0 = a.lo << s;
         uint64_t qhi = 0, r1 = 0, qlo = 0, r0 = 0;
-        div2x1_gm(u2, u1, dn, v, qhi, r1);
+        if (u2 == 0ull && u1 < dn) {
+            r1 = u1;
+        } else {
+            div2x1_gm(u2, u1, dn, v, qhi, r1);
+        }
         div2x1_gm(r1, u0, dn, v, qlo, r0);
         rem = r0 >> s;
         return U128{qlo, qhi};
@@ -1255,8 +1259,8 @@ __device__ __forceinline__ uint32_t d_i64_to_mod(int64_t v, uint32_t p) {
     uint64_t recip = 0;
     if (p == 998244353u)       recip = 18479187002ull;
     else if (p == 1004535809u) recip = 18363450967ull;
-    else if (p == 469762049u)  recip = 39268272336ull;
-    else if (p == 1224736769u) recip = 15061803107ull;
+    else if (p == 975175681u) recip = 18916329060ull;
+    else if (p == 943718401u) recip = 19546873361ull;
     else {
         int64_t r = v % static_cast<int64_t>(p);
         if (r < 0) r += p;
@@ -1279,19 +1283,19 @@ __device__ __forceinline__ uint32_t d_red32(uint32_t a, uint32_t p) {
     if (a >= p) a -= p;
     return a;
 }
-__device__ S128 d_crt3_signed(uint32_t r0, uint32_t r1, uint32_t r2) {
-    constexpr uint32_t p0 = 998244353u, p1 = 1004535809u, p2 = 469762049u;
+__device__ __forceinline__ S128 d_crt3_signed(uint32_t r0, uint32_t r1, uint32_t r2) {
+    constexpr uint32_t p0 = 998244353u, p1 = 1004535809u, p2 = 975175681u;
     constexpr uint64_t p01 = 1002772198720536577ull;
-    constexpr U128 mod = U128{1943602308845666305ull, 25536448ull};
-    constexpr U128 half = U128{971801154422833152ull, 12768224ull};
+    constexpr U128 mod = U128{2955834704114221057ull, 53010930ull};
+    constexpr U128 half = U128{1477917352057110528ull, 26505465ull};
     const uint32_t d1 = (r1 >= r0) ? (r1 - r0) : (r1 + p1 - r0);
     const uint32_t t1 = d_shoup32(d1, 669690699u, 2863312213u, p1);
-    const uint32_t r0_p2 = d_red32(r0, p2);
-    const uint32_t t1_p2 = d_red32(t1, p2);
-    uint32_t x_p2 = r0_p2 + d_shoup32(t1_p2, 58720255u, 536870901u, p2);
+    const uint32_t r0_p2 = (r0 >= p2) ? (r0 - p2) : r0;
+    const uint32_t t1_p2 = (t1 >= p2) ? (t1 - p2) : t1;
+    uint32_t x_p2 = r0_p2 + d_shoup32(t1_p2, 23068672u, 101601376u, p2);
     if (x_p2 >= p2) x_p2 -= p2;
     const uint32_t d2 = (r2 >= x_p2) ? (r2 - x_p2) : (r2 + p2 - x_p2);
-    const uint32_t t2 = d_shoup32(d2, 354521948u, 3241343517u, p2);
+    const uint32_t t2 = d_shoup32(d2, 728217010u, 3207286956u, p2);
     U128 x = d_from_u64(r0);
     x = d_add_u128(x, d_mul64_u128(p0, t1));
     x = d_add_u128(x, d_mul64_u128(p01, t2));
@@ -1299,26 +1303,29 @@ __device__ S128 d_crt3_signed(uint32_t r0, uint32_t r1, uint32_t r2) {
     return S128{false, x};
 }
 
-__device__ S128 d_crt4_signed(uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3) {
-    constexpr uint32_t p0 = 998244353u, p1 = 1004535809u, p2 = 469762049u, p3 = 1224736769u;
+__device__ __forceinline__ S128 d_crt4_signed(uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3) {
+    constexpr uint32_t p0 = 998244353u, p1 = 1004535809u, p2 = 975175681u, p3 = 943718401u;
     constexpr uint64_t p01 = 1002772198720536577ull;
-    constexpr U128 p012 = U128{1943602308845666305ull, 25536448ull};
-    constexpr U128 mod = U128{4971815662639906817ull, 31275426944298320ull};
-    constexpr U128 half = U128{2485907831319953408ull, 15637713472149160ull};
+    constexpr U128 p012 = U128{2955834704114221057ull, 53010930ull};
+    constexpr U128 mod = U128{5766186425653395457ull, 50027390246340705ull};
+    constexpr U128 half = U128{12106465249681473536ull, 25013695123170352ull};
     const uint32_t d1 = (r1 >= r0) ? (r1 - r0) : (r1 + p1 - r0);
     const uint32_t t1 = d_shoup32(d1, 669690699u, 2863312213u, p1);
-    const uint32_t r0_p2 = d_red32(r0, p2);
-    const uint32_t t1_p2 = d_red32(t1, p2);
-    uint32_t x_p2 = r0_p2 + d_shoup32(t1_p2, 58720255u, 536870901u, p2);
+    const uint32_t r0_p2 = (r0 >= p2) ? (r0 - p2) : r0;
+    const uint32_t t1_p2 = (t1 >= p2) ? (t1 - p2) : t1;
+    uint32_t x_p2 = r0_p2 + d_shoup32(t1_p2, 23068672u, 101601376u, p2);
     if (x_p2 >= p2) x_p2 -= p2;
     const uint32_t d2 = (r2 >= x_p2) ? (r2 - x_p2) : (r2 + p2 - x_p2);
-    const uint32_t t2 = d_shoup32(d2, 354521948u, 3241343517u, p2);
-    uint32_t x_p3 = r0 + d_shoup32(t1, p0, 3500692522u, p3);
+    const uint32_t t2 = d_shoup32(d2, 728217010u, 3207286956u, p2);
+    const uint32_t r0_p3 = (r0 >= p3) ? (r0 - p3) : r0;
+    const uint32_t t1_p3 = (t1 >= p3) ? (t1 - p3) : t1;
+    const uint32_t t2_p3 = (t2 >= p3) ? (t2 - p3) : t2;
+    uint32_t x_p3 = r0_p3 + d_shoup32(t1_p3, 54525952u, 248153665u, p3);
     if (x_p3 >= p3) x_p3 -= p3;
-    x_p3 += d_shoup32(t2, 378708305u, 1328072958u, p3);
+    x_p3 += d_shoup32(t2_p3, 642408922u, 2923674379u, p3);
     if (x_p3 >= p3) x_p3 -= p3;
     const uint32_t d3 = (r3 >= x_p3) ? (r3 - x_p3) : (r3 + p3 - x_p3);
-    const uint32_t t3 = d_shoup32(d3, 125636969u, 440589918u, p3);
+    const uint32_t t3 = d_shoup32(d3, 778497043u, 3543026538u, p3);
     U128 x = d_from_u64(r0);
     x = d_add_u128(x, d_mul64_u128(p0, t1));
     x = d_add_u128(x, d_mul64_u128(p01, t2));
@@ -1336,7 +1343,7 @@ __global__ void crt3_fold_kernel(const uint32_t* r0, const uint32_t* r1, const u
                                  int m, uint32_t scale, S128* coeff) {
     constexpr uint32_t p0 = 998244353u;
     constexpr uint32_t p1 = 1004535809u;
-    constexpr uint32_t p2 = 469762049u;
+    constexpr uint32_t p2 = 975175681u;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= m) return;
     S128 c = d_crt3_signed(
@@ -1352,7 +1359,7 @@ __global__ void crt3_fold_carry_kernel(const uint32_t* r0, const uint32_t* r1, c
                                        S128* coeff, int64_t* digits, S128* carry_out) {
     constexpr uint32_t p0 = 998244353u;
     constexpr uint32_t p1 = 1004535809u;
-    constexpr uint32_t p2 = 469762049u;
+    constexpr uint32_t p2 = 975175681u;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= m) return;
     S128 c = d_crt3_signed(
@@ -1370,8 +1377,8 @@ __global__ void crt4_fold_kernel(const uint32_t* r0, const uint32_t* r1, const u
                                  int m, uint32_t scale, S128* coeff) {
     constexpr uint32_t p0 = 998244353u;
     constexpr uint32_t p1 = 1004535809u;
-    constexpr uint32_t p2 = 469762049u;
-    constexpr uint32_t p3 = 1224736769u;
+    constexpr uint32_t p2 = 975175681u;
+    constexpr uint32_t p3 = 943718401u;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= m) return;
     S128 c = d_crt4_signed(
@@ -1388,8 +1395,8 @@ __global__ void crt4_fold_carry_kernel(const uint32_t* r0, const uint32_t* r1, c
                                        S128* coeff, int64_t* digits, S128* carry_out) {
     constexpr uint32_t p0 = 998244353u;
     constexpr uint32_t p1 = 1004535809u;
-    constexpr uint32_t p2 = 469762049u;
-    constexpr uint32_t p3 = 1224736769u;
+    constexpr uint32_t p2 = 975175681u;
+    constexpr uint32_t p3 = 943718401u;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= m) return;
     S128 c = d_crt4_signed(
@@ -1411,8 +1418,8 @@ __global__ void carry_normalize_serial_kernel(uint32_t* r0, uint32_t* r1, uint32
     *status = 0;
     constexpr uint32_t p0 = 998244353u;
     constexpr uint32_t p1 = 1004535809u;
-    constexpr uint32_t p2 = 469762049u;
-    constexpr uint32_t p3 = 1224736769u;
+    constexpr uint32_t p2 = 975175681u;
+    constexpr uint32_t p3 = 943718401u;
 
     S128 carry{};
     const uint64_t half_base = base / 2;
@@ -1620,13 +1627,145 @@ __global__ void carry_shift_export_kernel(const S128* raw_coeff,
         digits[i] = digit;
         r0[i] = d_i64_to_mod(digit, 998244353u);
         r1[i] = d_i64_to_mod(digit, 1004535809u);
-        r2[i] = d_i64_to_mod(digit, 469762049u);
+        r2[i] = d_i64_to_mod(digit, 975175681u);
         r0[i + m] = r1[i + m] = r2[i + m] = 0;
         if (mod_count == 4) {
-            r3[i] = d_i64_to_mod(digit, 1224736769u);
+            r3[i] = d_i64_to_mod(digit, 943718401u);
             r3[i + m] = 0;
         }
     }
+}
+
+
+struct BlockCarryHead {
+    int64_t c0;       // carry entering next block's t=0
+    int64_t c1;       // carry entering next block's t=1
+    int64_t head[8];  // this block's digits t=0..7 before neighbor boundary patch
+};
+
+__device__ __forceinline__ int32_t d_norm_centered_i64(int64_t& v, uint64_t base, int64_t min_d, int64_t max_d) {
+    int32_t c = 0;
+    const int64_t sb = static_cast<int64_t>(base);
+    while (v > max_d) { v -= sb; ++c; }
+    while (v < min_d) { v += sb; --c; }
+    return c;
+}
+
+// Kernel 1 (ONLY full-grid carry kernel): CRT -> in-block 256-thread carry -> exports RNS directly for all m digits!
+// Only writes 80 bytes per 256-digit block (0.31 B/elem) to BlockCarryHead for Kernel 2!
+template<int ModCount>
+__global__ __launch_bounds__(256, 4) void crt_block_carry_export_kernel(
+    uint32_t* __restrict__ r0, uint32_t* __restrict__ r1,
+    uint32_t* __restrict__ r2, uint32_t* __restrict__ r3,
+    int m, uint64_t base, double inv_base, uint32_t scale,
+    BlockCarryHead* __restrict__ heads) {
+    __shared__ int64_t sh_q1[256];
+    __shared__ int32_t sh_q2[256];
+    __shared__ int32_t sh_c[256];
+
+    const int t = threadIdx.x;
+    const int i = (blockIdx.x << 8) + t;
+    if (i >= m) return;
+
+    S128 c = (ModCount == 3)
+        ? d_crt3_signed(r0[i], r1[i], r2[i])
+        : d_crt4_signed(r0[i], r1[i], r2[i], r3[i]);
+    if (scale != 1u) c = d_mul_s128_u32(c, scale);
+
+    int64_t d0 = 0;
+    const S128 q = d_centered_divrem(c, base, inv_base, d0);
+    int64_t q1 = 0;
+    const S128 q2_s = d_centered_divrem(q, base, inv_base, q1);
+    const int32_t q2 = q2_s.neg ? -static_cast<int32_t>(q2_s.mag.lo) : static_cast<int32_t>(q2_s.mag.lo);
+
+    sh_q1[t] = q1;
+    sh_q2[t] = q2;
+    __syncthreads();
+
+    const int64_t max_d = static_cast<int64_t>(base >> 1);
+    const int64_t min_d = (base & 1ull) ? -max_d : (1 - max_d);
+
+    int64_t v = d0;
+    if (t >= 1) v += sh_q1[t - 1];
+    if (t >= 2) v += static_cast<int64_t>(sh_q2[t - 2]);
+
+    int32_t c_loc = d_norm_centered_i64(v, base, min_d, max_d);
+    int64_t spill_out = 0;
+    sh_c[t] = c_loc;
+    if (t == 255) spill_out += c_loc;
+
+    while (__syncthreads_or(c_loc != 0)) {
+        c_loc = 0;
+        if (t >= 1) {
+            const int32_t inc = sh_c[t - 1];
+            if (inc != 0) {
+                v += static_cast<int64_t>(inc);
+                c_loc = d_norm_centered_i64(v, base, min_d, max_d);
+            }
+        }
+        __syncthreads();
+        sh_c[t] = c_loc;
+        if (t == 255) spill_out += c_loc;
+    }
+
+    if (t < 8) {
+        heads[blockIdx.x].head[t] = v;
+    }
+    if (t == 255) {
+        heads[blockIdx.x].c0 = sh_q1[255] + static_cast<int64_t>(sh_q2[254]) + spill_out;
+        heads[blockIdx.x].c1 = static_cast<int64_t>(sh_q2[255]);
+    }
+    // Export directly for t >= 2 (t = 0, 1 will be written by the tiny head-patch kernel)
+    if (t >= 2) {
+        r0[i] = d_i64_to_mod(v, 998244353u);
+        r1[i] = d_i64_to_mod(v, 1004535809u);
+        r2[i] = d_i64_to_mod(v, 975175681u);
+        if constexpr (ModCount == 4) {
+            r3[i] = d_i64_to_mod(v, 943718401u);
+        }
+    }
+}
+
+// Kernel 2 (TINY: 1 thread per 256-digit block!): patches t=0,1 (and ripples into t=2..7 if needed, latch on >7)
+template<int ModCount>
+__global__ void patch_block_heads_kernel(
+    const BlockCarryHead* __restrict__ heads,
+    int num_blocks, uint64_t base, int* __restrict__ sticky_failed,
+    uint32_t* __restrict__ r0, uint32_t* __restrict__ r1,
+    uint32_t* __restrict__ r2, uint32_t* __restrict__ r3) {
+    const int bidx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (bidx >= num_blocks) return;
+
+    const int prev = (bidx == 0) ? (num_blocks - 1) : (bidx - 1);
+    const int64_t c0 = (bidx == 0) ? -heads[prev].c0 : heads[prev].c0;
+    const int64_t c1 = (bidx == 0) ? -heads[prev].c1 : heads[prev].c1;
+    const int64_t max_d = static_cast<int64_t>(base >> 1);
+    const int64_t min_d = (base & 1ull) ? -max_d : (1 - max_d);
+    const int base_idx = bidx << 8;
+
+    auto write_rns = [&](int pos, int64_t val) {
+        r0[pos] = d_i64_to_mod(val, 998244353u);
+        r1[pos] = d_i64_to_mod(val, 1004535809u);
+        r2[pos] = d_i64_to_mod(val, 975175681u);
+        if constexpr (ModCount == 4) r3[pos] = d_i64_to_mod(val, 943718401u);
+    };
+
+    int64_t v0 = heads[bidx].head[0] + c0;
+    int32_t carry = d_norm_centered_i64(v0, base, min_d, max_d);
+    write_rns(base_idx, v0);
+
+    int64_t v1 = heads[bidx].head[1] + c1 + static_cast<int64_t>(carry);
+    carry = d_norm_centered_i64(v1, base, min_d, max_d);
+    write_rns(base_idx + 1, v1);
+
+    int pos = 2;
+    while (carry != 0 && pos < 8) {
+        int64_t vp = heads[bidx].head[pos] + static_cast<int64_t>(carry);
+        carry = d_norm_centered_i64(vp, base, min_d, max_d);
+        write_rns(base_idx + pos, vp);
+        ++pos;
+    }
+    if (carry != 0) atomicExch(sticky_failed, 1);
 }
 
 __global__ void update_block_carries_plain_kernel(S128* carry_in, const S128* carry_out, int num_blocks) {
@@ -1645,7 +1784,7 @@ __global__ void digits_to_rns3_kernel(uint32_t* r0, uint32_t* r1, uint32_t* r2,
                                       const int64_t* digits, int m, int64_t* out) {
     constexpr uint32_t p0 = 998244353u;
     constexpr uint32_t p1 = 1004535809u;
-    constexpr uint32_t p2 = 469762049u;
+    constexpr uint32_t p2 = 975175681u;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= m) return;
     const int64_t digit = digits[i];
@@ -1662,8 +1801,8 @@ __global__ void digits_to_rns_kernel(uint32_t* r0, uint32_t* r1, uint32_t* r2, u
                                      const int64_t* digits, int m, int64_t* out) {
     constexpr uint32_t p0 = 998244353u;
     constexpr uint32_t p1 = 1004535809u;
-    constexpr uint32_t p2 = 469762049u;
-    constexpr uint32_t p3 = 1224736769u;
+    constexpr uint32_t p2 = 975175681u;
+    constexpr uint32_t p3 = 943718401u;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= m) return;
     const int64_t digit = digits[i];
@@ -2658,6 +2797,13 @@ public:
                 std::getenv("GFPS_DISABLE_FAST_NTT") == nullptr) {
                 _fast_ntt.init(_square_log_len, _mod_count);
             }
+            _use_block_carry = _fast_ntt.enabled && _fused_carry && (_m >= 256) && ((_m & 255) == 0) &&
+                               (_base > static_cast<uint64_t>(_m) * 4ull) && (_base < (1ull << 60)) &&
+                               (std::getenv("GFPS_DISABLE_BLOCK_CARRY") == nullptr);
+            if (_use_block_carry) {
+                cuda_check(cudaMalloc(&_d_block_heads, sizeof(BlockCarryHead) * (_m >> 8)),
+                           "resident malloc block heads");
+            }
             _graphs_enabled = GFPS_USE_CUDA_GRAPHS != 0 &&
                               std::getenv("GFPS_DISABLE_CUDA_GRAPHS") == nullptr;
             if (_graphs_enabled) {
@@ -2712,9 +2858,10 @@ public:
         if (_batch_bits > 0) {
             if (_pending_dups.empty()) {
                 if (_timing_enabled) _batch_started = std::chrono::steady_clock::now();
+                const int snap_len = _negacyclic ? _m : _len;
                 for (int i = 0; i < _mod_count; ++i)
                     cuda_check(cudaMemcpyAsync(_d_batch_snapshot[i], _d_r[i],
-                        sizeof(uint32_t) * _len, cudaMemcpyDeviceToDevice, _stream),
+                        sizeof(uint32_t) * snap_len, cudaMemcpyDeviceToDevice, _stream),
                         "batch snapshot RNS");
                 cuda_check(cudaMemsetAsync(_d_batch_failed, 0, sizeof(int), _stream),
                            "batch reset sticky flag");
@@ -2859,10 +3006,15 @@ public:
         cuda_check(cudaStreamSynchronize(_stream), "batch completion barrier");
         const bool replay = *_h_changed != 0 || _force_replay;
         if (replay) {
-            for (int i = 0; i < _mod_count; ++i)
+            const int snap_len = _negacyclic ? _m : _len;
+            for (int i = 0; i < _mod_count; ++i) {
                 cuda_check(cudaMemcpyAsync(_d_r[i], _d_batch_snapshot[i],
-                    sizeof(uint32_t) * _len, cudaMemcpyDeviceToDevice, _stream),
+                    sizeof(uint32_t) * snap_len, cudaMemcpyDeviceToDevice, _stream),
                     "batch restore last validated RNS");
+                if (_negacyclic)
+                    cuda_check(cudaMemsetAsync(_d_r[i] + _m, 0, sizeof(uint32_t) * _m, _stream),
+                        "batch restore zero upper half");
+            }
             for (unsigned char bit : _pending_dups) {
                 const uint32_t scale = bit ? 2u : 1u;
                 if (_mod_count == 3) launch_square3_prefix(scale);
@@ -2914,6 +3066,7 @@ private:
             _h_changed = nullptr;
         }
         _fast_ntt.release();
+        cudaFree(_d_block_heads); _d_block_heads = nullptr;
         cudaFree(_d_status); _d_status = nullptr;
         cudaFree(_d_neg_rev); _d_neg_rev = nullptr;
         cudaFree(_d_twist); _d_twist = nullptr;
@@ -3111,6 +3264,26 @@ private:
 
     void launch_fused_carry(uint32_t scale) {
         const int blocks = (_m + 255) / 256;
+        if (_use_block_carry) {
+            const int patch_blocks = (blocks + 255) / 256;
+            const int patch_threads = std::min(blocks, 256);
+            if (_mod_count == 3) {
+                crt_block_carry_export_kernel<3><<<blocks, 256, 0, _stream>>>(
+                    _d_r[0], _d_r[1], _d_r[2], nullptr, _m, _base, _inv_base, scale, _d_block_heads);
+                cuda_check(cudaGetLastError(), "block carry CRT3");
+                patch_block_heads_kernel<3><<<patch_blocks, patch_threads, 0, _stream>>>(
+                    _d_block_heads, blocks, _base, _d_batch_failed, _d_r[0], _d_r[1], _d_r[2], nullptr);
+                cuda_check(cudaGetLastError(), "block carry head patch3");
+            } else {
+                crt_block_carry_export_kernel<4><<<blocks, 256, 0, _stream>>>(
+                    _d_r[0], _d_r[1], _d_r[2], _d_r[3], _m, _base, _inv_base, scale, _d_block_heads);
+                cuda_check(cudaGetLastError(), "block carry CRT4");
+                patch_block_heads_kernel<4><<<patch_blocks, patch_threads, 0, _stream>>>(
+                    _d_block_heads, blocks, _base, _d_batch_failed, _d_r[0], _d_r[1], _d_r[2], _d_r[3]);
+                cuda_check(cudaGetLastError(), "block carry head patch4");
+            }
+            return;
+        }
         if (_mod_count == 3) {
             crt3_fold_carry_kernel<<<blocks,256,0,_stream>>>(
                 _d_r[0],_d_r[1],_d_r[2],_m,_base,_inv_base,scale,
@@ -3235,6 +3408,8 @@ private:
     std::vector<unsigned char> _pending_dups;
     cudaStream_t _stream = nullptr;
     gfps_fast::FastNegacyclicNtt _fast_ntt;
+    bool _use_block_carry = false;
+    BlockCarryHead* _d_block_heads = nullptr;
     bool _graphs_enabled = false;
     cudaGraph_t _square_graph[2] = {};
     cudaGraphExec_t _square_graph_exec[2] = {};
@@ -4507,7 +4682,7 @@ void run_analyze(uint64_t base, int n) {
         std::log2(static_cast<long double>(kMods[0].p)) +
         std::log2(static_cast<long double>(kMods[1].p)) +
         std::log2(static_cast<long double>(kMods[2].p));
-    const long double four_prime_bits = three_prime_bits + std::log2(1224736769.0L);
+    const long double four_prime_bits = three_prime_bits + std::log2(943718401.0L);
 
     std::cout << "N = b^(2^n)+1 analysis\n";
     std::cout << "b = " << base << ", n = " << n << ", M = 2^n = " << static_cast<uint64_t>(m) << "\n";
@@ -4536,7 +4711,7 @@ void display_banner() {
     printf("%s\n","           `Y8bood8P'   Y8P o888o        Y8P o888o        Y8P 8''88888P'  Y8P           ");
     printf("%s\n","════════════════════════════════════════════════════════════════════════════════════════");
     printf("%s\n","                            Generalized-Fermat-Primes-Seeker                            ");
-    printf("%s\n","                           Version 4.6 CUDA by A.P. Dec 2026                            ");
+    printf("%s\n","                           Version 4.7 CUDA by A.P. Dec 2026                            ");
 }
 
 void usage(const char* argv0) {
@@ -4590,7 +4765,7 @@ int main(int argc, char** argv) {
         argc = static_cast<int>(filtered_argv.size());
         argv = filtered_argv.data();
         print_gpu_throttle_config();
-        if(argc==2 && std::string(argv[1])=="--version") {std::cout<<"GFPS 4.6\n";return 0;}
+        if(argc==2 && std::string(argv[1])=="--version") {std::cout<<"GFPS 4.7\n";return 0;}
         if(argc==2 && (std::string(argv[1])=="--help" || std::string(argv[1])=="-h")) {usage(argv[0]);return 0;}
         if (argc == 2 && std::string(argv[1]) == "--selftest") {
             run_selftest();

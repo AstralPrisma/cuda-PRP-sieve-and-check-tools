@@ -1,3 +1,34 @@
+# 2026.12.6
+
+- Breadth-first GPU performance release across 7 components (`GFPS 4.7`,
+  `GPRPS 2.6`, `GFPPS 1.3`, `GHCWPS 1.4`, `CSPS 1.2`, `GFNSV 1.2`,
+  `GHCWSV 1.5`); the remaining 6 components (`PRPS 2.5`, `GFPDIVSV 1.2`,
+  `CSSV 1.3`, `GPRSV_K 2.4`, `GPRSV_N 1.1`, `GNCWSV 1.2.0`) keep their
+  `v2026.12.5` binaries unchanged.
+- **GFPS 4.7**: four `< 2^30` NTT primes (`998244353`, `1004535809`,
+  `975175681`, `943718401`) enabling branchless lazy Montgomery/Shoup across
+  all planes, 1-pass shared-memory carry (eliminating global `S128` buffers),
+  DFT-merged negacyclic twist/untwist, and SM-aware outer launches
+  (**1.66x-2.84x** on RTX 4060 Laptop; **1.40x-3.25x** on RTX 5090).
+- **GPRPS 2.6**: fused `scale_w` witness multiply in
+  `crt_mont_fold_general_kernel`, 4-bit CUDA Graph batching, automatic
+  `b = 2^m -> b = 2` reduction (**1.65x-1.70x**), fix for `5793 <= b <= 16384`
+  legacy fallback (**2.43x-2.84x**), and stage-minimizing `tile4096`/SM tuning
+  (**1.23x-1.26x** on general `b > 2`).
+- **GFPPS 1.3 / GHCWPS 1.4 / CSPS 1.2**: shared `fast_montgomery_core.cuh`
+  fused single-block carry resolve/patch (with parallel fallback for large
+  cyclic padding `nb > 32`), transparent 4-bit graph batching, `tile4096`, and
+  SM-aware outer launches (**1.04x-1.18x** on RTX 4060 / RTX 5090).
+- **GFNSV 1.2**: ordinary-domain root stepping, 4-chain ILP, and branchless
+  pair-parity range filtering (**1.98x-2.20x** on RTX 4060; **2.07x-2.08x** /
+  1.52 T roots/s on RTX 5090; SHA-256 identical output).
+- **GHCWSV 1.5**: 2D shared-memory tiling (`tile=1024`), register gap powers,
+  `n < p` fast modulo skip, `b = 2` 2-multiply fast path, and SM-scaled
+  batching (**1.11x-1.59x** on RTX 4060; **1.53x-2.25x** on RTX 5090; SHA-256
+  identical output).
+- Reorganized top-level `README.md`, `docs/building.md`, and component READMEs
+  so versions, download links, and SM matrices match the current 13-tool suite.
+
 # 2026.12.5
 
 - Update GFPS 4.6, GPRPS 2.5, PRPS 2.5, GFPPS 1.2, GPRSV_K 2.4, GHCWSV 1.4,

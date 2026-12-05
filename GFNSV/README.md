@@ -1,4 +1,4 @@
-# GFNSV CUDA 1.1
+# GFNSV CUDA 1.2
 
 GFNSV is an integer-only GPU sieve for generalized Fermat candidates
 `N = b^(2^n) + 1`. The argument `n` is the power-of-two index: `-n16`
@@ -6,9 +6,15 @@ means exponent 65536. It searches possible prime factors congruent to
 `1 mod 2^(n+1)` across an interval of even bases. Survivors still require PRP
 testing and independent verification; sieving is not a primality proof.
 
-Version 1.1 saves candidates and continuation state in **one self-contained
-file**. Default GFN output uses format version 4; no `.sieve-state` companion
-or factor log is required. Program and file-format versions are independent.
+Version 1.2 keeps stepped roots in the ordinary residue domain (cutting
+Montgomery multiplications in half), adds 4-chain ILP per thread, and uses a
+branchless pair-parity range filter when `p >= bstart + 2*slots` (**1.98x-2.20x**
+faster on RTX 4060 Laptop; **2.07x-2.08x** / **1.52 trillion roots/s** on RTX 5090,
+with SHA-256 identical output).
+
+Candidates and continuation state are saved in **one self-contained file**
+(format version 4; no `.sieve-state` companion or factor log is required).
+Program and file-format versions are independent.
 
 中文：单个 `.gfn` 文件即可中断续筛和跨 Windows/Linux 恢复。`-O` 因子日志
 完全可选；不要删除或修改文件中的元数据、候选行和 SHA-256 校验末行。
@@ -25,8 +31,8 @@ From an extracted Linux release directory:
 ```
 
 On Windows, replace `./bin/GFNSV_sm_89` with `bin\GFNSV_sm_89.exe`. Select the
-binary for your GPU. Only `sm_89` has matching-device runtime validation on
-the development RTX 4060; `sm_86`, `sm_100`, and `sm_120` are cross-compiled.
+binary matching your GPU (`sm_89` runtime-verified on RTX 4060 Laptop and
+`sm_120` runtime-verified on RTX 5090; `sm_86` and `sm_100` are cross-compiled).
 
 Both base bounds and factor bounds are inclusive. Only even `b >= 2` are
 considered. Default `n` is 16 and default lower factor bound is 3. Decimal,

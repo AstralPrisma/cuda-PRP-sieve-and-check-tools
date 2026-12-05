@@ -1642,8 +1642,26 @@ static std::vector<uint2> make_small_pyramid_twiddles(int tile_log, uint32_t p, 
 }
 
 struct NttPlan {
-    int outer_m = 1, pow2_log = 5, len = 32, tile_log = 5;
+    int outer_m = 1, pow2_log = 5, len = 32, tile_log = 5, sm_count = 64;
     bool outer_radix6 = false;
+
+    static int count_outer_stages(int om, int s, int tl) {
+        int cnt = (om > 1) ? 1 : 0;
+        const bool r6 = (om == 3) && (s > tl) && (((s - tl) % 4) == 1);
+        int st = s - (r6 ? 1 : 0);
+        const bool pref16 = ((st - tl) % 3) != 0;
+        if (pref16) while (st - 4 >= tl) { ++cnt; st -= 4; }
+        while (st - 3 >= tl) { ++cnt; st -= 3; }
+        while (st - 2 >= tl) { ++cnt; st -= 2; }
+        while (st - 1 >= tl) { ++cnt; st -= 1; }
+        return cnt;
+    }
+
+    int outer_th(int work) const {
+        if (work <= sm_count * 64) return 64;
+        if (work <= sm_count * 128) return 128;
+        return 256;
+    }
     uint2 scale_inv0{}, scale_inv1{};
     uint32_t *outer_fwd0 = nullptr, *outer_fwd1 = nullptr, *outer_inv0 = nullptr, *outer_inv1 = nullptr;
     std::vector<StagePlan> stages;
@@ -1653,8 +1671,13 @@ struct NttPlan {
 
     void init(int om, int s, std::vector<void*>& allocs) {
         outer_m = om; pow2_log = s; len = om * (1 << s);
-        // Pick optimal tile_log: 12 if radix6 benefits (3*2^17 -> 17-12=5=1+4), else 11 if s>=11, else s (5..10)!
-        if (s >= 12 && om == 3 && ((s - 12) % 4) == 1) tile_log = 12;
+        int dev = 0, sms = 64;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && sms > 0) {
+            sm_count = sms;
+        }
+        // Pick tile_log=12 whenever s>=12 strictly reduces outer kernel passes vs tile_log=11!
+        if (s >= 12 && count_outer_stages(om, s, 12) < count_outer_stages(om, s, 11)) tile_log = 12;
         else if (s >= 11) tile_log = 11;
         else tile_log = s;
         outer_radix6 = (om == 3) && (s > tile_log) && (((s - tile_log) % 4) == 1);
@@ -1724,24 +1747,24 @@ struct NttPlan {
     template<int FirstMode>
     void launch_outer_dif(const uint32_t* u32_src, uint32_t* dst0, uint32_t* dst1,
                           int active, bool& consumed, cudaStream_t stream) const {
-        const int th = 256;
-        auto gx = [th](int w) { return std::max(1, (w + th - 1) / th); };
+        auto gx = [](int w, int th) { return std::max(1, (w + th - 1) / th); };
         consumed = false;
         if (outer_radix6) {
-            const int U = 1 << (pow2_log - 1);
-            ntt_radix6_dif_kernel<FirstMode><<<dim3(gx(U), 2), th, 0, stream>>>(u32_src, dst0, dst1, outer_fwd0, outer_fwd1, U, active);
+            const int U = 1 << (pow2_log - 1), th = outer_th(U);
+            ntt_radix6_dif_kernel<FirstMode><<<dim3(gx(U, th), 2), th, 0, stream>>>(u32_src, dst0, dst1, outer_fwd0, outer_fwd1, U, active);
             consumed = true;
         } else if (outer_m == 3) {
-            const int n2 = 1 << pow2_log;
-            ntt_radix3_dif_kernel<FirstMode><<<dim3(gx(n2), 2), th, 0, stream>>>(u32_src, dst0, dst1, outer_fwd0, outer_fwd1, n2, active);
+            const int n2 = 1 << pow2_log, th = outer_th(n2);
+            ntt_radix3_dif_kernel<FirstMode><<<dim3(gx(n2, th), 2), th, 0, stream>>>(u32_src, dst0, dst1, outer_fwd0, outer_fwd1, n2, active);
             consumed = true;
         } else if (outer_m == 5) {
-            const int n2 = 1 << pow2_log;
-            ntt_radix5_dif_kernel<FirstMode><<<dim3(gx(n2), 2), th, 0, stream>>>(u32_src, dst0, dst1, outer_fwd0, outer_fwd1, n2, active);
+            const int n2 = 1 << pow2_log, th = outer_th(n2);
+            ntt_radix5_dif_kernel<FirstMode><<<dim3(gx(n2, th), 2), th, 0, stream>>>(u32_src, dst0, dst1, outer_fwd0, outer_fwd1, n2, active);
             consumed = true;
         }
         for (const auto& sp : stages) {
-            const dim3 gr(gx(sp.groups), 2);
+            const int th = outer_th(sp.groups);
+            const dim3 gr(gx(sp.groups, th), 2);
             if (!consumed) {
                 if (sp.radix == 16) ntt_radix16_dif_kernel<FirstMode><<<gr, th, 0, stream>>>(u32_src, dst0, dst1, sp.w_fwd0, sp.w_fwd1, sp.unit_log, sp.groups, active);
                 else if (sp.radix == 8) ntt_radix8_dif_kernel<FirstMode><<<gr, th, 0, stream>>>(u32_src, dst0, dst1, sp.w_fwd0, sp.w_fwd1, sp.unit_log, sp.groups, active);
@@ -1785,25 +1808,25 @@ struct NttPlan {
     }
 
     void launch_outer_dit(uint32_t* dst0, uint32_t* dst1, cudaStream_t stream) const {
-        const int th = 256;
-        auto gx = [th](int w) { return std::max(1, (w + th - 1) / th); };
+        auto gx = [](int w, int th) { return std::max(1, (w + th - 1) / th); };
         for (int i = static_cast<int>(stages.size()) - 1; i >= 0; --i) {
             const auto& sp = stages[i];
-            const dim3 gr(gx(sp.groups), 2);
+            const int th = outer_th(sp.groups);
+            const dim3 gr(gx(sp.groups, th), 2);
             if (sp.radix == 16) ntt_radix16_dit_kernel<<<gr, th, 0, stream>>>(dst0, dst1, sp.w_inv0, sp.w_inv1, sp.unit_log, sp.groups);
             else if (sp.radix == 8) ntt_radix8_dit_kernel<<<gr, th, 0, stream>>>(dst0, dst1, sp.w_inv0, sp.w_inv1, sp.unit_log, sp.groups);
             else if (sp.radix == 4) ntt_radix4_dit_kernel<<<gr, th, 0, stream>>>(dst0, dst1, sp.w_inv0, sp.w_inv1, sp.unit_log, sp.groups);
             else ntt_radix2_dit_kernel<<<gr, th, 0, stream>>>(dst0, dst1, sp.w_inv0, sp.w_inv1, sp.unit_log, sp.groups);
         }
         if (outer_radix6) {
-            const int U = 1 << (pow2_log - 1);
-            ntt_radix6_dit_kernel<<<dim3(gx(U), 2), th, 0, stream>>>(dst0, dst1, outer_inv0, outer_inv1, U);
+            const int U = 1 << (pow2_log - 1), th = outer_th(U);
+            ntt_radix6_dit_kernel<<<dim3(gx(U, th), 2), th, 0, stream>>>(dst0, dst1, outer_inv0, outer_inv1, U);
         } else if (outer_m == 3) {
-            const int n2 = 1 << pow2_log;
-            ntt_radix3_dit_kernel<<<dim3(gx(n2), 2), th, 0, stream>>>(dst0, dst1, outer_inv0, outer_inv1, n2);
+            const int n2 = 1 << pow2_log, th = outer_th(n2);
+            ntt_radix3_dit_kernel<<<dim3(gx(n2, th), 2), th, 0, stream>>>(dst0, dst1, outer_inv0, outer_inv1, n2);
         } else if (outer_m == 5) {
-            const int n2 = 1 << pow2_log;
-            ntt_radix5_dit_kernel<<<dim3(gx(n2), 2), th, 0, stream>>>(dst0, dst1, outer_inv0, outer_inv1, n2);
+            const int n2 = 1 << pow2_log, th = outer_th(n2);
+            ntt_radix5_dit_kernel<<<dim3(gx(n2, th), 2), th, 0, stream>>>(dst0, dst1, outer_inv0, outer_inv1, n2);
         }
     }
 
@@ -2003,14 +2026,14 @@ __device__ __forceinline__ void build_fcm_from_8(
     }
 }
 
-// General-base (and power-of-2 fast path) 2-kernel Montgomery-Fold block kernel!
-template<bool IsPow2Radix>
+// General-base (and power-of-2 fast path) 2-kernel Montgomery-Fold block kernel with optional fused scale_w!
+template<bool IsPow2Radix, bool Scaled = false>
 __global__ __launch_bounds__(128, 4) void crt_mont_fold_general_kernel(
     const uint32_t* __restrict__ r0, const uint32_t* __restrict__ r1,
     uint32_t* __restrict__ digits_u32, FastCarryMap* __restrict__ block_maps,
     U128* __restrict__ w_top_out,
     int low, int active, int coeff_count, int num_blocks,
-    int g, uint64_t rad, uint64_t rad_recip, int exact_pos, uint64_t D, int c) {
+    int g, uint64_t rad, uint64_t rad_recip, int exact_pos, uint64_t D, int c, uint32_t scale_w = 1u) {
     const int b = blockIdx.x;
     if (b >= num_blocks) return;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -2066,8 +2089,10 @@ __global__ __launch_bounds__(128, 4) void crt_mont_fold_general_kernel(
     if (tid < active_threads) {
         const int base0 = 4 + t_start;
         const int seg_len = t_end - t_start;
-        int64_t carry = (b == 0 && tid == 0 && c == 1) ? 3ll : 0ll;
+        int64_t carry = (b == 0 && tid == 0 && c == 1)
+            ? (Scaled ? (3ll * static_cast<int64_t>(scale_w)) : 3ll) : 0ll;
         const int64_t mul_lo = (c == 1) ? -static_cast<int64_t>(D) : static_cast<int64_t>(D);
+        const int64_t sw64 = static_cast<int64_t>(scale_w);
 
         auto relax_step_pow2 = [&](int idx, uint64_t& c1, uint64_t& c2, uint64_t& c3, uint64_t& s_prev, const uint64_t* shc) -> uint64_t {
             const uint64_t c0 = shc[idx];
@@ -2110,13 +2135,15 @@ __global__ __launch_bounds__(128, 4) void crt_mont_fold_general_kernel(
                 if constexpr (IsPow2Radix) {
                     vlo = relax_step_pow2(base0 + m, lc1, lc2, lc3, ls_prev, shc_lo);
                     vhi = relax_step_pow2(base0 + m, hc1, hc2, hc3, hs_prev, shc_hi);
-                    const int64_t val = static_cast<int64_t>(vhi) + mul_lo * static_cast<int64_t>(vlo) + carry;
+                    const int64_t term = static_cast<int64_t>(vhi) + mul_lo * static_cast<int64_t>(vlo);
+                    const int64_t val = (Scaled ? (term * sw64) : term) + carry;
                     d_reg[m] = static_cast<uint32_t>(val & static_cast<int64_t>(mask));
                     carry = val >> g;
                 } else {
                     vlo = relax_step_gen(base0 + m, ls_prev, sh_lo);
                     vhi = relax_step_gen(base0 + m, hs_prev, sh_hi);
-                    const int64_t val = static_cast<int64_t>(vhi) + mul_lo * static_cast<int64_t>(vlo) + carry;
+                    const int64_t term = static_cast<int64_t>(vhi) + mul_lo * static_cast<int64_t>(vlo);
+                    const int64_t val = (Scaled ? (term * sw64) : term) + carry;
                     uint32_t rem = 0;
                     carry = divmod_i64_barrett(val, rad, rad_recip, rem);
                     d_reg[m] = rem;
@@ -2131,13 +2158,15 @@ __global__ __launch_bounds__(128, 4) void crt_mont_fold_general_kernel(
                 if constexpr (IsPow2Radix) {
                     const uint64_t vlo = relax_step_pow2(base0 + m, lc1, lc2, lc3, ls_prev, shc_lo);
                     const uint64_t vhi = relax_step_pow2(base0 + m, hc1, hc2, hc3, hs_prev, shc_hi);
-                    const int64_t val = static_cast<int64_t>(vhi) + mul_lo * static_cast<int64_t>(vlo) + carry;
+                    const int64_t term = static_cast<int64_t>(vhi) + mul_lo * static_cast<int64_t>(vlo);
+                    const int64_t val = (Scaled ? (term * sw64) : term) + carry;
                     dm = static_cast<uint32_t>(val & static_cast<int64_t>(mask));
                     carry = val >> g;
                 } else {
                     const uint64_t vlo = relax_step_gen(base0 + m, ls_prev, sh_lo);
                     const uint64_t vhi = relax_step_gen(base0 + m, hs_prev, sh_hi);
-                    const int64_t val = static_cast<int64_t>(vhi) + mul_lo * static_cast<int64_t>(vlo) + carry;
+                    const int64_t term = static_cast<int64_t>(vhi) + mul_lo * static_cast<int64_t>(vlo);
+                    const int64_t val = (Scaled ? (term * sw64) : term) + carry;
                     carry = divmod_i64_barrett(val, rad, rad_recip, dm);
                 }
                 sh_tail[m] = dm;
@@ -2236,7 +2265,12 @@ __global__ __launch_bounds__(128, 4) void crt_mont_fold_general_kernel(
             }
             w_top = u128_add_u64(w_top, vj);
         }
-        if (c == 1) w_top = u128_add_u64(w_top, 3ull * D);
+        if constexpr (Scaled) {
+            w_top = u128_mul_u64(w_top, static_cast<uint64_t>(scale_w));
+            if (c == 1) w_top = u128_add_u64(w_top, 3ull * static_cast<uint64_t>(scale_w) * D);
+        } else {
+            if (c == 1) w_top = u128_add_u64(w_top, 3ull * D);
+        }
         *w_top_out = w_top;
     }
 }
@@ -2467,7 +2501,7 @@ inline bool select_general_plan(uint64_t k, uint64_t b, uint64_t n, int force_g,
         if (rad > (1ull << 25) / b) break;
         rad *= b;
         if (force_g > 0 && cg != force_g) continue;
-        if (force_g == 0 && rad < 16384ull && b <= 16384ull) continue;
+        if (force_g == 0 && rad < 16384ull && rad <= (1ull << 25) / b) continue;
         if (rad >= (1ull << 25)) break;
         const uint64_t clow = n / static_cast<uint64_t>(cg);
         if (clow < 8 || clow > (1ull << 20)) continue;
@@ -2627,19 +2661,52 @@ struct FastGeneralEngine {
 
     int rth() const { return std::max(32, std::min(1024, ((num_blocks + 31) / 32) * 32)); }
 
+    bool can_fuse_scale_w(uint32_t w32) const {
+        if (w32 < 2u) return false;
+        using u128_t = boost::multiprecision::uint128_t;
+        const uint64_t r_pow = (cfg.exact_pos == 2)
+            ? (cfg.radix * cfg.radix)
+            : (cfg.radix * cfg.radix * cfg.radix);
+        const u128_t max_val = u128_t(w32) * (cfg.D + 2ull) * (cfg.radix + 16ull);
+        const u128_t max_carry = u128_t(w32) * (cfg.D + 16ull) * 4ull;
+        const u128_t max_wtop = u128_t(w32) * (cfg.D + 2ull) * (cfg.D + 2ull);
+        return (max_val < (u128_t(1) << 61)) &&
+               (max_carry < u128_t(r_pow)) &&
+               (max_wtop < u128_t(cfg.D) * (1ull << 61));
+    }
+
     void launch_square(cudaStream_t stream) const {
         ntt.convolve<true, 1>(digits_u32, r0, r1, nullptr, nullptr, cfg.active, stream);
         if (cfg.is_pow2_radix) {
-            crt_mont_fold_general_kernel<true><<<num_blocks, kFoldBlockThreads, 0, stream>>>(
+            crt_mont_fold_general_kernel<true, false><<<num_blocks, kFoldBlockThreads, 0, stream>>>(
                 r0, r1, digits_u32, block_maps, w_top_dev, cfg.low, cfg.active, 2 * cfg.active - 1,
-                num_blocks, cfg.g, cfg.radix, rad_recip, cfg.exact_pos, cfg.D, c);
+                num_blocks, cfg.g, cfg.radix, rad_recip, cfg.exact_pos, cfg.D, c, 1u);
             resolve_and_patch_general_kernel<true><<<1, rth(), 0, stream>>>(
                 digits_u32, block_maps, w_top_dev, cfg.low, cfg.active, num_blocks,
                 cfg.g, cfg.radix, rad_recip, cfg.D, D_recip, c);
         } else {
-            crt_mont_fold_general_kernel<false><<<num_blocks, kFoldBlockThreads, 0, stream>>>(
+            crt_mont_fold_general_kernel<false, false><<<num_blocks, kFoldBlockThreads, 0, stream>>>(
                 r0, r1, digits_u32, block_maps, w_top_dev, cfg.low, cfg.active, 2 * cfg.active - 1,
-                num_blocks, cfg.g, cfg.radix, rad_recip, cfg.exact_pos, cfg.D, c);
+                num_blocks, cfg.g, cfg.radix, rad_recip, cfg.exact_pos, cfg.D, c, 1u);
+            resolve_and_patch_general_kernel<false><<<1, rth(), 0, stream>>>(
+                digits_u32, block_maps, w_top_dev, cfg.low, cfg.active, num_blocks,
+                cfg.g, cfg.radix, rad_recip, cfg.D, D_recip, c);
+        }
+    }
+
+    void launch_square_scaled(uint32_t scale_w, cudaStream_t stream) const {
+        ntt.convolve<true, 1>(digits_u32, r0, r1, nullptr, nullptr, cfg.active, stream);
+        if (cfg.is_pow2_radix) {
+            crt_mont_fold_general_kernel<true, true><<<num_blocks, kFoldBlockThreads, 0, stream>>>(
+                r0, r1, digits_u32, block_maps, w_top_dev, cfg.low, cfg.active, 2 * cfg.active - 1,
+                num_blocks, cfg.g, cfg.radix, rad_recip, cfg.exact_pos, cfg.D, c, scale_w);
+            resolve_and_patch_general_kernel<true><<<1, rth(), 0, stream>>>(
+                digits_u32, block_maps, w_top_dev, cfg.low, cfg.active, num_blocks,
+                cfg.g, cfg.radix, rad_recip, cfg.D, D_recip, c);
+        } else {
+            crt_mont_fold_general_kernel<false, true><<<num_blocks, kFoldBlockThreads, 0, stream>>>(
+                r0, r1, digits_u32, block_maps, w_top_dev, cfg.low, cfg.active, 2 * cfg.active - 1,
+                num_blocks, cfg.g, cfg.radix, rad_recip, cfg.exact_pos, cfg.D, c, scale_w);
             resolve_and_patch_general_kernel<false><<<1, rth(), 0, stream>>>(
                 digits_u32, block_maps, w_top_dev, cfg.low, cfg.active, num_blocks,
                 cfg.g, cfg.radix, rad_recip, cfg.D, D_recip, c);
