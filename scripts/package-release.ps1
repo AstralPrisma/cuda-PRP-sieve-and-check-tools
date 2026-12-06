@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string]$SuiteVersion = "v2026.12.6",
+    [string]$SuiteVersion = "v2026.12.7",
     [string]$RawDirectory = (Join-Path $PSScriptRoot "..\release-assets\raw"),
     [string]$OutputDirectory = (Join-Path $PSScriptRoot "..\release-assets\packages"),
     [string]$BuildMetadataPath = "",
@@ -16,17 +16,17 @@ $releaseRoot = [IO.Path]::GetFullPath((Join-Path $repoDirectory "release-assets"
 $stagingPath = Join-Path $releaseRoot "package-staging"
 $architectures = @("sm_86", "sm_89", "sm_100", "sm_120")
 $versions = [ordered]@{
-    GFPS = "4.7"
-    GPRPS = "2.6"
-    PRPS = "2.5"
-    GFPPS = "1.3"
+    GFPS = "4.8"
+    GPRPS = "2.7"
+    PRPS = "2.7"
+    GFPPS = "1.4"
     GFNSV = "1.2"
     GPRSV_K = "2.4"
     GPRSV_N = "1.1"
     GNCWSV = "1.2.0"
     GHCWSV = "1.5"
-    GHCWPS = "1.4"
-    CSPS = "1.2"
+    GHCWPS = "1.5"
+    CSPS = "1.3"
     CSSV = "1.3"
     GFPDIVSV = "1.2"
 }
@@ -134,7 +134,7 @@ try {
             if (-not $record.compiler -or -not $record.cuda_toolkit -or -not $record.flags -or -not $record.source_files) {
                 throw "Incomplete compiler/flags/source metadata for $key"
             }
-            if ($record.cuda_toolkit -notmatch '^(12\.8|13\.3)(?:\.|$)') { throw "This archive naming scheme requires CUDA 12.8 or 13.3: $key" }
+            if ($record.cuda_toolkit -notmatch '^(12\.8|13\.0|13\.3)(?:\.|$)') { throw "This archive naming scheme requires CUDA 12.8, 13.0 or 13.3: $key" }
             $recordedSourceNames = @($record.source_files.PSObject.Properties.Name)
             if ($recordedSourceNames.Count -ne $sourceFiles.Count) { throw "Source metadata file count mismatch: $key" }
             foreach ($name in $sourceFiles.Keys) {
@@ -290,7 +290,7 @@ try {
             }
             [IO.File]::WriteAllLines((Join-Path $componentStage "BUILDINFO.txt"), $buildInfo, $utf8)
 
-            $cudaTag = if ($buildRecord.cuda_toolkit -match '^12\.8') { 'cuda12.8' } else { 'cuda13.3' }
+            $cudaTag = if ($buildRecord.cuda_toolkit -match '^12\.8') { 'cuda12.8' } elseif ($buildRecord.cuda_toolkit -match '^13\.0') { 'cuda13.0' } else { 'cuda13.3' }
             $archiveName = "$($tool.ToLowerInvariant())-$version-$hostPlatform-$cudaTag$archiveExtension"
             $archivePath = Join-Path $outputPath $archiveName
             if ($platform -eq "windows") {

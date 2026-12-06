@@ -6,7 +6,7 @@ By default, 11 tools build **one native executable per SM target** (`sm_86`, `sm
 
 ## Prerequisites
 
-- **CUDA Toolkit (`nvcc`)**: CUDA 12.8+ (Linux release builds use Ubuntu 22.04 + CUDA 12.8.93 for `GLIBC 2.34` portability; Windows release builds use CUDA 13.3).
+- **CUDA Toolkit (`nvcc`)**: CUDA 13.0+ (Linux release builds use Ubuntu 22.04 + CUDA 13.0.88 for `GLIBC 2.34` portability; Windows release builds use CUDA 13.3).
 - **C++17 host compiler**: GCC 11+ on Linux, MSVC x64 on Windows.
 - **Boost headers** (`BOOST_ROOT` pointing at the directory containing `boost/`): required by `GFPS`, `GPRPS`, `PRPS`, `GFPPS`, `GHCWPS`, `CSPS`, `GFPDIVSV`, and Windows `GFNSV`/`GHCWSV`/`GNCWSV`.
 - **GMP** (`libgmp-dev` on Linux; `GMP_ROOT` with `gmp.h`, `win64\libgmp-gw1.lib`, `win64\libgmp-gw1.dll` on Windows): required only by `PRPS`.

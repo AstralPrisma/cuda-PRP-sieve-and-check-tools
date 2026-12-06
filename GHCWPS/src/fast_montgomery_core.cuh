@@ -797,6 +797,416 @@ __global__ void ntt_radix2_dit_kernel(
 }
 
 // ==================== FUSED SHARED-MEMORY TILE KERNELS ====================
+
+// ==================== 3-PASS FUSED MIXED-RADIX TOP-GROUP NTT (C = 32, ZERO-PAD, 1-ROOT MONT) ====================
+template<typename Tr>
+__device__ __forceinline__ void dft2_const(uint32_t x[2]) {
+    constexpr uint32_t P = Tr::P;
+    const uint32_t u = x[0], v = x[1];
+    x[0] = add2p<P>(u, v); x[1] = sub2p<P>(u, v);
+}
+
+template<typename Tr>
+__device__ __forceinline__ void dft5_fwd_apply(uint32_t x0, uint32_t x1, uint32_t x2, uint32_t x3, uint32_t x4,
+                                               uint32_t& y0, uint32_t& y1, uint32_t& y2, uint32_t& y3, uint32_t& y4) {
+    constexpr uint32_t P = Tr::P;
+    const uint32_t t1 = add2p<P>(x1, x4), t2 = add2p<P>(x2, x3);
+    const uint32_t t3 = sub4p<P>(x1, x4), t4 = sub4p<P>(x2, x3);
+    y0 = add2p<P>(x0, add2p<P>(t1, t2));
+    const uint32_t m1 = add2p<P>(x0, shoup_mul<P>(t1 + t2, Tr::C5_M1, Tr::C5_M1_S));
+    const uint32_t m2 = shoup_mul<P>(sub4p<P>(t1, t2), Tr::C5_M2, Tr::C5_M2_S);
+    const uint32_t s1 = add2p<P>(shoup_mul<P>(t3, Tr::C5_A, Tr::C5_A_S), shoup_mul<P>(t4, Tr::C5_B, Tr::C5_B_S));
+    const uint32_t s2 = sub2p<P>(shoup_mul<P>(t3, Tr::C5_B, Tr::C5_B_S), shoup_mul<P>(t4, Tr::C5_A, Tr::C5_A_S));
+    const uint32_t p1 = add2p<P>(m1, m2), p2 = sub2p<P>(m1, m2);
+    y1 = add2p<P>(p1, s1); y2 = add2p<P>(p2, s2);
+    y3 = sub2p<P>(p2, s2); y4 = sub2p<P>(p1, s1);
+}
+
+template<typename Tr>
+__device__ __forceinline__ void dft5_inv_apply(uint32_t x0, uint32_t x1, uint32_t x2, uint32_t x3, uint32_t x4,
+                                               uint32_t& y0, uint32_t& y1, uint32_t& y2, uint32_t& y3, uint32_t& y4) {
+    constexpr uint32_t P = Tr::P;
+    const uint32_t t1 = add2p<P>(x1, x4), t2 = add2p<P>(x2, x3);
+    const uint32_t t3 = sub4p<P>(x4, x1), t4 = sub4p<P>(x3, x2);
+    y0 = add2p<P>(x0, add2p<P>(t1, t2));
+    const uint32_t m1 = add2p<P>(x0, shoup_mul<P>(t1 + t2, Tr::C5_M1, Tr::C5_M1_S));
+    const uint32_t m2 = shoup_mul<P>(sub4p<P>(t1, t2), Tr::C5_M2, Tr::C5_M2_S);
+    const uint32_t s1 = add2p<P>(shoup_mul<P>(t3, Tr::C5_A, Tr::C5_A_S), shoup_mul<P>(t4, Tr::C5_B, Tr::C5_B_S));
+    const uint32_t s2 = sub2p<P>(shoup_mul<P>(t3, Tr::C5_B, Tr::C5_B_S), shoup_mul<P>(t4, Tr::C5_A, Tr::C5_A_S));
+    const uint32_t p1 = add2p<P>(m1, m2), p2 = sub2p<P>(m1, m2);
+    y1 = add2p<P>(p1, s1); y2 = add2p<P>(p2, s2);
+    y3 = sub2p<P>(p2, s2); y4 = sub2p<P>(p1, s1);
+}
+
+__device__ __forceinline__ int bitrev4_fast(int v) {
+    return ((v & 1) << 3) | ((v & 2) << 1) | ((v & 4) >> 1) | ((v & 8) >> 3);
+}
+
+// Multiply x[0..15] at slots rho = 16*tt + i by w1^ntt_freq(rho, 2^G) using 1 uint32 load w1 = col_w1[col]!
+template<typename Tr, int G>
+__device__ __forceinline__ void apply_top_col_tw_1root(uint32_t x[16], uint32_t w1, int tt) {
+    constexpr uint32_t P = Tr::P, NP = Tr::NPRIME;
+    constexpr int RL = 1 << (G - 4);
+    constexpr int N_SUB = 16 / RL;
+    if constexpr (G == 4) {
+        apply_r16_twiddles_1root<Tr>(x, w1);
+        return;
+    }
+    const uint32_t w2  = mont_mul<P, NP>(w1, w1);
+    const uint32_t w4  = mont_mul<P, NP>(w2, w2);
+    const uint32_t w8  = mont_mul<P, NP>(w4, w4);
+    const uint32_t w16 = mont_mul<P, NP>(w8, w8);
+    // R_mont = 2^32 mod P = (-P) % P? No: 2^32 mod P = (uint32_t)((1ull<<32)%P)
+    constexpr uint32_t R_MONT = static_cast<uint32_t>((1ull << 32) % P);
+    const int f0 = bitrev4_fast(tt * N_SUB);
+    uint32_t b0 = R_MONT;
+    if (f0 & 1) b0 = mont_mul<P, NP>(b0, w1);
+    if (f0 & 2) b0 = mont_mul<P, NP>(b0, w2);
+    if (f0 & 4) b0 = mont_mul<P, NP>(b0, w4);
+    if (f0 & 8) b0 = mont_mul<P, NP>(b0, w8);
+
+    if constexpr (G == 8) {
+        const uint32_t u1 = w16, u2 = mont_mul<P, NP>(u1, u1), u3 = mont_mul<P, NP>(u2, u1), u4 = mont_mul<P, NP>(u2, u2);
+        const uint32_t s1 = mont_mul<P, NP>(b0, u1), s2 = mont_mul<P, NP>(b0, u2), s3 = mont_mul<P, NP>(b0, u3);
+        x[0]  = mont_mul_lazy<P, NP>(x[0],  b0); x[8]  = mont_mul_lazy<P, NP>(x[8],  s1);
+        x[4]  = mont_mul_lazy<P, NP>(x[4],  s2); x[12] = mont_mul_lazy<P, NP>(x[12], s3);
+        x[2]  = mont_mul_lazy<P, NP>(x[2],  mont_mul<P, NP>(b0, u4));
+        x[10] = mont_mul_lazy<P, NP>(x[10], mont_mul<P, NP>(s1, u4));
+        x[6]  = mont_mul_lazy<P, NP>(x[6],  mont_mul<P, NP>(s2, u4));
+        x[14] = mont_mul_lazy<P, NP>(x[14], mont_mul<P, NP>(s3, u4));
+        const uint32_t u8 = mont_mul<P, NP>(u4, u4);
+        x[1]  = mont_mul_lazy<P, NP>(x[1],  mont_mul<P, NP>(b0, u8));
+        x[9]  = mont_mul_lazy<P, NP>(x[9],  mont_mul<P, NP>(s1, u8));
+        x[5]  = mont_mul_lazy<P, NP>(x[5],  mont_mul<P, NP>(s2, u8));
+        x[13] = mont_mul_lazy<P, NP>(x[13], mont_mul<P, NP>(s3, u8));
+        const uint32_t u12 = mont_mul<P, NP>(u8, u4);
+        x[3]  = mont_mul_lazy<P, NP>(x[3],  mont_mul<P, NP>(b0, u12));
+        x[11] = mont_mul_lazy<P, NP>(x[11], mont_mul<P, NP>(s1, u12));
+        x[7]  = mont_mul_lazy<P, NP>(x[7],  mont_mul<P, NP>(s2, u12));
+        x[15] = mont_mul_lazy<P, NP>(x[15], mont_mul<P, NP>(s3, u12));
+    } else if constexpr (G == 7) {
+        const uint32_t b1 = mont_mul<P, NP>(b0, w8);
+        const uint32_t u1 = w16, u2 = mont_mul<P, NP>(u1, u1), u3 = mont_mul<P, NP>(u2, u1), u4 = mont_mul<P, NP>(u2, u2);
+        const uint32_t bs[2] = {b0, b1};
+        #pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const uint32_t s = bs[k];
+            const uint32_t s1 = mont_mul<P, NP>(s, u1), s2 = mont_mul<P, NP>(s, u2), s3 = mont_mul<P, NP>(s, u3);
+            x[8*k+0] = mont_mul_lazy<P, NP>(x[8*k+0], s);  x[8*k+4] = mont_mul_lazy<P, NP>(x[8*k+4], s1);
+            x[8*k+2] = mont_mul_lazy<P, NP>(x[8*k+2], s2); x[8*k+6] = mont_mul_lazy<P, NP>(x[8*k+6], s3);
+            x[8*k+1] = mont_mul_lazy<P, NP>(x[8*k+1], mont_mul<P, NP>(s,  u4));
+            x[8*k+5] = mont_mul_lazy<P, NP>(x[8*k+5], mont_mul<P, NP>(s1, u4));
+            x[8*k+3] = mont_mul_lazy<P, NP>(x[8*k+3], mont_mul<P, NP>(s2, u4));
+            x[8*k+7] = mont_mul_lazy<P, NP>(x[8*k+7], mont_mul<P, NP>(s3, u4));
+        }
+    } else if constexpr (G == 6) {
+        const uint32_t b1 = mont_mul<P, NP>(b0, w8);
+        const uint32_t b2 = mont_mul<P, NP>(b0, w4);
+        const uint32_t b3 = mont_mul<P, NP>(b1, w4);
+        const uint32_t u1 = w16, u2 = mont_mul<P, NP>(u1, u1), u3 = mont_mul<P, NP>(u2, u1);
+        const uint32_t bs[4] = {b0, b1, b2, b3};
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t bk = bs[k];
+            x[4*k+0] = mont_mul_lazy<P, NP>(x[4*k+0], bk);
+            x[4*k+2] = mont_mul_lazy<P, NP>(x[4*k+2], mont_mul<P, NP>(bk, u1));
+            x[4*k+1] = mont_mul_lazy<P, NP>(x[4*k+1], mont_mul<P, NP>(bk, u2));
+            x[4*k+3] = mont_mul_lazy<P, NP>(x[4*k+3], mont_mul<P, NP>(bk, u3));
+        }
+    } else if constexpr (G == 5) {
+        const uint32_t b1 = mont_mul<P, NP>(b0, w8);
+        const uint32_t b2 = mont_mul<P, NP>(b0, w4);
+        const uint32_t b3 = mont_mul<P, NP>(b1, w4);
+        const uint32_t b4 = mont_mul<P, NP>(b0, w2);
+        const uint32_t b5 = mont_mul<P, NP>(b1, w2);
+        const uint32_t b6 = mont_mul<P, NP>(b2, w2);
+        const uint32_t b7 = mont_mul<P, NP>(b3, w2);
+        const uint32_t bs[8] = {b0, b1, b2, b3, b4, b5, b6, b7};
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const uint32_t bk = bs[k];
+            x[2*k+0] = mont_mul_lazy<P, NP>(x[2*k+0], bk);
+            x[2*k+1] = mont_mul_lazy<P, NP>(x[2*k+1], mont_mul<P, NP>(bk, w16));
+        }
+    }
+}
+
+template<typename Tr, int G, int R, int InputMode>
+__device__ __forceinline__ void top_fused_dif_plane(
+    const uint32_t* __restrict__ u32_in, uint32_t* __restrict__ r,
+    const uint32_t* __restrict__ rad_col, const uint32_t* __restrict__ rad_row,
+    const uint2* __restrict__ tw_q, const uint32_t* __restrict__ col_w1,
+    int tile_log, int active, uint32_t* __restrict__ smt) {
+    constexpr uint32_t P = Tr::P, NP = Tr::NPRIME;
+    constexpr int Q = 1 << G, RL = Q >> 4, T1 = RL * 32, SHW = Q * 32;
+    const int tid = threadIdx.x;
+    const int col_base = blockIdx.x << 5;
+    const int pm = Q << tile_log;
+
+    if constexpr (R > 1) {
+        const int c = tid & 31, wid = tid >> 5, nwarps = R * RL;
+        const int col = col_base + c;
+        const uint32_t rc = __ldg(&rad_col[col]);
+        for (int row = wid; row < Q; row += nwarps) {
+            const int j = (row << tile_log) + col;
+            const uint32_t w1 = mont_mul<P, NP>(rc, __ldg(&rad_row[row]));
+            if constexpr (R == 3) {
+                uint32_t x0, x1, x2;
+                if constexpr (InputMode == 1) {
+                    x0 = (j < active) ? u32_in[j] : 0u;
+                    x1 = (j + pm < active) ? u32_in[j + pm] : 0u;
+                    x2 = 0u; // active <= len/2 = 1.5*pm < 2*pm!
+                } else if constexpr (InputMode == 2) {
+                    x0 = u32_in[j]; x1 = u32_in[j + pm]; x2 = u32_in[j + 2 * pm];
+                } else {
+                    x0 = r[j]; x1 = r[j + pm]; x2 = r[j + 2 * pm];
+                }
+                uint32_t y0, y1, y2;
+                dft3_fwd_apply<Tr>(x0, x1, x2, y0, y1, y2);
+                const uint32_t w2 = mont_mul<P, NP>(w1, w1);
+                smt[row * 32 + c] = y0;
+                smt[SHW + row * 32 + c] = mont_mul_lazy<P, NP>(y1, w1);
+                smt[2 * SHW + row * 32 + c] = mont_mul_lazy<P, NP>(y2, w2);
+            } else {
+                uint32_t x0, x1, x2, x3, x4;
+                if constexpr (InputMode == 1) {
+                    x0 = (j < active) ? u32_in[j] : 0u;
+                    x1 = (j + pm < active) ? u32_in[j + pm] : 0u;
+                    x2 = (j + 2 * pm < active) ? u32_in[j + 2 * pm] : 0u;
+                    x3 = 0u; x4 = 0u; // active <= len/2 = 2.5*pm < 3*pm!
+                } else if constexpr (InputMode == 2) {
+                    x0 = u32_in[j]; x1 = u32_in[j + pm]; x2 = u32_in[j + 2 * pm];
+                    x3 = u32_in[j + 3 * pm]; x4 = u32_in[j + 4 * pm];
+                } else {
+                    x0 = r[j]; x1 = r[j + pm]; x2 = r[j + 2 * pm];
+                    x3 = r[j + 3 * pm]; x4 = r[j + 4 * pm];
+                }
+                uint32_t y0, y1, y2, y3, y4;
+                dft5_fwd_apply<Tr>(x0, x1, x2, x3, x4, y0, y1, y2, y3, y4);
+                const uint32_t w2 = mont_mul<P, NP>(w1, w1);
+                const uint32_t w3 = mont_mul<P, NP>(w2, w1);
+                const uint32_t w4 = mont_mul<P, NP>(w2, w2);
+                smt[row * 32 + c] = y0;
+                smt[SHW + row * 32 + c] = mont_mul_lazy<P, NP>(y1, w1);
+                smt[2 * SHW + row * 32 + c] = mont_mul_lazy<P, NP>(y2, w2);
+                smt[3 * SHW + row * 32 + c] = mont_mul_lazy<P, NP>(y3, w3);
+                smt[4 * SHW + row * 32 + c] = mont_mul_lazy<P, NP>(y4, w4);
+            }
+        }
+        __syncthreads();
+    }
+
+    const int sl = (R == 1) ? 0 : (tid / T1);
+    const int t  = (R == 1) ? tid : (tid - sl * T1);
+    const int c  = t & 31, tt = t >> 5;
+    const int col = col_base + c;
+    uint32_t* sm_sl = smt + sl * SHW;
+    uint32_t* r_sl  = r + sl * pm;
+    uint32_t x[16];
+
+    if constexpr (G == 4) {
+        if constexpr (R > 1) {
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) x[i] = sm_sl[i * 32 + c];
+            dft16_dif_const<Tr>(x);
+        } else if constexpr (InputMode == 1) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int idx = (i << tile_log) + col;
+                x[i] = (idx < active) ? u32_in[idx] : 0u;
+            }
+            dft16_dif_const_halfzero<Tr>(x);
+        } else if constexpr (InputMode == 2) {
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) x[i] = u32_in[(i << tile_log) + col];
+            dft16_dif_const<Tr>(x);
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) x[i] = r[(i << tile_log) + col];
+            dft16_dif_const<Tr>(x);
+        }
+        apply_r16_twiddles_1root<Tr>(x, __ldg(&col_w1[col]));
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) r_sl[(i << tile_log) + col] = x[i];
+        return;
+    }
+
+    // G in {5, 6, 7, 8}: Stage 0 (radix-16 down column) -> smem -> Stage 1 (radix-RL in registers)
+    if constexpr (R > 1) {
+        #pragma unroll
+        for (int k = 0; k < 16; ++k) x[k] = sm_sl[(tt + k * RL) * 32 + c];
+        dft16_dif_const<Tr>(x);
+    } else if constexpr (InputMode == 1) {
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int idx = ((tt + k * RL) << tile_log) + col;
+            x[k] = (idx < active) ? u32_in[idx] : 0u;
+        }
+        dft16_dif_const_halfzero<Tr>(x);
+    } else if constexpr (InputMode == 2) {
+        #pragma unroll
+        for (int k = 0; k < 16; ++k) x[k] = u32_in[((tt + k * RL) << tile_log) + col];
+        dft16_dif_const<Tr>(x);
+    } else {
+        #pragma unroll
+        for (int k = 0; k < 16; ++k) x[k] = r[((tt + k * RL) << tile_log) + col];
+        dft16_dif_const<Tr>(x);
+    }
+    if constexpr (R > 1) __syncthreads(); // ensure all reads of sm_sl finished before overwrite
+    sm_sl[tt * 32 + c] = x[0];
+    #pragma unroll
+    for (int k = 1; k < 16; ++k) {
+        sm_sl[(tt + k * RL) * 32 + c] = shoup_mul2<P>(x[k], __ldg(&tw_q[(k - 1) * RL + tt]));
+    }
+    __syncthreads();
+
+    const int rbase = tt << 4;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) x[i] = sm_sl[(rbase + i) * 32 + c];
+    if constexpr (RL == 16) {
+        dft16_dif_const<Tr>(x);
+    } else if constexpr (RL == 8) {
+        dft8_dif_const<Tr>(x); dft8_dif_const<Tr>(x + 8);
+    } else if constexpr (RL == 4) {
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) dft4_dif_const<Tr>(x + 4 * k);
+    } else {
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) dft2_const<Tr>(x + 2 * k);
+    }
+    apply_top_col_tw_1root<Tr, G>(x, __ldg(&col_w1[col]), tt);
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) r_sl[((rbase + i) << tile_log) + col] = x[i];
+}
+
+template<typename Tr, int G, int R>
+__device__ __forceinline__ void top_fused_dit_plane(
+    uint32_t* __restrict__ r,
+    const uint32_t* __restrict__ rad_coli, const uint32_t* __restrict__ rad_rowi,
+    const uint2* __restrict__ tw_qi, const uint32_t* __restrict__ col_w1i,
+    int tile_log, uint32_t* __restrict__ smt) {
+    constexpr uint32_t P = Tr::P, NP = Tr::NPRIME;
+    constexpr int Q = 1 << G, RL = Q >> 4, T1 = RL * 32, SHW = Q * 32;
+    const int tid = threadIdx.x;
+    const int col_base = blockIdx.x << 5;
+    const int pm = Q << tile_log;
+    const int sl = (R == 1) ? 0 : (tid / T1);
+    const int t  = (R == 1) ? tid : (tid - sl * T1);
+    const int c  = t & 31, tt = t >> 5;
+    const int col = col_base + c;
+    uint32_t* sm_sl = smt + sl * SHW;
+    uint32_t* r_sl  = r + sl * pm;
+    uint32_t x[16];
+
+    if constexpr (G == 4) {
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) x[i] = r_sl[(i << tile_log) + col];
+        apply_r16_twiddles_1root<Tr>(x, __ldg(&col_w1i[col]));
+        dft16_dit_const<Tr>(x);
+        if constexpr (R == 1) {
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) r[(i << tile_log) + col] = x[i];
+            return;
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) sm_sl[i * 32 + c] = x[i];
+        }
+    } else {
+        const int rbase = tt << 4;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) x[i] = r_sl[((rbase + i) << tile_log) + col];
+        apply_top_col_tw_1root<Tr, G>(x, __ldg(&col_w1i[col]), tt);
+        if constexpr (RL == 16) {
+            dft16_dit_const<Tr>(x);
+        } else if constexpr (RL == 8) {
+            dft8_dit_const<Tr>(x); dft8_dit_const<Tr>(x + 8);
+        } else if constexpr (RL == 4) {
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) dft4_dit_const<Tr>(x + 4 * k);
+        } else {
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) dft2_const<Tr>(x + 2 * k);
+        }
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) sm_sl[(rbase + i) * 32 + c] = x[i];
+        __syncthreads();
+
+        x[0] = sm_sl[tt * 32 + c];
+        #pragma unroll
+        for (int k = 1; k < 16; ++k) {
+            x[k] = shoup_mul2<P>(sm_sl[(tt + k * RL) * 32 + c], __ldg(&tw_qi[(k - 1) * RL + tt]));
+        }
+        dft16_dit_const<Tr>(x);
+        if constexpr (R == 1) {
+            #pragma unroll
+            for (int k = 0; k < 16; ++k) r[((tt + k * RL) << tile_log) + col] = x[k];
+            return;
+        } else {
+            __syncthreads();
+            #pragma unroll
+            for (int k = 0; k < 16; ++k) sm_sl[(tt + k * RL) * 32 + c] = x[k];
+        }
+    }
+
+    if constexpr (R > 1) {
+        __syncthreads();
+        const int cc = tid & 31, wid = tid >> 5, nwarps = R * RL;
+        const int col2 = col_base + cc;
+        const uint32_t rc = __ldg(&rad_coli[col2]);
+        for (int row = wid; row < Q; row += nwarps) {
+            const int j = (row << tile_log) + col2;
+            const uint32_t w1 = mont_mul<P, NP>(rc, __ldg(&rad_rowi[row]));
+            if constexpr (R == 3) {
+                const uint32_t w2 = mont_mul<P, NP>(w1, w1);
+                const uint32_t x0 = smt[row * 32 + cc];
+                const uint32_t x1 = mont_mul_lazy<P, NP>(smt[SHW + row * 32 + cc], w1);
+                const uint32_t x2 = mont_mul_lazy<P, NP>(smt[2 * SHW + row * 32 + cc], w2);
+                uint32_t y0, y1, y2;
+                dft3_inv_apply<Tr>(x0, x1, x2, y0, y1, y2);
+                r[j] = y0; r[j + pm] = y1; r[j + 2 * pm] = y2;
+            } else {
+                const uint32_t w2 = mont_mul<P, NP>(w1, w1);
+                const uint32_t w3 = mont_mul<P, NP>(w2, w1);
+                const uint32_t w4 = mont_mul<P, NP>(w2, w2);
+                const uint32_t x0 = smt[row * 32 + cc];
+                const uint32_t x1 = mont_mul_lazy<P, NP>(smt[SHW + row * 32 + cc], w1);
+                const uint32_t x2 = mont_mul_lazy<P, NP>(smt[2 * SHW + row * 32 + cc], w2);
+                const uint32_t x3 = mont_mul_lazy<P, NP>(smt[3 * SHW + row * 32 + cc], w3);
+                const uint32_t x4 = mont_mul_lazy<P, NP>(smt[4 * SHW + row * 32 + cc], w4);
+                uint32_t y0, y1, y2, y3, y4;
+                dft5_inv_apply<Tr>(x0, x1, x2, x3, x4, y0, y1, y2, y3, y4);
+                r[j] = y0; r[j + pm] = y1; r[j + 2 * pm] = y2; r[j + 3 * pm] = y3; r[j + 4 * pm] = y4;
+            }
+        }
+    }
+}
+
+template<int G, int R, int InputMode>
+__global__ __launch_bounds__((1 << (G - 4)) * 32 * R) void ntt_top_fused_dif_kernel(
+    const uint32_t* __restrict__ u32_in, uint32_t* __restrict__ r0, uint32_t* __restrict__ r1,
+    const uint32_t* __restrict__ rc0, const uint32_t* __restrict__ rc1,
+    const uint32_t* __restrict__ rr0, const uint32_t* __restrict__ rr1,
+    const uint2* __restrict__ tq0, const uint2* __restrict__ tq1,
+    const uint32_t* __restrict__ cw0, const uint32_t* __restrict__ cw1,
+    int tile_log, int active) {
+    __shared__ uint32_t smt[R * (1 << G) * 32];
+    if (blockIdx.y == 0) top_fused_dif_plane<PrimeTraits<0>, G, R, InputMode>(u32_in, r0, rc0, rr0, tq0, cw0, tile_log, active, smt);
+    else                 top_fused_dif_plane<PrimeTraits<1>, G, R, InputMode>(u32_in, r1, rc1, rr1, tq1, cw1, tile_log, active, smt);
+}
+
+template<int G, int R>
+__global__ __launch_bounds__((1 << (G - 4)) * 32 * R) void ntt_top_fused_dit_kernel(
+    uint32_t* __restrict__ r0, uint32_t* __restrict__ r1,
+    const uint32_t* __restrict__ rci0, const uint32_t* __restrict__ rci1,
+    const uint32_t* __restrict__ rri0, const uint32_t* __restrict__ rri1,
+    const uint2* __restrict__ tqi0, const uint2* __restrict__ tqi1,
+    const uint32_t* __restrict__ cwi0, const uint32_t* __restrict__ cwi1,
+    int tile_log) {
+    __shared__ uint32_t smt[R * (1 << G) * 32];
+    if (blockIdx.y == 0) top_fused_dit_plane<PrimeTraits<0>, G, R>(r0, rci0, rri0, tqi0, cwi0, tile_log, smt);
+    else                 top_fused_dit_plane<PrimeTraits<1>, G, R>(r1, rci1, rri1, tqi1, cwi1, tile_log, smt);
+}
+
 __device__ __forceinline__ int smem_pad(int i) { return i + (i >> 5); }
 
 template<typename Tr, int TileLog, bool Square, bool DifOnly, int InputMode>
@@ -1095,8 +1505,11 @@ __device__ __forceinline__ uint64_t crt2_shoup_fast(uint32_t a, uint32_t b) {
 static constexpr int kCarryThreads = 128;
 static constexpr int kCarryBlockLimbs = 1024; // 128 * 8; note m is ALWAYS a multiple of 32 (>= 32)!
 
+__device__ __forceinline__ int swiz64_fast(int k) { return k ^ ((k >> 4) & 7); }
+__device__ __forceinline__ int swiz32_8_fast(int k) { return k ^ ((k >> 5) & 7); }
+
 // Conv 1 (out_len = 2*m, scale = 1 or a) & Conv 2 (out_len = m, scale = 1):
-// Linear CRT + sliding-window 4-chunk relaxation + optional scalar multiply + in-block carry scan!
+// ZERO-BANK-CONFLICT SWIZ64 + warp-shuffle 4-element boundary + 100% COALESCED global stores!
 __global__ __launch_bounds__(128, 6) void crt_linear_scale_carry_kernel(
     const uint32_t* __restrict__ r0, const uint32_t* __restrict__ r1,
     uint32_t* __restrict__ out_u32, UCarryMap* __restrict__ block_maps,
@@ -1104,32 +1517,56 @@ __global__ __launch_bounds__(128, 6) void crt_linear_scale_carry_kernel(
     const int b = blockIdx.x;
     const int b_start = b * kCarryBlockLimbs;
     if (b_start >= out_len) return;
-    const int b_len = min(kCarryBlockLimbs, out_len - b_start); // always multiple of 32 (>= 32)!
-    const int active_threads = b_len >> 3; // always multiple of 4 (>= 4), every thread owns exactly 8 limbs!
+    const int b_len = min(kCarryBlockLimbs, out_len - b_start); // multiple of 32 (>= 32)
+    const int active_threads = b_len >> 3; // multiple of 4 (>= 4)
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const uint32_t mask = (1u << g) - 1u;
     const int g2 = g << 1, g3 = g2 + g;
 
-    __shared__ uint64_t shc[kCarryBlockLimbs + 4];
+    __shared__ uint64_t shc[kCarryBlockLimbs];
+    __shared__ uint64_t warp_tail[4][4];
     __shared__ UCarryMap warp_agg[4];
 
-    const int total_load = b_len + 4;
-    for (int k = tid; k < total_load; k += kCarryThreads) {
-        const int gi = b_start - 4 + k;
-        shc[k] = (gi >= 0 && gi < coeff_count) ? crt2_shoup_fast(r0[gi], r1[gi]) : 0ull;
+    for (int k = tid; k < b_len; k += kCarryThreads) {
+        const int gi = b_start + k;
+        shc[swiz64_fast(k)] = (gi < coeff_count) ? crt2_shoup_fast(r0[gi], r1[gi]) : 0ull;
+    }
+    __syncthreads();
+
+    uint64_t loc[8];
+    uint64_t t4 = 0, t3 = 0, t2 = 0, t1 = 0;
+    if (tid < active_threads) {
+        const int t8 = tid << 3;
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) loc[m] = shc[swiz64_fast(t8 + m)];
+        t4 = loc[4]; t3 = loc[5]; t2 = loc[6]; t1 = loc[7];
+    }
+    uint64_t c4 = __shfl_up_sync(0xFFFFFFFFu, t4, 1);
+    uint64_t c3 = __shfl_up_sync(0xFFFFFFFFu, t3, 1);
+    uint64_t c2 = __shfl_up_sync(0xFFFFFFFFu, t2, 1);
+    uint64_t c1 = __shfl_up_sync(0xFFFFFFFFu, t1, 1);
+    if (lane == 31 && tid < active_threads) {
+        warp_tail[warp][0] = t4; warp_tail[warp][1] = t3; warp_tail[warp][2] = t2; warp_tail[warp][3] = t1;
     }
     __syncthreads();
 
     uint32_t d[8];
     UCarryMap mp{0, UINT64_MAX};
     if (tid < active_threads) {
-        const int base0 = 4 + (tid << 3);
-        uint64_t c4 = shc[base0 - 4], c3 = shc[base0 - 3], c2 = shc[base0 - 2], c1 = shc[base0 - 1];
+        if (tid == 0) {
+            c4 = (b_start >= 4 && b_start - 4 < coeff_count) ? crt2_shoup_fast(r0[b_start - 4], r1[b_start - 4]) : 0ull;
+            c3 = (b_start >= 3 && b_start - 3 < coeff_count) ? crt2_shoup_fast(r0[b_start - 3], r1[b_start - 3]) : 0ull;
+            c2 = (b_start >= 2 && b_start - 2 < coeff_count) ? crt2_shoup_fast(r0[b_start - 2], r1[b_start - 2]) : 0ull;
+            c1 = (b_start >= 1 && b_start - 1 < coeff_count) ? crt2_shoup_fast(r0[b_start - 1], r1[b_start - 1]) : 0ull;
+        } else if (lane == 0) {
+            c4 = warp_tail[warp - 1][0]; c3 = warp_tail[warp - 1][1];
+            c2 = warp_tail[warp - 1][2]; c1 = warp_tail[warp - 1][3];
+        }
         uint64_t s_prev = (c1 & mask) + ((c2 >> g) & mask) + ((c3 >> g2) & mask) + (c4 >> g3);
         uint64_t carry = (b == 0 && tid == 0) ? static_cast<uint64_t>(add0) : 0ull;
         #pragma unroll
         for (int m = 0; m < 8; ++m) {
-            const uint64_t c0 = shc[base0 + m];
+            const uint64_t c0 = loc[m];
             const uint64_t s0 = (c0 & mask) + ((c1 >> g) & mask) + ((c2 >> g2) & mask) + (c3 >> g3);
             const uint64_t v = (s0 & mask) + (s_prev >> g);
             s_prev = s0; c3 = c2; c2 = c1; c1 = c0;
@@ -1165,13 +1602,14 @@ __global__ __launch_bounds__(128, 6) void crt_linear_scale_carry_kernel(
 
     UCarryMap total_incl = (warp > 0 && tid < active_threads) ? compose_ucm(warp_agg[warp - 1], wscan) : wscan;
     UCarryMap prev_in_warp = shfl_up_ucm(total_incl, 1);
+    uint32_t* sh32 = reinterpret_cast<uint32_t*>(shc);
     if (tid < active_threads) {
         uint64_t cin = 0;
         if (tid > 0) {
             UCarryMap excl = (lane == 0) ? warp_agg[warp - 1] : prev_in_warp;
             cin = eval_ucm(excl, 0);
         }
-        const int dst_base = b_start + (tid << 3);
+        const int t8 = tid << 3;
         #pragma unroll
         for (int m = 0; m < 8; ++m) {
             if (cin != 0) {
@@ -1179,16 +1617,18 @@ __global__ __launch_bounds__(128, 6) void crt_linear_scale_carry_kernel(
                 d[m] = static_cast<uint32_t>(val & mask);
                 cin = val >> g;
             }
-            out_u32[dst_base + m] = d[m];
+            sh32[swiz32_8_fast(t8 + m)] = d[m];
         }
         if (tid == active_threads - 1) block_maps[b] = total_incl;
     }
+    __syncthreads();
+    for (int k = tid; k < b_len; k += kCarryThreads) out_u32[b_start + k] = sh32[swiz32_8_fast(k)];
 }
 
-// Conv 3 (HALF-LENGTH m cyclic!): CRT(q*N mod (B^m - 1)) + T_lo + T_hi + in-block unsigned carry!
+// Conv 3 (HALF-LENGTH m cyclic!): ZERO-BANK-CONFLICT SWIZ64 + COALESCED t_u32 loads & COALESCED out_u32 stores!
 __global__ __launch_bounds__(128, 6) void crt_cyclic_add_carry_kernel(
     const uint32_t* __restrict__ r0, const uint32_t* __restrict__ r1,
-    const uint32_t* __restrict__ t_u32, // length 2*m: T_lo in [0..m-1], T_hi in [m..2*m-1]
+    const uint32_t* __restrict__ t_u32,
     uint32_t* __restrict__ out_u32, UCarryMap* __restrict__ block_maps,
     int m_len, int g) {
     const int b = blockIdx.x;
@@ -1200,33 +1640,55 @@ __global__ __launch_bounds__(128, 6) void crt_cyclic_add_carry_kernel(
     const uint32_t mask = (1u << g) - 1u;
     const int g2 = g << 1, g3 = g2 + g;
 
-    __shared__ uint64_t shc[kCarryBlockLimbs + 4];
+    __shared__ uint64_t shc[kCarryBlockLimbs];
+    __shared__ uint32_t sht[kCarryBlockLimbs]; // coalesced t_lo + t_hi (fits in 4 KB -> total 12 KB smem!)
+    __shared__ uint64_t warp_tail[4][4];
     __shared__ UCarryMap warp_agg[4];
 
-    const int total_load = b_len + 4;
-    for (int k = tid; k < total_load; k += kCarryThreads) {
-        int gi = b_start - 4 + k;
-        if (gi < 0) gi += m_len; // CYCLIC wrap modulo B^m - 1!
-        shc[k] = crt2_shoup_fast(r0[gi], r1[gi]);
+    for (int k = tid; k < b_len; k += kCarryThreads) {
+        const int gi = b_start + k;
+        shc[swiz64_fast(k)] = crt2_shoup_fast(r0[gi], r1[gi]);
+        sht[swiz32_8_fast(k)] = t_u32[gi] + t_u32[m_len + gi]; // sum < 2^(g+1) <= 2^23, fits easily in uint32_t!
+    }
+    __syncthreads();
+
+    uint64_t loc[8];
+    uint64_t t4 = 0, t3 = 0, t2 = 0, t1 = 0;
+    if (tid < active_threads) {
+        const int t8 = tid << 3;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) loc[j] = shc[swiz64_fast(t8 + j)];
+        t4 = loc[4]; t3 = loc[5]; t2 = loc[6]; t1 = loc[7];
+    }
+    uint64_t c4 = __shfl_up_sync(0xFFFFFFFFu, t4, 1);
+    uint64_t c3 = __shfl_up_sync(0xFFFFFFFFu, t3, 1);
+    uint64_t c2 = __shfl_up_sync(0xFFFFFFFFu, t2, 1);
+    uint64_t c1 = __shfl_up_sync(0xFFFFFFFFu, t1, 1);
+    if (lane == 31 && tid < active_threads) {
+        warp_tail[warp][0] = t4; warp_tail[warp][1] = t3; warp_tail[warp][2] = t2; warp_tail[warp][3] = t1;
     }
     __syncthreads();
 
     uint32_t d[8];
     UCarryMap mp{0, UINT64_MAX};
     if (tid < active_threads) {
-        const int base0 = 4 + (tid << 3);
-        const int dst_base = b_start + (tid << 3);
-        uint64_t c4 = shc[base0 - 4], c3 = shc[base0 - 3], c2 = shc[base0 - 2], c1 = shc[base0 - 1];
+        if (tid == 0) {
+            auto ld = [&](int off) { int gi = b_start - off; if (gi < 0) gi += m_len; return crt2_shoup_fast(r0[gi], r1[gi]); };
+            c4 = ld(4); c3 = ld(3); c2 = ld(2); c1 = ld(1);
+        } else if (lane == 0) {
+            c4 = warp_tail[warp - 1][0]; c3 = warp_tail[warp - 1][1];
+            c2 = warp_tail[warp - 1][2]; c1 = warp_tail[warp - 1][3];
+        }
+        const int t8 = tid << 3;
         uint64_t s_prev = (c1 & mask) + ((c2 >> g) & mask) + ((c3 >> g2) & mask) + (c4 >> g3);
         uint64_t carry = 0;
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            const uint64_t c0 = shc[base0 + j];
+            const uint64_t c0 = loc[j];
             const uint64_t s0 = (c0 & mask) + ((c1 >> g) & mask) + ((c2 >> g2) & mask) + (c3 >> g3);
             const uint64_t v = (s0 & mask) + (s_prev >> g);
             s_prev = s0; c3 = c2; c2 = c1; c1 = c0;
-            const uint64_t val = v + static_cast<uint64_t>(t_u32[dst_base + j])
-                                   + static_cast<uint64_t>(t_u32[m_len + dst_base + j]) + carry;
+            const uint64_t val = v + static_cast<uint64_t>(sht[swiz32_8_fast(t8 + j)]) + carry;
             d[j] = static_cast<uint32_t>(val & mask);
             carry = val >> g;
         }
@@ -1264,7 +1726,7 @@ __global__ __launch_bounds__(128, 6) void crt_cyclic_add_carry_kernel(
             UCarryMap excl = (lane == 0) ? warp_agg[warp - 1] : prev_in_warp;
             cin = eval_ucm(excl, 0);
         }
-        const int dst_base = b_start + (tid << 3);
+        const int t8 = tid << 3;
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
             if (cin != 0) {
@@ -1272,10 +1734,12 @@ __global__ __launch_bounds__(128, 6) void crt_cyclic_add_carry_kernel(
                 d[j] = static_cast<uint32_t>(val & mask);
                 cin = val >> g;
             }
-            out_u32[dst_base + j] = d[j];
+            sht[swiz32_8_fast(t8 + j)] = d[j];
         }
         if (tid == active_threads - 1) block_maps[b] = total_incl;
     }
+    __syncthreads();
+    for (int k = tid; k < b_len; k += kCarryThreads) out_u32[b_start + k] = sht[swiz32_8_fast(k)];
 }
 
 // Fused single-block warp-shuffle carry resolver + inline head patch + cooperative parallel long-block patch!
@@ -1754,28 +2218,16 @@ static std::vector<uint2> make_small_pyramid_twiddles(int tile_log, uint32_t p, 
 }
 
 struct NttPlan {
-    int outer_m = 1, pow2_log = 5, len = 32, tile_log = 5, sm_count = 64;
+    int outer_m = 1, pow2_log = 5, len = 32, tile_log = 5;
+    int top_fuse_G = 0; // 4..8 when fused 3-pass top group is active, else 0
     bool outer_radix6 = false;
-
-    static int count_outer_stages(int om, int s, int tl) {
-        int cnt = (om > 1) ? 1 : 0;
-        const bool r6 = (om == 3) && (s > tl) && (((s - tl) % 4) == 1);
-        int st = s - (r6 ? 1 : 0);
-        const bool pref16 = ((st - tl) % 3) != 0;
-        if (pref16) while (st - 4 >= tl) { ++cnt; st -= 4; }
-        while (st - 3 >= tl) { ++cnt; st -= 3; }
-        while (st - 2 >= tl) { ++cnt; st -= 2; }
-        while (st - 1 >= tl) { ++cnt; st -= 1; }
-        return cnt;
-    }
-
-    int outer_th(int work) const {
-        if (work <= sm_count * 64) return 64;
-        if (work <= sm_count * 128) return 128;
-        return 256;
-    }
     uint2 scale_inv0{}, scale_inv1{};
     uint32_t *outer_fwd0 = nullptr, *outer_fwd1 = nullptr, *outer_inv0 = nullptr, *outer_inv1 = nullptr;
+    // Fused top-group tiny L1/L2 twiddles (<= 32 KB total!)
+    uint32_t *rad_col_f0 = nullptr, *rad_col_f1 = nullptr, *rad_col_i0 = nullptr, *rad_col_i1 = nullptr;
+    uint32_t *rad_row_f0 = nullptr, *rad_row_f1 = nullptr, *rad_row_i0 = nullptr, *rad_row_i1 = nullptr;
+    uint2    *top_tw_f0  = nullptr, *top_tw_f1  = nullptr, *top_tw_i0  = nullptr, *top_tw_i1  = nullptr;
+    uint32_t *col_w1_f0  = nullptr, *col_w1_f1  = nullptr, *col_w1_i0  = nullptr, *col_w1_i1  = nullptr;
     std::vector<StagePlan> stages;
     uint2 *tile_fwd_hi0 = nullptr, *tile_fwd_hi1 = nullptr, *tile_fwd_lo0 = nullptr, *tile_fwd_lo1 = nullptr;
     uint2 *tile_inv_lo0 = nullptr, *tile_inv_lo1 = nullptr, *tile_inv_hi0 = nullptr, *tile_inv_hi1 = nullptr;
@@ -1783,15 +2235,33 @@ struct NttPlan {
 
     void init(int om, int s, std::vector<void*>& allocs) {
         outer_m = om; pow2_log = s; len = om * (1 << s);
-        int dev = 0, sms = 64;
-        if (cudaGetDevice(&dev) == cudaSuccess &&
-            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && sms > 0) {
-            sm_count = sms;
+        top_fuse_G = 0;
+        const bool allow_topfuse = !(std::getenv("FAST_NO_TOPFUSE") && std::atoi(std::getenv("FAST_NO_TOPFUSE")) != 0);
+        auto max_fused_G = [](int r) { return (r == 1) ? 8 : (r == 3) ? 7 : 6; };
+
+        if (s >= 11) {
+            // Pick tile_log in {11, 12}: prefer tile_log=12 when Gu fits fused top (or s>=16), else 11!
+            if (allow_topfuse && s >= 16 && (s - 12) >= 4 && (s - 12) <= max_fused_G(om)) {
+                tile_log = 12;
+            } else if (allow_topfuse && (s - 11) >= 4 && (s - 11) <= max_fused_G(om)) {
+                tile_log = 11;
+            } else if (s >= 12 && om == 3 && ((s - 12) % 4) == 1) {
+                tile_log = 12;
+            } else {
+                tile_log = 11;
+            }
+            if (const char* ft = std::getenv("FAST_FORCE_TILE_LOG")) {
+                const int v = std::atoi(ft);
+                if ((v == 11 || v == 12) && v <= s) tile_log = v;
+            }
+        } else {
+            tile_log = s;
         }
-        if (s >= 12 && count_outer_stages(om, s, 12) < count_outer_stages(om, s, 11)) tile_log = 12;
-        else if (s >= 11) tile_log = 11;
-        else tile_log = s;
-        outer_radix6 = (om == 3) && (s > tile_log) && (((s - tile_log) % 4) == 1);
+        const int Gu = s - tile_log;
+        if (allow_topfuse && (tile_log == 11 || tile_log == 12) && Gu >= 4 && Gu <= max_fused_G(om)) {
+            top_fuse_G = Gu;
+        }
+        outer_radix6 = (top_fuse_G == 0) && (om == 3) && (s > tile_log) && (((s - tile_log) % 4) == 1);
 
         auto up_w = [&](const std::vector<uint32_t>& v) {
             uint32_t* p = nullptr; ck(cudaMalloc(&p, v.size() * 4), "ntt w");
@@ -1812,30 +2282,55 @@ struct NttPlan {
         scale_inv0 = make_uint2(sc0, shoup_host(sc0, kP0));
         scale_inv1 = make_uint2(sc1, shoup_host(sc1, kP1));
 
-        int st = pow2_log;
-        if (outer_m > 1) {
-            const int n2 = 1 << pow2_log;
-            outer_fwd0 = up_w(make_1root_mont(len, n2, kP0, kG0, false));
-            outer_fwd1 = up_w(make_1root_mont(len, n2, kP1, kG1, false));
-            outer_inv0 = up_w(make_1root_mont(len, n2, kP0, kG0, true));
-            outer_inv1 = up_w(make_1root_mont(len, n2, kP1, kG1, true));
-            if (outer_radix6) st -= 1;
+        if (top_fuse_G > 0) {
+            const int Q = 1 << top_fuse_G, RL = Q >> 4, S = 1 << tile_log, Pm = Q * S;
+            if (outer_m > 1) {
+                rad_col_f0 = up_w(make_1root_mont(len, S, kP0, kG0, false));
+                rad_col_f1 = up_w(make_1root_mont(len, S, kP1, kG1, false));
+                rad_col_i0 = up_w(make_1root_mont(len, S, kP0, kG0, true));
+                rad_col_i1 = up_w(make_1root_mont(len, S, kP1, kG1, true));
+                // rad_row[row] = (w_P^S)^row = w_{R*Q}^row (order R*Q = len / S)
+                rad_row_f0 = up_w(make_1root_mont(len / S, Q, kP0, kG0, false));
+                rad_row_f1 = up_w(make_1root_mont(len / S, Q, kP1, kG1, false));
+                rad_row_i0 = up_w(make_1root_mont(len / S, Q, kP0, kG0, true));
+                rad_row_i1 = up_w(make_1root_mont(len / S, Q, kP1, kG1, true));
+            }
+            if (RL > 1) {
+                top_tw_f0 = up_tw2(make_shoup_radix_twiddles(16, RL, kP0, kG0, false));
+                top_tw_f1 = up_tw2(make_shoup_radix_twiddles(16, RL, kP1, kG1, false));
+                top_tw_i0 = up_tw2(make_shoup_radix_twiddles(16, RL, kP0, kG0, true));
+                top_tw_i1 = up_tw2(make_shoup_radix_twiddles(16, RL, kP1, kG1, true));
+            }
+            col_w1_f0 = up_w(make_1root_mont(Pm, S, kP0, kG0, false));
+            col_w1_f1 = up_w(make_1root_mont(Pm, S, kP1, kG1, false));
+            col_w1_i0 = up_w(make_1root_mont(Pm, S, kP0, kG0, true));
+            col_w1_i1 = up_w(make_1root_mont(Pm, S, kP1, kG1, true));
+        } else {
+            int st = pow2_log;
+            if (outer_m > 1) {
+                const int n2 = 1 << pow2_log;
+                outer_fwd0 = up_w(make_1root_mont(len, n2, kP0, kG0, false));
+                outer_fwd1 = up_w(make_1root_mont(len, n2, kP1, kG1, false));
+                outer_inv0 = up_w(make_1root_mont(len, n2, kP0, kG0, true));
+                outer_inv1 = up_w(make_1root_mont(len, n2, kP1, kG1, true));
+                if (outer_radix6) st -= 1;
+            }
+            const bool prefer16 = ((st - tile_log) % 3) != 0;
+            auto add_st = [&](int r, int shift) {
+                StagePlan sp{r, st - shift, len / r};
+                const int slen = 1 << st, unit = 1 << sp.unit_log;
+                sp.w_fwd0 = up_w(make_1root_mont(slen, unit, kP0, kG0, false));
+                sp.w_fwd1 = up_w(make_1root_mont(slen, unit, kP1, kG1, false));
+                sp.w_inv0 = up_w(make_1root_mont(slen, unit, kP0, kG0, true));
+                sp.w_inv1 = up_w(make_1root_mont(slen, unit, kP1, kG1, true));
+                stages.push_back(sp);
+                st -= shift;
+            };
+            if (prefer16) while (st - 4 >= tile_log) add_st(16, 4);
+            while (st - 3 >= tile_log) add_st(8, 3);
+            while (st - 2 >= tile_log) add_st(4, 2);
+            while (st - 1 >= tile_log) add_st(2, 1);
         }
-        const bool prefer16 = ((st - tile_log) % 3) != 0;
-        auto add_st = [&](int r, int shift) {
-            StagePlan sp{r, st - shift, len / r};
-            const int slen = 1 << st, unit = 1 << sp.unit_log;
-            sp.w_fwd0 = up_w(make_1root_mont(slen, unit, kP0, kG0, false));
-            sp.w_fwd1 = up_w(make_1root_mont(slen, unit, kP1, kG1, false));
-            sp.w_inv0 = up_w(make_1root_mont(slen, unit, kP0, kG0, true));
-            sp.w_inv1 = up_w(make_1root_mont(slen, unit, kP1, kG1, true));
-            stages.push_back(sp);
-            st -= shift;
-        };
-        if (prefer16) while (st - 4 >= tile_log) add_st(16, 4);
-        while (st - 3 >= tile_log) add_st(8, 3);
-        while (st - 2 >= tile_log) add_st(4, 2);
-        while (st - 1 >= tile_log) add_st(2, 1);
 
         if (tile_log == 11 || tile_log == 12) {
             const int u_hi = 1 << (tile_log - 4), u_lo = 1 << (tile_log - 8);
@@ -1855,27 +2350,65 @@ struct NttPlan {
         }
     }
 
+    template<int FirstMode, int G, int R>
+    void go_top_dif(const uint32_t* u32_src, uint32_t* dst0, uint32_t* dst1, int active, cudaStream_t stream) const {
+        const dim3 gr((1 << tile_log) >> 5, 2);
+        const int th = (1 << (G - 4)) * 32 * R;
+        ntt_top_fused_dif_kernel<G, R, FirstMode><<<gr, th, 0, stream>>>(
+            u32_src, dst0, dst1, rad_col_f0, rad_col_f1, rad_row_f0, rad_row_f1,
+            top_tw_f0, top_tw_f1, col_w1_f0, col_w1_f1, tile_log, active);
+    }
+
+    template<int G, int R>
+    void go_top_dit(uint32_t* dst0, uint32_t* dst1, cudaStream_t stream) const {
+        const dim3 gr((1 << tile_log) >> 5, 2);
+        const int th = (1 << (G - 4)) * 32 * R;
+        ntt_top_fused_dit_kernel<G, R><<<gr, th, 0, stream>>>(
+            dst0, dst1, rad_col_i0, rad_col_i1, rad_row_i0, rad_row_i1,
+            top_tw_i0, top_tw_i1, col_w1_i0, col_w1_i1, tile_log);
+    }
+
     template<int FirstMode>
     void launch_outer_dif(const uint32_t* u32_src, uint32_t* dst0, uint32_t* dst1,
                           int active, bool& consumed, cudaStream_t stream) const {
-        auto gx = [](int w, int th) { return std::max(1, (w + th - 1) / th); };
+        if (top_fuse_G > 0) {
+            consumed = true;
+            if (outer_m == 1) {
+                if (top_fuse_G == 4)      go_top_dif<FirstMode, 4, 1>(u32_src, dst0, dst1, active, stream);
+                else if (top_fuse_G == 5) go_top_dif<FirstMode, 5, 1>(u32_src, dst0, dst1, active, stream);
+                else if (top_fuse_G == 6) go_top_dif<FirstMode, 6, 1>(u32_src, dst0, dst1, active, stream);
+                else if (top_fuse_G == 7) go_top_dif<FirstMode, 7, 1>(u32_src, dst0, dst1, active, stream);
+                else                      go_top_dif<FirstMode, 8, 1>(u32_src, dst0, dst1, active, stream);
+            } else if (outer_m == 3) {
+                if (top_fuse_G == 4)      go_top_dif<FirstMode, 4, 3>(u32_src, dst0, dst1, active, stream);
+                else if (top_fuse_G == 5) go_top_dif<FirstMode, 5, 3>(u32_src, dst0, dst1, active, stream);
+                else if (top_fuse_G == 6) go_top_dif<FirstMode, 6, 3>(u32_src, dst0, dst1, active, stream);
+                else                      go_top_dif<FirstMode, 7, 3>(u32_src, dst0, dst1, active, stream);
+            } else {
+                if (top_fuse_G == 4)      go_top_dif<FirstMode, 4, 5>(u32_src, dst0, dst1, active, stream);
+                else if (top_fuse_G == 5) go_top_dif<FirstMode, 5, 5>(u32_src, dst0, dst1, active, stream);
+                else                      go_top_dif<FirstMode, 6, 5>(u32_src, dst0, dst1, active, stream);
+            }
+            return;
+        }
+        const int th = 256;
+        auto gx = [th](int w) { return std::max(1, (w + th - 1) / th); };
         consumed = false;
         if (outer_radix6) {
-            const int U = 1 << (pow2_log - 1), th = outer_th(U);
-            ntt_radix6_dif_kernel<FirstMode><<<dim3(gx(U, th), 2), th, 0, stream>>>(u32_src, dst0, dst1, outer_fwd0, outer_fwd1, U, active);
+            const int U = 1 << (pow2_log - 1);
+            ntt_radix6_dif_kernel<FirstMode><<<dim3(gx(U), 2), th, 0, stream>>>(u32_src, dst0, dst1, outer_fwd0, outer_fwd1, U, active);
             consumed = true;
         } else if (outer_m == 3) {
-            const int n2 = 1 << pow2_log, th = outer_th(n2);
-            ntt_radix3_dif_kernel<FirstMode><<<dim3(gx(n2, th), 2), th, 0, stream>>>(u32_src, dst0, dst1, outer_fwd0, outer_fwd1, n2, active);
+            const int n2 = 1 << pow2_log;
+            ntt_radix3_dif_kernel<FirstMode><<<dim3(gx(n2), 2), th, 0, stream>>>(u32_src, dst0, dst1, outer_fwd0, outer_fwd1, n2, active);
             consumed = true;
         } else if (outer_m == 5) {
-            const int n2 = 1 << pow2_log, th = outer_th(n2);
-            ntt_radix5_dif_kernel<FirstMode><<<dim3(gx(n2, th), 2), th, 0, stream>>>(u32_src, dst0, dst1, outer_fwd0, outer_fwd1, n2, active);
+            const int n2 = 1 << pow2_log;
+            ntt_radix5_dif_kernel<FirstMode><<<dim3(gx(n2), 2), th, 0, stream>>>(u32_src, dst0, dst1, outer_fwd0, outer_fwd1, n2, active);
             consumed = true;
         }
         for (const auto& sp : stages) {
-            const int th = outer_th(sp.groups);
-            const dim3 gr(gx(sp.groups, th), 2);
+            const dim3 gr(gx(sp.groups), 2);
             if (!consumed) {
                 if (sp.radix == 16) ntt_radix16_dif_kernel<FirstMode><<<gr, th, 0, stream>>>(u32_src, dst0, dst1, sp.w_fwd0, sp.w_fwd1, sp.unit_log, sp.groups, active);
                 else if (sp.radix == 8) ntt_radix8_dif_kernel<FirstMode><<<gr, th, 0, stream>>>(u32_src, dst0, dst1, sp.w_fwd0, sp.w_fwd1, sp.unit_log, sp.groups, active);
@@ -1919,25 +2452,44 @@ struct NttPlan {
     }
 
     void launch_outer_dit(uint32_t* dst0, uint32_t* dst1, cudaStream_t stream) const {
-        auto gx = [](int w, int th) { return std::max(1, (w + th - 1) / th); };
+        if (top_fuse_G > 0) {
+            if (outer_m == 1) {
+                if (top_fuse_G == 4)      go_top_dit<4, 1>(dst0, dst1, stream);
+                else if (top_fuse_G == 5) go_top_dit<5, 1>(dst0, dst1, stream);
+                else if (top_fuse_G == 6) go_top_dit<6, 1>(dst0, dst1, stream);
+                else if (top_fuse_G == 7) go_top_dit<7, 1>(dst0, dst1, stream);
+                else                      go_top_dit<8, 1>(dst0, dst1, stream);
+            } else if (outer_m == 3) {
+                if (top_fuse_G == 4)      go_top_dit<4, 3>(dst0, dst1, stream);
+                else if (top_fuse_G == 5) go_top_dit<5, 3>(dst0, dst1, stream);
+                else if (top_fuse_G == 6) go_top_dit<6, 3>(dst0, dst1, stream);
+                else                      go_top_dit<7, 3>(dst0, dst1, stream);
+            } else {
+                if (top_fuse_G == 4)      go_top_dit<4, 5>(dst0, dst1, stream);
+                else if (top_fuse_G == 5) go_top_dit<5, 5>(dst0, dst1, stream);
+                else                      go_top_dit<6, 5>(dst0, dst1, stream);
+            }
+            return;
+        }
+        const int th = 256;
+        auto gx = [th](int w) { return std::max(1, (w + th - 1) / th); };
         for (int i = static_cast<int>(stages.size()) - 1; i >= 0; --i) {
             const auto& sp = stages[i];
-            const int th = outer_th(sp.groups);
-            const dim3 gr(gx(sp.groups, th), 2);
+            const dim3 gr(gx(sp.groups), 2);
             if (sp.radix == 16) ntt_radix16_dit_kernel<<<gr, th, 0, stream>>>(dst0, dst1, sp.w_inv0, sp.w_inv1, sp.unit_log, sp.groups);
             else if (sp.radix == 8) ntt_radix8_dit_kernel<<<gr, th, 0, stream>>>(dst0, dst1, sp.w_inv0, sp.w_inv1, sp.unit_log, sp.groups);
             else if (sp.radix == 4) ntt_radix4_dit_kernel<<<gr, th, 0, stream>>>(dst0, dst1, sp.w_inv0, sp.w_inv1, sp.unit_log, sp.groups);
             else ntt_radix2_dit_kernel<<<gr, th, 0, stream>>>(dst0, dst1, sp.w_inv0, sp.w_inv1, sp.unit_log, sp.groups);
         }
         if (outer_radix6) {
-            const int U = 1 << (pow2_log - 1), th = outer_th(U);
-            ntt_radix6_dit_kernel<<<dim3(gx(U, th), 2), th, 0, stream>>>(dst0, dst1, outer_inv0, outer_inv1, U);
+            const int U = 1 << (pow2_log - 1);
+            ntt_radix6_dit_kernel<<<dim3(gx(U), 2), th, 0, stream>>>(dst0, dst1, outer_inv0, outer_inv1, U);
         } else if (outer_m == 3) {
-            const int n2 = 1 << pow2_log, th = outer_th(n2);
-            ntt_radix3_dit_kernel<<<dim3(gx(n2, th), 2), th, 0, stream>>>(dst0, dst1, outer_inv0, outer_inv1, n2);
+            const int n2 = 1 << pow2_log;
+            ntt_radix3_dit_kernel<<<dim3(gx(n2), 2), th, 0, stream>>>(dst0, dst1, outer_inv0, outer_inv1, n2);
         } else if (outer_m == 5) {
-            const int n2 = 1 << pow2_log, th = outer_th(n2);
-            ntt_radix5_dit_kernel<<<dim3(gx(n2, th), 2), th, 0, stream>>>(dst0, dst1, outer_inv0, outer_inv1, n2);
+            const int n2 = 1 << pow2_log;
+            ntt_radix5_dit_kernel<<<dim3(gx(n2), 2), th, 0, stream>>>(dst0, dst1, outer_inv0, outer_inv1, n2);
         }
     }
 

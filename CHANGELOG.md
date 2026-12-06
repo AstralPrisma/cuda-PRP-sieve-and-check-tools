@@ -1,3 +1,24 @@
+# 2026.12.7
+
+- **Unified CUDA 13 release (NVIDIA Driver R580+ required on both Windows and Linux)**:
+  all 13 Linux components rebuilt on native Ubuntu 22.04 with CUDA 13.0.88
+  (`GLIBC 2.34`, static `cudart`/`libstdc++`/`libgcc`, no CUDA Toolkit needed)
+  alongside Windows CUDA 13.3.
+- **GFPS 4.8**: 3-pass fused top-group negacyclic NTT (`G in {5..8}`, zero-conflict
+  `C=32` shared memory, 1 `col_psi` load per 16 elements); RTX 5090 +2.5% to +7.1%
+  single-task, +9.2% 4-way MPS GFN-18 (131,412 bits/s 4-way GFN-16); RTX 4060 +4.3%
+  at GFN-18.
+- **PRPS 2.7**: 3-pass fused mixed-radix top-group NTT (`R in {1,3,5}`, `G in {4..8}`)
+  + `tile_log=12` for `s >= 19, m == 1`; RTX 5090 +6.7% at `n=1M` (15.90 us/sq),
+  17.90 us/sq at `n=2M`, +8.9% vs CUDA 13.0 / +11.3% vs CUDA 12.8 at `n=3.5M`
+  (22.69 us/sq); RTX 4060 39.43 us/sq at `n=2M`.
+- **GPRPS 2.7 / GFPPS 1.4 / GHCWPS 1.5 / CSPS 1.3**: 3-pass fused mixed-radix
+  top-group NTT + zero-bank-conflict `SWIZ64` & coalesced carry stores/loads;
+  RTX 5090 +20.7% on GHCWPS, +11.1% on CSPS, +9.8% on GFPPS, +3.3% to +6.2% on GPRPS.
+- **7 GPU sievers**: Rebuilt on Ubuntu 22.04 + CUDA 13.0.88 for unified CUDA 13
+  distribution (`GFNSV 1.2`, `GHCWSV 1.5`, `GNCWSV 1.2.0`, `GPRSV_K 2.4`,
+  `GPRSV_N 1.1`, `GFPDIVSV 1.2`, `CSSV 1.3`).
+
 # 2026.12.6
 
 - Breadth-first GPU performance release across 7 components (`GFPS 4.7`,

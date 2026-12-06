@@ -4711,7 +4711,7 @@ void display_banner() {
     printf("%s\n","           `Y8bood8P'   Y8P o888o        Y8P o888o        Y8P 8''88888P'  Y8P           ");
     printf("%s\n","════════════════════════════════════════════════════════════════════════════════════════");
     printf("%s\n","                            Generalized-Fermat-Primes-Seeker                            ");
-    printf("%s\n","                           Version 4.7 CUDA by A.P. Dec 2026                            ");
+    printf("%s\n","                           Version 4.8 CUDA by A.P. Dec 2026                            ");
 }
 
 void usage(const char* argv0) {
@@ -4765,7 +4765,7 @@ int main(int argc, char** argv) {
         argc = static_cast<int>(filtered_argv.size());
         argv = filtered_argv.data();
         print_gpu_throttle_config();
-        if(argc==2 && std::string(argv[1])=="--version") {std::cout<<"GFPS 4.7\n";return 0;}
+        if(argc==2 && std::string(argv[1])=="--version") {std::cout<<"GFPS 4.8\n";return 0;}
         if(argc==2 && (std::string(argv[1])=="--help" || std::string(argv[1])=="-h")) {usage(argv[0]);return 0;}
         if (argc == 2 && std::string(argv[1]) == "--selftest") {
             run_selftest();
