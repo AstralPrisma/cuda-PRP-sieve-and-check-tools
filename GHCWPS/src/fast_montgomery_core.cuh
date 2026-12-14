@@ -22,7 +22,8 @@ inline void ck(cudaError_t e, const char* where = "CUDA") {
     if (e != cudaSuccess) throw std::runtime_error(std::string(where) + ": " + cudaGetErrorString(e));
 }
 
-// Fast CPU 2-prime NTT multiply for large candidate construction (>4096 bits)
+// Fast CPU 2-prime 15-bit NTT multiply for large candidate construction (>4096 bits, up to 27.9M bits / 8.4M digits!)
+#define FAST_REDC_HAS_FAST_MUL_CPU 1
 inline cpp_int fast_mul_cpu(const cpp_int& a, const cpp_int& b) {
     if (a == 0 || b == 0) return 0;
     const unsigned ba = boost::multiprecision::msb(a < 0 ? cpp_int(-a) : a) + 1;
@@ -31,12 +32,14 @@ inline cpp_int fast_mul_cpu(const cpp_int& a, const cpp_int& b) {
     const bool neg = (a < 0) ^ (b < 0);
     const bool sq = (&a == &b);
     std::vector<uint16_t> la, lb;
-    export_bits(a < 0 ? cpp_int(-a) : a, std::back_inserter(la), 16, false);
-    if (!sq) export_bits(b < 0 ? cpp_int(-b) : b, std::back_inserter(lb), 16, false);
+    export_bits(a < 0 ? cpp_int(-a) : a, std::back_inserter(la), 15, false);
+    if (!sq) export_bits(b < 0 ? cpp_int(-b) : b, std::back_inserter(lb), 15, false);
     const size_t na = la.size(), nb = sq ? na : lb.size();
-    if (std::min(na, nb) > 190000) return a * b;
+    // 15-bit limbs with P0=943718401 (225*2^22+1), P1=998244353 (119*2^23+1): BOTH divisible by 2^22!
+    constexpr uint32_t P0 = 943718401u, G0 = 7u, P1 = 998244353u, G1 = 3u, INV_P0_P1 = 844668317u;
+    if (std::min(na, nb) > 850000) return a * b;
     size_t L = 1; while (L < na + nb) L <<= 1;
-    if (L > (1u << 22)) return a * b;
+    if (L > (size_t(1) << 22) || ((P0 - 1ull) % L) != 0 || ((P1 - 1ull) % L) != 0) return a * b;
     auto pm = [](uint32_t x, uint64_t e, uint32_t p) {
         uint64_t r = 1, v = x % p;
         while (e) { if (e & 1) r = (r * v) % p; v = (v * v) % p; e >>= 1; }
@@ -48,11 +51,12 @@ inline cpp_int fast_mul_cpu(const cpp_int& a, const cpp_int& b) {
             size_t bit = n >> 1; for (; j & bit; bit >>= 1) j ^= bit; j ^= bit;
             if (i < j) std::swap(v[i], v[j]);
         }
+        std::vector<uint32_t> ws;
         for (size_t len = 2; len <= n; len <<= 1) {
             uint32_t wl = pm(g, (p - 1ull) / len, p);
             if (inv) wl = pm(wl, p - 2ull, p);
             const size_t half = len >> 1;
-            std::vector<uint32_t> ws(half); uint64_t cur = 1;
+            ws.resize(half); uint64_t cur = 1;
             for (size_t j = 0; j < half; ++j) { ws[j] = static_cast<uint32_t>(cur); cur = (cur * wl) % p; }
             for (size_t i = 0; i < n; i += len) for (size_t j = 0; j < half; ++j) {
                 uint32_t u = v[i + j], w = static_cast<uint32_t>((static_cast<uint64_t>(v[i + j + half]) * ws[j]) % p);
@@ -66,7 +70,6 @@ inline cpp_int fast_mul_cpu(const cpp_int& a, const cpp_int& b) {
             for (auto& x : v) x = static_cast<uint32_t>((static_cast<uint64_t>(x) * inv_n) % p);
         }
     };
-    constexpr uint32_t P0 = 880803841u, G0 = 26u, P1 = 943718401u, G1 = 7u;
     std::vector<uint32_t> a0(L, 0), a1(L, 0);
     for (size_t i = 0; i < na; ++i) a0[i] = a1[i] = la[i];
     ntt(a0, false, P0, G0); ntt(a1, false, P1, G1);
@@ -86,21 +89,21 @@ inline cpp_int fast_mul_cpu(const cpp_int& a, const cpp_int& b) {
     }
     ntt(a0, true, P0, G0); ntt(a1, true, P1, G1);
     const size_t out_n = na + nb;
-    std::vector<uint16_t> out(out_n + 4, 0);
+    std::vector<uint16_t> out(out_n + 6, 0);
     uint64_t carry = 0;
     for (size_t i = 0; i < out_n; ++i) {
         uint32_t x0 = a0[i], x1 = a1[i], diff = (x1 >= x0) ? (x1 - x0) : (x1 + P1 - x0);
-        uint32_t t = static_cast<uint32_t>((static_cast<uint64_t>(diff) * 15ull) % P1);
+        uint32_t t = static_cast<uint32_t>((static_cast<uint64_t>(diff) * INV_P0_P1) % P1);
         uint64_t c = static_cast<uint64_t>(x0) + static_cast<uint64_t>(P0) * t;
-        uint64_t lo = (c & 0xFFFFull) + (carry & 0xFFFFull);
-        out[i] = static_cast<uint16_t>(lo & 0xFFFFull);
-        carry = (c >> 16) + (carry >> 16) + (lo >> 16);
+        uint64_t lo = (c & 0x7FFFull) + (carry & 0x7FFFull);
+        out[i] = static_cast<uint16_t>(lo & 0x7FFFull);
+        carry = (c >> 15) + (carry >> 15) + (lo >> 15);
     }
     size_t pos = out_n;
-    while (carry) { out[pos++] = static_cast<uint16_t>(carry & 0xFFFFull); carry >>= 16; }
+    while (carry) { out[pos++] = static_cast<uint16_t>(carry & 0x7FFFull); carry >>= 15; }
     while (pos > 1 && out[pos - 1] == 0) --pos;
     cpp_int r = 0;
-    import_bits(r, out.begin(), out.begin() + static_cast<std::ptrdiff_t>(pos), 16, false);
+    import_bits(r, out.begin(), out.begin() + static_cast<std::ptrdiff_t>(pos), 15, false);
     return neg ? -r : r;
 }
 
@@ -2240,12 +2243,12 @@ struct NttPlan {
         auto max_fused_G = [](int r) { return (r == 1) ? 8 : (r == 3) ? 7 : 6; };
 
         if (s >= 11) {
-            // Pick tile_log in {11, 12}: prefer tile_log=12 when Gu fits fused top (or s>=16), else 11!
-            if (allow_topfuse && s >= 16 && (s - 12) >= 4 && (s - 12) <= max_fused_G(om)) {
+            // Pick tile_log in {11, 12}: require total len >= 2^18 for tile4096 so high-SM GPUs stay saturated.
+            if (allow_topfuse && s >= 16 && ((om << s) >= (1 << 18)) && (s - 12) >= 4 && (s - 12) <= max_fused_G(om)) {
                 tile_log = 12;
             } else if (allow_topfuse && (s - 11) >= 4 && (s - 11) <= max_fused_G(om)) {
                 tile_log = 11;
-            } else if (s >= 12 && om == 3 && ((s - 12) % 4) == 1) {
+            } else if (s >= 12 && ((om << s) >= (1 << 18)) && om == 3 && ((s - 12) % 4) == 1) {
                 tile_log = 12;
             } else {
                 tile_log = 11;
@@ -2597,7 +2600,7 @@ class FastMontgomeryEngine {
 
     template<bool CyclicWrap>
     void launch_resolve_patch(uint32_t* out_u32, int out_len, int nb) {
-        if (nb <= (CyclicWrap ? 32 : 1024)) {
+        if (nb <= 1024) {
             fast_detail::resolve_and_patch_unsigned_kernel<CyclicWrap><<<1, rth_fused(nb), 0, stream_>>>(
                 u_maps_, out_u32, out_len, nb, g_);
         } else {

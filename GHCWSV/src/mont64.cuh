@@ -157,9 +157,17 @@ __device__ __forceinline__ Mont64 d_make_mont(uint64_t p) {
     c.mod = p;
     c.ninv = d_mont_ninv(p);
     c.rmod = (uint64_t(0) - p) % p; // 2^64 mod p
+    // 4 doublings (2^68 mod p) + 4 Montgomery squarings (2^128 mod p) instead of 64 serial doublings!
     uint64_t x = c.rmod;
-#pragma unroll 1
-    for (int i = 0; i < 64; ++i) x = d_add_mod(x, x, p);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) x = d_add_mod(x, x, p);
+    if (p < (1ULL << 44)) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) x = d_mont_mul_fast44(x, x, c);
+    } else {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) x = d_mont_mul_2x32(x, x, c);
+    }
     c.r2 = x; // 2^128 mod p
     return c;
 }

@@ -44,7 +44,7 @@ namespace gfpps {
 using boost::multiprecision::cpp_int;
 using fast_redc::ck;
 inline void cuda_check(cudaError_t e, const char* m) { fast_redc::ck(e, m); }
-constexpr char kVersion[]="1.3";
+constexpr char kVersion[]="1.4";
 constexpr uint32_t BITS=15, BASE=1u<<BITS, MASK=BASE-1;
 constexpr uint32_t P0=998244353, P1=1004535809;
 constexpr uint32_t MAX_LIMBS=1u<<20;
@@ -210,7 +210,7 @@ std::pair<uint64_t,std::vector<uint32_t>> read_checkpoint(const std::filesystem:
 }
 
 void display_banner() {
-    std::cout << "Catena Siderum Prime Search 1.3 CUDA by A.P. Dec 2026\n";
+    std::cout << "Catena Siderum Prime Search 1.4 CUDA by A.P. Dec 2026\n";
 }
 
 int run(int argc,char** argv) {
@@ -310,7 +310,7 @@ int run(int argc,char** argv) {
         ++done;
         const bool report_due=done-last_progress>=progress;
         const bool checkpoint_due=!checkpoint.empty() && every && done-last_saved>=every;
-        if((done-start_done)%128==0 || done==limit || report_due || checkpoint_due) {
+        if((done-start_done)%2048==0 || done==limit || report_due || checkpoint_due) {
             gpu.check();
             if(checkpoint_due) { save("periodic"); last_saved=done; }
             if(report_due || done==limit) {

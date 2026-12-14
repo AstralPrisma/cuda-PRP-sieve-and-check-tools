@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string]$SuiteVersion = "v2026.12.7",
+    [string]$SuiteVersion = "v2026.12.15",
     [string]$RawDirectory = (Join-Path $PSScriptRoot "..\release-assets\raw"),
     [string]$OutputDirectory = (Join-Path $PSScriptRoot "..\release-assets\packages"),
     [string]$BuildMetadataPath = "",
@@ -16,19 +16,19 @@ $releaseRoot = [IO.Path]::GetFullPath((Join-Path $repoDirectory "release-assets"
 $stagingPath = Join-Path $releaseRoot "package-staging"
 $architectures = @("sm_86", "sm_89", "sm_100", "sm_120")
 $versions = [ordered]@{
-    GFPS = "4.8"
-    GPRPS = "2.7"
-    PRPS = "2.7"
-    GFPPS = "1.4"
-    GFNSV = "1.2"
-    GPRSV_K = "2.4"
-    GPRSV_N = "1.1"
-    GNCWSV = "1.2.0"
-    GHCWSV = "1.5"
-    GHCWPS = "1.5"
-    CSPS = "1.3"
-    CSSV = "1.3"
-    GFPDIVSV = "1.2"
+    GFPS = "4.9"
+    GPRPS = "2.8"
+    PRPS = "2.8"
+    GFPPS = "1.5"
+    GFNSV = "1.3"
+    GPRSV_K = "2.5"
+    GPRSV_N = "1.2"
+    GNCWSV = "1.2.1"
+    GHCWSV = "1.6"
+    GHCWPS = "1.6"
+    CSPS = "1.4"
+    CSSV = "1.4"
+    GFPDIVSV = "1.3"
 }
 $selected = [ordered]@{}
 foreach ($tool in $Tools) { $selected[$tool] = $versions[$tool] }
@@ -189,7 +189,7 @@ try {
                 [IO.File]::Copy($sourceBinary, (Join-Path $binStage $binaryName), $true)
                 $binaryRecords += [ordered]@{
                     file = "bin/$binaryName"
-                    target = if ($buildRecord.unified_binary) { "unified (sm_86/sm_89/sm_100/sm_120)" } else { $arch }
+                    target = if ($buildRecord.unified_binary) { "unified (sm_86/sm_89/sm_100/sm_120)" } elseif ($binaryName -match "(sm_\d+)") { $Matches[1] } else { "" }
                     sha256 = Get-Sha256 $sourceBinary
                     runtime_tested = $binaryMetadata.runtime_tested
                     evidence = $binaryMetadata.evidence

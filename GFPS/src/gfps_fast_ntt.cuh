@@ -562,7 +562,7 @@ __device__ __forceinline__ void outer_dif_plane(uint32_t* __restrict__ a,
 }
 
 template<int Radix, bool TwistIn>
-__global__ __launch_bounds__(256, 4) void gfps_outer_dif_kernel(
+__global__ __launch_bounds__(256, 2) void gfps_outer_dif_kernel(
     PlanePtrs r, ConstPtrs w, int unit_log, int groups) {
     const int pl = blockIdx.y;
     if (pl == 0) outer_dif_plane<GfpsPrime<0>, Radix, TwistIn>(r.r[0], w.p[0], unit_log, groups);
@@ -619,7 +619,7 @@ __device__ __forceinline__ void outer_dit_plane(uint32_t* __restrict__ a,
 }
 
 template<int Radix, bool UntwistOut>
-__global__ __launch_bounds__(256, 4) void gfps_outer_dit_kernel(
+__global__ __launch_bounds__(256, 2) void gfps_outer_dit_kernel(
     PlanePtrs r, ConstPtrs w, int unit_log, int groups) {
     const int pl = blockIdx.y;
     if (pl == 0) outer_dit_plane<GfpsPrime<0>, Radix, UntwistOut>(r.r[0], w.p[0], unit_log, groups);
@@ -695,7 +695,7 @@ __device__ __forceinline__ void tile2048_sq_plane(
 }
 
 template<bool TwistBoth, bool UseSwz>
-__global__ __launch_bounds__(128, 8) void gfps_tile2048_sq_kernel(
+__global__ __launch_bounds__(128, 4) void gfps_tile2048_sq_kernel(
     PlanePtrs r, ConstTw2 psi2, ConstTw2 invpsi2,
     ConstTw2 tf11, ConstTw2 tf7, ConstTw2 ti7, ConstTw2 ti11, Scale4 sc) {
     __shared__ uint32_t s[UseSwz ? 2048 : (2048 + 64)];
@@ -766,7 +766,7 @@ __device__ __forceinline__ void tile4096_sq_plane(
 }
 
 template<bool TwistBoth, bool UseSwz>
-__global__ __launch_bounds__(256, 4) void gfps_tile4096_sq_kernel(
+__global__ __launch_bounds__(256, 2) void gfps_tile4096_sq_kernel(
     PlanePtrs r, ConstTw2 psi2, ConstTw2 invpsi2,
     ConstTw2 tf12, ConstTw2 tf8, ConstTw2 ti8, ConstTw2 ti12, Scale4 sc) {
     __shared__ uint32_t s[UseSwz ? 4096 : (4096 + 128)];
@@ -804,7 +804,7 @@ struct FastNegacyclicNtt {
 
     void init(int log_m, int mods) {
         release();
-        if (log_m < 11 || log_m > 21 || (mods != 3 && mods != 4)) return;
+        if (log_m < 11 || log_m > 21 || mods < 2 || mods > 4) return;
         log_len = log_m; len = 1 << log_m; mod_count = mods;
         int dev = 0; cudaDeviceProp prop{};
         if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess)
@@ -812,6 +812,7 @@ struct FastNegacyclicNtt {
         use_swz = (std::getenv("GFPS_USE_SWZ") && std::atoi(std::getenv("GFPS_USE_SWZ")) != 0);
         const bool allow_topfuse = !(std::getenv("GFPS_NO_TOPFUSE") && std::atoi(std::getenv("GFPS_NO_TOPFUSE")) != 0);
 
+        // tile_log=12 is faster on RTX 4060 for log_m==16 (0.123s vs 0.126s) AND optimal for Linux MPS multi-lane on 4090/5090!
         tile_log = (log_m == 11 || log_m == 17) ? 11 : 12;
         if (const char* ft = std::getenv("GFPS_FORCE_TILE_LOG")) {
             const int v = std::atoi(ft);

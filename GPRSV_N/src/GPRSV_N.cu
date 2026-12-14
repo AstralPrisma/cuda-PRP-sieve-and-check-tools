@@ -2207,8 +2207,10 @@ __device__ __forceinline__ Mont64 d_make_mont(uint64_t p) {
     c.ninv = d_mont_ninv(p);
     c.rmod = (uint64_t(0) - p) % p; // 2^64 mod p
     uint64_t x = c.rmod;
-#pragma unroll 1
-    for (int i = 0; i < 64; ++i) x = d_add_mod(x, x, p);
+    x = d_add_mod(x, x, p); x = d_add_mod(x, x, p);
+    x = d_add_mod(x, x, p); x = d_add_mod(x, x, p);
+    x = d_mont_mul(x, x, c); x = d_mont_mul(x, x, c);
+    x = d_mont_mul(x, x, c); x = d_mont_mul(x, x, c);
     c.r2 = x; // 2^128 mod p
     return c;
 }
@@ -2489,8 +2491,11 @@ __global__ void gprn_bsgs_kernel(
         const uint64_t fl = d_pow_mont_m<Mode>(f, lane, mc);                // f^lane
         const uint64_t f32 = d_pow_mont_m<Mode>(f, 32, mc);                 // f^32
         uint64_t g = d_prod_mul_m<Mode>(g0, fl, mc);
+        const bool want_minus = (a.mode == 0) || ((a.sign_mask & 1u) != 0u);
+        const bool want_plus  = (a.mode == 0) || ((a.sign_mask & 2u) != 0u);
         for (uint64_t i = lane; i < a.giants; i += 32) {
             for (int sign = -1; sign <= 1; sign += 2) {
+                if (sign < 0 ? !want_minus : !want_plus) continue;
                 const uint64_t value = sign < 0 ? g : p - g;
                 const uint32_t key = static_cast<uint32_t>(value) & TAB_KEY_MASK;
                 uint32_t slot = d_table_slot(value, mask);

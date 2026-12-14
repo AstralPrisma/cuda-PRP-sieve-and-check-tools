@@ -121,7 +121,7 @@ struct Options {
     uint32_t prime_prefetch = 16;
     uint32_t prime_threads = 0;
     uint32_t prime_region_batches = 12;
-    uint32_t cuda_streams = 1;
+    uint32_t cuda_streams = 2;
     uint32_t progress_seconds = 60;
     bool verify_factors = false;
     bool quiet = false;
@@ -851,6 +851,27 @@ private:
             return;
         }
 #else
+#if defined(__linux__)
+        {
+            char exe_buf[4096];
+            const ssize_t n = readlink("/proc/self/exe", exe_buf, sizeof(exe_buf));
+            if (n > 0 && static_cast<size_t>(n) < sizeof(exe_buf)) {
+                std::string dir(exe_buf, static_cast<size_t>(n));
+                const auto sl = dir.rfind('/');
+                if (sl != std::string::npos) {
+                    dir.resize(sl + 1);
+                    for (const char* rel : {"lib/libprimesieve.so.12", "libprimesieve.so.12"}) {
+                        std::string cand = dir + rel;
+                        if (access(cand.c_str(), F_OK) == 0) {
+                            dlerror();
+                            handle_ = dlopen(cand.c_str(), RTLD_NOW | RTLD_LOCAL);
+                            if (handle_) { loaded_name_ = cand; break; }
+                        }
+                    }
+                }
+            }
+        }
+#endif
         static const char* names[] = {
             "libprimesieve.so.13", "libprimesieve.so.12",
             "libprimesieve.so.11", "libprimesieve.so"
@@ -858,10 +879,12 @@ private:
             , "libprimesieve.dylib"
 #endif
         };
-        for (const char* name : names) {
-            dlerror();
-            handle_ = dlopen(name, RTLD_NOW | RTLD_LOCAL);
-            if (handle_) { loaded_name_ = name; break; }
+        if (!handle_) {
+            for (const char* name : names) {
+                dlerror();
+                handle_ = dlopen(name, RTLD_NOW | RTLD_LOCAL);
+                if (handle_) { loaded_name_ = name; break; }
+            }
         }
         if (!handle_) {
             const char* e = dlerror();
@@ -2081,9 +2104,17 @@ __device__ __forceinline__ Mont64 d_make_mont(uint64_t p) {
     c.mod = p;
     c.ninv = d_mont_ninv(p);
     c.rmod = (uint64_t(0) - p) % p; // 2^64 mod p
+    // 4 doublings (2^68 mod p) + 4 Montgomery squarings (2^128 mod p) instead of 64 serial doublings!
     uint64_t x = c.rmod;
-#pragma unroll 1
-    for (int i = 0; i < 64; ++i) x = d_add_mod(x, x, p);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) x = d_add_mod(x, x, p);
+    if (p < (UINT64_C(1) << 44)) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) x = d_mont_mul_fast44(x, x, c);
+    } else {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) x = d_mont_mul_2x32(x, x, c);
+    }
     c.r2 = x; // 2^128 mod p
     return c;
 }
@@ -2267,6 +2298,7 @@ __global__ void gncwsieve_dense_kernel(
 // byte, the transition stream stores the gap itself and indexes a dense
 // 1..max_gap x-multiplier table; irregular very-large-gap inputs retain the
 // class-index fallback.
+template <bool FAST44>
 __global__ void gncwsieve_sparse_xonly_kernel(
     const uint64_t* primes, uint64_t prime_count,
     const uint32_t* active_indices, uint64_t active_count,
@@ -2274,7 +2306,7 @@ __global__ void gncwsieve_sparse_xonly_kernel(
     const uint32_t* gap_ids, const uint32_t* unique_gaps,
     uint32_t gap_count, uint32_t max_gap, int direct_gap8,
     uint32_t base, int exponent_offset, int sign,
-    uint64_t min_a, uint64_t stride,
+    uint64_t min_a, uint64_t max_a, uint64_t stride,
     uint32_t* term_bits, uint64_t* factors,
     unsigned long long* removed_count,
     uint64_t* gap_x_table) {
@@ -2295,20 +2327,16 @@ __global__ void gncwsieve_sparse_xonly_kernel(
         if (inv_base == 0) continue;
 
         const Mont64 mc = d_make_mont(p);
-        const uint64_t inv_base_m = d_mont_mul_2x32(inv_base, mc.r2, mc);
-        const uint64_t b_m = d_mont_mul_2x32(base_mod, mc.r2, mc);
+        const uint64_t inv_base_m = d_sparse_mont_mul<FAST44>(inv_base, mc.r2, mc);
+        const uint64_t b_m = d_sparse_mont_mul<FAST44>(base_mod, mc.r2, mc);
         uint64_t step_m = b_m;
-        if (stride == 2) step_m = d_mont_mul_2x32(step_m, step_m, mc);
-        else if (stride != 1) step_m = d_mont_pow_rep_2x32(b_m, stride, mc);
+        if (stride == 2) step_m = d_sparse_mont_mul<FAST44>(step_m, step_m, mc);
+        else if (stride != 1) step_m = d_sparse_mont_pow_rep<FAST44>(b_m, stride, mc);
 
-        // Build one x multiplier per gap value for byte-sized gaps.  This is
-        // denser than a class table, but with 8-byte entries it is still smaller
-        // than the previous 16-byte class table for the normal GCW workloads
-        // (e.g. max_gap=118 versus 83 classes in the user's benchmark).
         if (direct_gap8) {
             uint64_t power_m = mc.rmod;
             for (uint32_t g = 1; g <= max_gap; ++g) {
-                power_m = d_mont_mul_2x32(power_m, step_m, mc);
+                power_m = d_sparse_mont_mul<FAST44>(power_m, step_m, mc);
                 gap_x_table[(static_cast<uint64_t>(g) - 1ULL) * prime_count + pi] = power_m;
             }
         } else if (gap_count != 0) {
@@ -2318,7 +2346,7 @@ __global__ void gncwsieve_sparse_xonly_kernel(
                 uint64_t power_m = mc.rmod;
                 uint32_t next_gid = 0;
                 for (uint32_t g = 1; g <= max_gap && next_gid < gap_count; ++g) {
-                    power_m = d_mont_mul_2x32(power_m, step_m, mc);
+                    power_m = d_sparse_mont_mul<FAST44>(power_m, step_m, mc);
                     if (g == unique_gaps[next_gid]) {
                         gap_x_table[static_cast<uint64_t>(next_gid) * prime_count + pi] = power_m;
                         ++next_gid;
@@ -2327,7 +2355,7 @@ __global__ void gncwsieve_sparse_xonly_kernel(
             } else {
                 for (uint32_t gid = 0; gid < gap_count; ++gid) {
                     gap_x_table[static_cast<uint64_t>(gid) * prime_count + pi] =
-                        d_mont_pow_rep_2x32(step_m, unique_gaps[gid], mc);
+                        d_sparse_mont_pow_rep<FAST44>(step_m, unique_gaps[gid], mc);
                 }
             }
         }
@@ -2339,56 +2367,83 @@ __global__ void gncwsieve_sparse_xonly_kernel(
                                 : exponent_offset < 0 ? last_a - 1
                                                       : last_a;
 
-        // Power in Montgomery representation, then convert once.  Keeping x in
-        // the ordinary domain makes every later comparison free of Montgomery
-        // encoding and removes the a_delta table entirely.
-        uint64_t x_m = d_mont_pow_rep_2x32(inv_base_m, exponent, mc);
+        uint64_t x_m = d_sparse_mont_pow_rep<FAST44>(inv_base_m, exponent, mc);
         if (sign > 0 && x_m != 0) x_m = p - x_m;
-        uint64_t x = d_mont_mul_2x32(x_m, 1ULL, mc);
-        uint64_t a_mod = last_a < p ? last_a : last_a % p;
+        uint64_t x = d_sparse_mont_mul<FAST44>(x_m, 1ULL, mc);
 
-        for (;;) {
-            if (x == a_mod) {
-                // This path is extraordinarily rare.  Delay the active-index
-                // load and bitmap address arithmetic until a congruence has
-                // actually matched.
-                const uint32_t lattice_idx = active_indices[pos];
-                const uint64_t a = min_a + static_cast<uint64_t>(lattice_idx) * stride;
-                const uint64_t wi = static_cast<uint64_t>(lattice_idx) >> 5;
-                const uint32_t mask = UINT32_C(1) << (lattice_idx & 31);
-                if ((term_bits[wi] & mask) != 0) {
-                    const uint64_t e = exponent_offset > 0 ? a + 1
-                                       : exponent_offset < 0 ? a - 1
-                                                             : a;
-                    if (!d_term_equals_prime_gncw(p, a, base, e, sign)) {
-                        const uint32_t old = atomicAnd(term_bits + wi, ~mask);
-                        if (old & mask) {
-                            if (removed_count) atomicAdd(removed_count, 1ULL);
-                            if (factors) factors[lattice_idx] = p;
+        if (p > max_a) {
+            uint64_t a_cur = last_a;
+            for (;;) {
+                if (x == a_cur) {
+                    const uint32_t lattice_idx = active_indices[pos];
+                    const uint64_t wi = static_cast<uint64_t>(lattice_idx) >> 5;
+                    const uint32_t mask = UINT32_C(1) << (lattice_idx & 31);
+                    if ((term_bits[wi] & mask) != 0) {
+                        const uint64_t e = exponent_offset > 0 ? a_cur + 1
+                                           : exponent_offset < 0 ? a_cur - 1
+                                                                 : a_cur;
+                        if (!d_term_equals_prime_gncw(p, a_cur, base, e, sign)) {
+                            const uint32_t old = atomicAnd(term_bits + wi, ~mask);
+                            if (old & mask) {
+                                if (removed_count) atomicAdd(removed_count, 1ULL);
+                                if (factors) factors[lattice_idx] = p;
+                            }
                         }
                     }
                 }
+                if (pos == 0) break;
+                uint32_t gap;
+                uint64_t x_mul_m;
+                if (direct_gap8) {
+                    gap = static_cast<uint32_t>(gap_steps8[pos - 1]);
+                    x_mul_m = gap_x_table[(static_cast<uint64_t>(gap) - 1ULL) * prime_count + pi];
+                } else {
+                    const uint32_t gid = gap_ids[pos - 1];
+                    gap = unique_gaps[gid];
+                    x_mul_m = gap_x_table[static_cast<uint64_t>(gid) * prime_count + pi];
+                }
+                x = d_sparse_mont_mul<FAST44>(x, x_mul_m, mc);
+                a_cur -= stride * static_cast<uint64_t>(gap);
+                --pos;
             }
-
-            if (pos == 0) break;
-            uint32_t gap;
-            uint64_t x_mul_m;
-            if (direct_gap8) {
-                gap = static_cast<uint32_t>(gap_steps8[pos - 1]);
-                x_mul_m = gap_x_table[(static_cast<uint64_t>(gap) - 1ULL) * prime_count + pi];
-            } else {
-                const uint32_t gid = gap_ids[pos - 1];
-                gap = unique_gaps[gid];
-                x_mul_m = gap_x_table[static_cast<uint64_t>(gid) * prime_count + pi];
+        } else {
+            uint64_t a_mod = last_a < p ? last_a : last_a % p;
+            for (;;) {
+                if (x == a_mod) {
+                    const uint32_t lattice_idx = active_indices[pos];
+                    const uint64_t a = min_a + static_cast<uint64_t>(lattice_idx) * stride;
+                    const uint64_t wi = static_cast<uint64_t>(lattice_idx) >> 5;
+                    const uint32_t mask = UINT32_C(1) << (lattice_idx & 31);
+                    if ((term_bits[wi] & mask) != 0) {
+                        const uint64_t e = exponent_offset > 0 ? a + 1
+                                           : exponent_offset < 0 ? a - 1
+                                                                 : a;
+                        if (!d_term_equals_prime_gncw(p, a, base, e, sign)) {
+                            const uint32_t old = atomicAnd(term_bits + wi, ~mask);
+                            if (old & mask) {
+                                if (removed_count) atomicAdd(removed_count, 1ULL);
+                                if (factors) factors[lattice_idx] = p;
+                            }
+                        }
+                    }
+                }
+                if (pos == 0) break;
+                uint32_t gap;
+                uint64_t x_mul_m;
+                if (direct_gap8) {
+                    gap = static_cast<uint32_t>(gap_steps8[pos - 1]);
+                    x_mul_m = gap_x_table[(static_cast<uint64_t>(gap) - 1ULL) * prime_count + pi];
+                } else {
+                    const uint32_t gid = gap_ids[pos - 1];
+                    gap = unique_gaps[gid];
+                    x_mul_m = gap_x_table[static_cast<uint64_t>(gid) * prime_count + pi];
+                }
+                x = d_sparse_mont_mul<FAST44>(x, x_mul_m, mc);
+                const uint64_t delta_raw = stride * static_cast<uint64_t>(gap);
+                const uint64_t delta = delta_raw < p ? delta_raw : delta_raw % p;
+                a_mod = (a_mod >= delta) ? (a_mod - delta) : (a_mod + (p - delta));
+                --pos;
             }
-
-            // x is ordinary, x_mul_m is Montgomery.  The result is ordinary.
-            x = d_mont_mul_2x32(x, x_mul_m, mc);
-
-            const uint64_t delta_raw = stride * static_cast<uint64_t>(gap);
-            const uint64_t delta = delta_raw < p ? delta_raw : delta_raw % p;
-            a_mod = (a_mod >= delta) ? (a_mod - delta) : (a_mod + (p - delta));
-            --pos;
         }
     }
 }
@@ -2667,8 +2722,7 @@ public:
             // v13 fast44 is implemented in the direct-gap sparse kernel.  It is
             // eligible for each chunk whose actual upper prime is <2^44.
             // The final requested pmax must not disable fast arithmetic early.
-            sparse_fast44_ = sparse_direct_gap8_ &&
-                             !p_.opt.force_generic_mont;
+            sparse_fast44_ = !p_.opt.force_generic_mont;
             sparse_hot_transitions_ = 0;
             if (sparse_direct_gap8_) {
                 for (uint32_t g : gaps)
@@ -2894,16 +2948,32 @@ public:
 #undef GNCWSV_DISPATCH_HOT
 #undef GNCWSV_LAUNCH_HOT_F
                 } else {
-                    gncwsieve_sparse_xonly_kernel<<<grid_blocks, kernel_threads_, 0, s.stream>>>(
-                        s.d_primes.ptr + done, chunk,
-                        d_active_indices_.ptr, sparse_active_count_,
-                        d_sparse_gap_steps8_.ptr,
-                        d_sparse_gap_ids_.ptr, d_sparse_unique_gaps_.ptr,
-                        sparse_gap_count_, sparse_max_gap_, 0,
-                        p_.opt.base, mode_offset(p_.opt.mode), mode_sign(p_.opt.mode),
-                        p_.opt.min_a, p_.stride,
-                        d_terms_.ptr, d_factor_.ptr, s.d_removed.ptr,
-                        s.d_gap_x_table.ptr);
+                    const bool fast44 = sparse_fast44_ && primes[done + chunk - 1] < (UINT64_C(1) << 44);
+                    if (fast44) {
+                        ++fast44_dispatches;
+                        gncwsieve_sparse_xonly_kernel<true><<<grid_blocks, kernel_threads_, 0, s.stream>>>(
+                            s.d_primes.ptr + done, chunk,
+                            d_active_indices_.ptr, sparse_active_count_,
+                            d_sparse_gap_steps8_.ptr,
+                            d_sparse_gap_ids_.ptr, d_sparse_unique_gaps_.ptr,
+                            sparse_gap_count_, sparse_max_gap_, 0,
+                            p_.opt.base, mode_offset(p_.opt.mode), mode_sign(p_.opt.mode),
+                            p_.opt.min_a, p_.opt.max_a, p_.stride,
+                            d_terms_.ptr, d_factor_.ptr, s.d_removed.ptr,
+                            s.d_gap_x_table.ptr);
+                    } else {
+                        ++generic_dispatches;
+                        gncwsieve_sparse_xonly_kernel<false><<<grid_blocks, kernel_threads_, 0, s.stream>>>(
+                            s.d_primes.ptr + done, chunk,
+                            d_active_indices_.ptr, sparse_active_count_,
+                            d_sparse_gap_steps8_.ptr,
+                            d_sparse_gap_ids_.ptr, d_sparse_unique_gaps_.ptr,
+                            sparse_gap_count_, sparse_max_gap_, 0,
+                            p_.opt.base, mode_offset(p_.opt.mode), mode_sign(p_.opt.mode),
+                            p_.opt.min_a, p_.opt.max_a, p_.stride,
+                            d_terms_.ptr, d_factor_.ptr, s.d_removed.ptr,
+                            s.d_gap_x_table.ptr);
+                    }
                 }
                 CUDA_CHECK(cudaGetLastError());
                 done += chunk;

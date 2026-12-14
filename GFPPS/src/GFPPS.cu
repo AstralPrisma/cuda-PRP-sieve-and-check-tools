@@ -48,7 +48,7 @@ namespace gfpps {
 using boost::multiprecision::cpp_int;
 using fast_redc::ck;
 inline void cuda_check(cudaError_t e, const char* m) { fast_redc::ck(e, m); }
-constexpr char kVersion[]="1.4";
+constexpr char kVersion[]="1.5";
 constexpr uint32_t BITS=15, BASE=1u<<BITS, MASK=BASE-1;
 constexpr uint32_t P0=998244353, P1=1004535809;
 constexpr uint32_t MAX_LIMBS=1u<<20;
@@ -196,12 +196,12 @@ void display_banner() {
     printf("%s\n","      `Y8bood8P'   Y8P o888o        Y8P o888o        Y8P o888o        Y8P 8''88888P'  Y8P      ");
     printf("%s\n","\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90");
     printf("%s\n","                        Generalized-Factorial / Primorial-Primes-Seeker                        ");
-    printf("%s\n","                              Version 1.4 CUDA by A.P. Dec 2026                              ");
+    printf("%s\n","                              Version 1.5 CUDA by A.P. Dec 2026                              ");
 }
 
 int run(int argc,char** argv) {
     if(argc==2&&std::string(argv[1])=="--capabilities"){
-        std::cout<<"{\"program\":\"GFPPS\",\"version\":\"1.4\",\"features\":[\"gfpps-division-v1\"],\"checkpoints\":[\"GFPPS001\",\"GFPPS002\"]}\n";return 0;
+        std::cout<<"{\"program\":\"GFPPS\",\"version\":\"1.5\",\"features\":[\"gfpps-division-v1\"],\"checkpoints\":[\"GFPPS001\",\"GFPPS002\"]}\n";return 0;
     }
     std::string expression,checkpoint,stop_file; uint32_t witness=2; uint64_t max_bits=0,every=100000,progress=100000;
     bool resume=false,verify=false,graphs=true,print_residue=false,help=false,interval_given=false,inspect=false,print_value=false;
@@ -296,12 +296,12 @@ int run(int argc,char** argv) {
     uint64_t last_saved=done,last_progress=done;
     auto exp_started=std::chrono::steady_clock::now();
     while(done<limit && !stop_requested.load(std::memory_order_relaxed)) {
-        if(!stop_file.empty()&&(done-start_done)%128==0&&std::filesystem::exists(std::filesystem::u8path(stop_file))){stop_requested.store(true,std::memory_order_relaxed);break;}
+        if(!stop_file.empty()&&(done-start_done)%2048==0&&std::filesystem::exists(std::filesystem::u8path(stop_file))){stop_requested.store(true,std::memory_order_relaxed);break;}
         gpu.step(boost::multiprecision::bit_test(exponent,static_cast<unsigned>(bits-1-done)));
         ++done;
         const bool report_due=done-last_progress>=progress;
         const bool checkpoint_due=!checkpoint.empty() && every && done-last_saved>=every;
-        if((done-start_done)%128==0 || done==limit || report_due || checkpoint_due) {
+        if((done-start_done)%2048==0 || done==limit || report_due || checkpoint_due) {
             gpu.check();
             if(checkpoint_due) { save("periodic"); last_saved=done; }
             if(report_due || done==limit) {

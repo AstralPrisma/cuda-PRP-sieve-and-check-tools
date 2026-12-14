@@ -209,7 +209,8 @@ gfpdiv_cuda::Groups product_groups(const State& s,const Integer& exact,bool raw)
  auto add=[&](size_t bit,uint64_t factor){
   if(low_to_high.size()<=bit){low_to_high.resize(bit+1);packed.resize(bit+1,1);}
   auto& current=packed[bit];
-  if(current>UINT64_MAX/factor){low_to_high[bit].push_back(current);current=1;}
+  constexpr uint64_t PACK_LIMIT = (UINT64_C(1) << 62) - 1ULL;
+  if(current>PACK_LIMIT/factor){low_to_high[bit].push_back(current);current=1;}
   current*=factor;
  };
  if(raw){for(auto factor:gfpps_model::factors(s.n,s.family,stopped))add(0,factor);}

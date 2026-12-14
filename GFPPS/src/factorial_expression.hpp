@@ -50,7 +50,12 @@ inline std::vector<uint32_t> factors(uint64_t n,char family,const Cancel& stop={
 }
 inline cpp_int product_tree(const std::vector<uint32_t>& a,size_t lo,size_t hi,const Cancel& stop={}){
  check_cancel(stop);if(hi-lo<32){cpp_int v=1;for(size_t i=lo;i<hi;++i)v*=a[i];return v;}
- size_t mid=lo+(hi-lo)/2;cpp_int left=product_tree(a,lo,mid,stop),right=product_tree(a,mid,hi,stop);return left*right;
+ size_t mid=lo+(hi-lo)/2;cpp_int left=product_tree(a,lo,mid,stop),right=product_tree(a,mid,hi,stop);
+#ifdef FAST_REDC_HAS_FAST_MUL_CPU
+ return fast_redc::fast_mul_cpu(left,right);
+#else
+ return left*right;
+#endif
 }
 inline cpp_int base_product(uint64_t n,char family,uint64_t max_bits,const Cancel& stop={}){
  if(family=='!'&&n>2&&std::lgamma((long double)n+1)/std::log(2.L)>max_bits+1024)throw std::runtime_error("factorial exceeds supported bit limit");

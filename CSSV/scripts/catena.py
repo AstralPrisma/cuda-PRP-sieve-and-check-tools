@@ -246,10 +246,10 @@ def checked_result(c, backend="auto", max_bits=16_000_000, checkpoint=None):
         if not exe:
             raise ValueError("CSPS executable missing; build it or use --backend cpu")
         cmd = [str(exe), "--step", str(c.step), "--start", str(c.start), "--terms", str(c.terms),
-               "--sign", "+" if c.sign == 1 else "-", "--progress-every-bits", "10000"]
+               "--sign", "+" if c.sign == 1 else "-", "--progress-every-bits", "100000"]
         if checkpoint:
             ck = Path(checkpoint)
-            cmd += ["--checkpoint", str(ck), "--checkpoint-every-bits", "10000"]
+            cmd += ["--checkpoint", str(ck), "--checkpoint-every-bits", "100000"]
             if ck.exists():
                 cmd += ["--resume-checkpoint"]
         process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,

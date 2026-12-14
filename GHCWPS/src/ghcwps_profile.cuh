@@ -47,7 +47,7 @@ namespace ghcwps {
 using boost::multiprecision::cpp_int;
 using fast_redc::ck;
 inline void cuda_check(cudaError_t e, const char* m) { fast_redc::ck(e, m); }
-constexpr char kVersion[]="1.5";
+constexpr char kVersion[]="1.6";
 #ifndef GHCWPS_RADIX_BITS
 #define GHCWPS_RADIX_BITS 15
 #endif
@@ -178,7 +178,7 @@ std::pair<uint64_t,std::vector<uint32_t>> read_checkpoint(const std::filesystem:
     return {done,std::move(v)};
 }
 
-int run(int argc,char** argv) {
+int run(int argc,char** argv,const cpp_int* precomputed_n=nullptr) {
     if(argc==2 && std::string(argv[1])=="--version"){std::cout<<"GHCWPS "<<kVersion<<"\n";return 0;}
     std::string expression,checkpoint; uint32_t witness=2; uint64_t max_bits=0,every=100000,progress=100000;
     bool resume=false,verify=false,graphs=true,print_residue=false,help=false,interval_given=false,cpu_reference=false;
@@ -225,7 +225,7 @@ int run(int argc,char** argv) {
     if(!algebraic.empty() && !resume && !cpu_reference) {
         std::cout<<"ghcwps-check: N="<<e.text()<<", result=COMPOSITE, reason="<<algebraic<<"\n";return 0;
     }
-    cpp_int n=ghcwps::modulus(e), exponent=n-1;
+    cpp_int n=precomputed_n ? *precomputed_n : ghcwps::modulus(e), exponent=n-1;
     uint64_t bits=boost::multiprecision::msb(exponent)+1;
     unsigned nbits=boost::multiprecision::msb(n)+1;
     const unsigned log_shift=nbits>53?nbits-53:0;
@@ -298,7 +298,7 @@ int run(int argc,char** argv) {
         ++done;
         const bool report_due=done-last_progress>=progress;
         const bool checkpoint_due=!checkpoint.empty() && every && done-last_saved>=every;
-        if((done-start_done)%128==0 || done==limit || report_due || checkpoint_due) {
+        if((done-start_done)%2048==0 || done==limit || report_due || checkpoint_due) {
             gpu.check();
             if(checkpoint_due) { save("periodic"); last_saved=done; }
             if(report_due || done==limit) {

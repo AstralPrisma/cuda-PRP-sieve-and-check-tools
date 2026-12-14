@@ -99,7 +99,27 @@ static constexpr double PROGRESS_INTERVAL_SECONDS = 1.0;
 struct Mont {
     u64 p, ni, r2, one;
 };
+__device__ __forceinline__ u64 mm_fast44(u64 a, u64 b, const Mont& m) {
+    const uint32_t a0 = static_cast<uint32_t>(a), a1 = static_cast<uint32_t>(a >> 32);
+    const uint32_t b0 = static_cast<uint32_t>(b), b1 = static_cast<uint32_t>(b >> 32);
+    const uint32_t n0 = static_cast<uint32_t>(m.p), n1 = static_cast<uint32_t>(m.p >> 32);
+    const uint32_t ni = static_cast<uint32_t>(m.ni);
+    const u64 p00 = static_cast<u64>(a0) * b0;
+    const u64 cross = (p00 >> 32) + static_cast<u64>(a0) * b1 + static_cast<u64>(a1) * b0;
+    const uint32_t t0 = static_cast<uint32_t>(p00);
+    uint32_t t1 = static_cast<uint32_t>(cross);
+    u64 t2 = (cross >> 32) + static_cast<u64>(a1) * b1;
+    const uint32_t m0 = t0 * ni;
+    const u64 u0 = static_cast<u64>(t0) + static_cast<u64>(m0) * n0;
+    const u64 u1 = static_cast<u64>(t1) + static_cast<u64>(m0) * n1 + (u0 >> 32);
+    t1 = static_cast<uint32_t>(u1); t2 += (u1 >> 32);
+    const uint32_t m1 = t1 * ni;
+    const u64 v0 = static_cast<u64>(t1) + static_cast<u64>(m1) * n0;
+    u64 r = t2 + static_cast<u64>(m1) * n1 + (v0 >> 32);
+    return r >= m.p ? r - m.p : r;
+}
 __device__ __forceinline__ u64 mm(u64 a, u64 b, const Mont& m) {
+    if (m.p < (1ULL << 44)) return mm_fast44(a, b, m);
     u64 lo=a*b, hi=__umul64hi(a,b), t=lo*m.ni;
     u64 th=__umul64hi(t,m.p);
     // Exact REDC carry: lo + low(t*p) == 0 (mod 2^64), so carry is (lo != 0)!
@@ -220,19 +240,31 @@ __device__ __forceinline__ void check_root_opt(u64 r, u64 p, u64 sm, u64 span2, 
         if constexpr (PairRoots) check_root_general(p - r, p, sm, n, bstart, slots, first_factor, removed_total);
     }
 }
-// Ordinary-domain stepping (deletes per-root mm(root,1,m)) + 4-chain ILP + branchless FastRange!
+// Ordinary-domain stepping + 4-chain ILP + small-n multi-prime packing + early exit guard!
 template<bool PairRoots, bool FastRange>
-__global__ __launch_bounds__(256, 4) void sieve_roots(const Prime* primes, unsigned n, u64 bstart,
+__global__ __launch_bounds__(256, 4) void sieve_roots(const Prime* primes, unsigned found, unsigned n, u64 bstart,
                            u64 slots, u64* first_factor, u64* removed_total) {
-    const Prime rec = primes[blockIdx.x];
+    const unsigned total = 1U << (n - (PairRoots ? 1 : 0));
+    unsigned pidx = blockIdx.x;
+    unsigned local_tid = threadIdx.x;
+    if (total < ROOT_THREADS) {
+        // Pack multiple primes per 256-thread block when total < 256 (eliminates 50%..99% idle threads for n<=8!)
+        const unsigned grp_shift = n - (PairRoots ? 1 : 0);
+        const unsigned primes_per_blk = ROOT_THREADS >> grp_shift;
+        pidx = blockIdx.x * primes_per_blk + (threadIdx.x >> grp_shift);
+        if (pidx >= found) return;
+        local_tid = threadIdx.x & (total - 1U);
+    } else if (pidx >= found) {
+        return;
+    }
+    const Prime rec = primes[pidx];
     const Mont m = rec.m;
     const u64 p = m.p;
     const u64 sm = rec.start_mod;
     const u64 span2 = slots << 1;
     const u64 stride1 = rec.stride;
     // Start in ordinary domain: mm(r_ord, stride_mont) = r_ord * stride mod p stays ordinary!
-    u64 r0 = mm(mm(rec.h, mpow(rec.mult, threadIdx.x, m), m), 1ULL, m);
-    const unsigned total = 1U << (n - (PairRoots ? 1 : 0));
+    u64 r0 = mm(mm(rec.h, mpow(rec.mult, local_tid, m), m), 1ULL, m);
     if (total >= 4U * ROOT_THREADS) {
         u64 r1 = mm(r0, stride1, m);
         u64 r2 = mm(r1, stride1, m);
@@ -253,8 +285,10 @@ __global__ __launch_bounds__(256, 4) void sieve_roots(const Prime* primes, unsig
                 r0 = n0; r1 = n1; r2 = n2; r3 = n3;
             }
         }
+    } else if (total < ROOT_THREADS) {
+        check_root_opt<PairRoots, FastRange>(r0, p, sm, span2, n, bstart, slots, first_factor, removed_total);
     } else {
-        for (unsigned j = threadIdx.x; j < total; j += ROOT_THREADS) {
+        for (unsigned j = local_tid; j < total; j += ROOT_THREADS) {
             check_root_opt<PairRoots, FastRange>(r0, p, sm, span2, n, bstart, slots, first_factor, removed_total);
             r0 = mm(r0, stride1, m);
         }
@@ -704,12 +738,16 @@ int main(int argc,char**argv) {
                 const u64 min_batch_p = (k << (o.n + 1)) + 1ULL;
                 const u64 b_end_excl = first + (slots << 1);
                 const bool fast_range = (b_end_excl >= first) && (min_batch_p >= b_end_excl);
+                const unsigned total_roots = 1U << (o.n - (o.pairs ? 1 : 0));
+                const unsigned grid_blocks = (total_roots < ROOT_THREADS)
+                    ? ((found + (ROOT_THREADS / total_roots) - 1U) / (ROOT_THREADS / total_roots))
+                    : found;
                 if(o.pairs) {
-                    if(fast_range) sieve_roots<true,true><<<found,ROOT_THREADS>>>(primes.p,o.n,first,slots,factors.p,removed_total.p);
-                    else sieve_roots<true,false><<<found,ROOT_THREADS>>>(primes.p,o.n,first,slots,factors.p,removed_total.p);
+                    if(fast_range) sieve_roots<true,true><<<grid_blocks,ROOT_THREADS>>>(primes.p,found,o.n,first,slots,factors.p,removed_total.p);
+                    else sieve_roots<true,false><<<grid_blocks,ROOT_THREADS>>>(primes.p,found,o.n,first,slots,factors.p,removed_total.p);
                 } else {
-                    if(fast_range) sieve_roots<false,true><<<found,ROOT_THREADS>>>(primes.p,o.n,first,slots,factors.p,removed_total.p);
-                    else sieve_roots<false,false><<<found,ROOT_THREADS>>>(primes.p,o.n,first,slots,factors.p,removed_total.p);
+                    if(fast_range) sieve_roots<false,true><<<grid_blocks,ROOT_THREADS>>>(primes.p,found,o.n,first,slots,factors.p,removed_total.p);
+                    else sieve_roots<false,false><<<grid_blocks,ROOT_THREADS>>>(primes.p,found,o.n,first,slots,factors.p,removed_total.p);
                 }
                 CUDA(cudaGetLastError());CUDA(cudaDeviceSynchronize());
             }

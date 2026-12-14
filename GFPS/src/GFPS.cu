@@ -33,6 +33,9 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
 #endif
 #if defined(_MSC_VER) && defined(_M_X64)
 #include <intrin.h>
@@ -143,6 +146,7 @@ int gpu_duty_percent() {
 struct ResidentAlgorithmConfig {
     bool reference_mode = std::getenv("GFPS_REFERENCE_MODE") != nullptr;
     int batch_bits = read_env_int("GFPS_BATCH_BITS", 512, 0, 4096);
+    bool batch_bits_explicit = std::getenv("GFPS_BATCH_BITS") != nullptr;
     bool force_replay = std::getenv("GFPS_FORCE_REPLAY") != nullptr;
 };
 
@@ -187,9 +191,11 @@ std::vector<char*> consume_gpu_throttle_args(int argc, char** argv) {
         } else if (arg == "--batch-bits") {
             resident_algorithm_config().batch_bits =
                 parse_bounded_int(require_next(i, "--batch-bits"), "--batch-bits", 0, 4096);
+            resident_algorithm_config().batch_bits_explicit = true;
         } else if (arg.rfind("--batch-bits=", 0) == 0) {
             resident_algorithm_config().batch_bits =
                 parse_bounded_int(arg.substr(std::strlen("--batch-bits=")), "--batch-bits", 0, 4096);
+            resident_algorithm_config().batch_bits_explicit = true;
         } else if (arg == "--diagnostic-force-replay") {
             resident_algorithm_config().force_replay = true;
         } else {
@@ -275,19 +281,13 @@ void throttle_after_gpu_iteration(std::chrono::steady_clock::time_point started,
     if (work_ns.count() <= 0) return;
 
     // duty = work / (work + sleep), so sleep = work * (100-duty) / duty.
-#ifdef _WIN32
-    // Even high-resolution waits have significant overhead compared with one
-    // fast GPU iteration. Accumulate only the measured iteration durations,
-    // not checkpoint/printing time or the previous sleep, then rest once per
-    // 10 ms of work. The budget belongs to this residue, not a process global.
+    // Accumulate iteration durations and rest once per 10 ms of work on both Windows and Linux.
     constexpr int64_t work_quantum_ns = 10000000;
     budget.pending_work_ns += work_ns.count();
     if (budget.pending_work_ns < work_quantum_ns) return;
     auto remaining = std::chrono::nanoseconds(
         budget.pending_work_ns * static_cast<int64_t>(100 - duty) / duty);
     budget.pending_work_ns = 0;
-    // A 1% duty cycle can require a long rest. Check the interrupt flag between
-    // short timer waits so checkpoint-on-Ctrl+C remains responsive.
     constexpr auto max_pause = std::chrono::milliseconds(25);
     while (remaining.count() > 0 && g_gfps_stop_requested == 0) {
         const auto pause = std::min(remaining,
@@ -295,12 +295,6 @@ void throttle_after_gpu_iteration(std::chrono::steady_clock::time_point started,
         sleep_for_gpu_duty(pause);
         remaining -= pause;
     }
-#else
-    (void)budget;
-    const auto sleep_ns = std::chrono::nanoseconds(
-        work_ns.count() * static_cast<int64_t>(100 - duty) / static_cast<int64_t>(duty));
-    sleep_for_gpu_duty(sleep_ns);
-#endif
 }
 
 void print_gpu_throttle_config() {
@@ -1109,23 +1103,15 @@ __device__ U128 d_mul64_u128(uint64_t a, uint64_t b) {
     return U128{a * b, __umul64hi(a, b)};
 }
 
-__device__ U128 d_mul_u128_u32(U128 a, uint32_t b) {
-    uint32_t limbs[4] = {
-        static_cast<uint32_t>(a.lo),
-        static_cast<uint32_t>(a.lo >> 32),
-        static_cast<uint32_t>(a.hi),
-        static_cast<uint32_t>(a.hi >> 32),
-    };
-    uint64_t carry = 0;
-    for (int i = 0; i < 4; ++i) {
-        const uint64_t prod = static_cast<uint64_t>(limbs[i]) * b + carry;
-        limbs[i] = static_cast<uint32_t>(prod);
-        carry = prod >> 32;
-    }
-    return U128{
-        (static_cast<uint64_t>(limbs[1]) << 32) | limbs[0],
-        (static_cast<uint64_t>(limbs[3]) << 32) | limbs[2],
-    };
+__device__ __forceinline__ U128 d_mul_u128_u32(U128 a, uint32_t b) {
+    const uint64_t b64 = static_cast<uint64_t>(b);
+    const uint64_t lo = a.lo * b64;
+    const uint64_t hi = __umul64hi(a.lo, b64) + a.hi * b64;
+    return U128{lo, hi};
+}
+
+__device__ __forceinline__ S128 d_shl1_s128(S128 a) {
+    return S128{a.neg, U128{a.mag.lo << 1, (a.mag.hi << 1) | (a.mag.lo >> 63)}};
 }
 
 __device__ bool d_bit_u128(U128 a, int bit) {
@@ -1283,6 +1269,50 @@ __device__ __forceinline__ uint32_t d_red32(uint32_t a, uint32_t p) {
     if (a >= p) a -= p;
     return a;
 }
+__device__ __forceinline__ int64_t d_crt2_signed_i64(uint32_t r0, uint32_t r1) {
+    constexpr uint32_t p0 = 998244353u, p1 = 1004535809u;
+    constexpr uint64_t p01 = 1002772198720536577ull;
+    constexpr uint64_t half01 = 501386099360268288ull;
+    const uint32_t d1 = (r1 >= r0) ? (r1 - r0) : (r1 + p1 - r0);
+    const uint32_t t1 = d_shoup32(d1, 669690699u, 2863312213u, p1);
+    const uint64_t x = static_cast<uint64_t>(r0) + static_cast<uint64_t>(p0) * static_cast<uint64_t>(t1);
+    return (x > half01) ? -static_cast<int64_t>(p01 - x) : static_cast<int64_t>(x);
+}
+__device__ __forceinline__ S128 d_crt2_signed(uint32_t r0, uint32_t r1) {
+    return d_make_s128_i64(d_crt2_signed_i64(r0, r1));
+}
+__device__ __forceinline__ int64_t d_centered_divrem_i64(int64_t v, uint64_t base, int64_t& digit) {
+    const bool neg = (v < 0);
+    const uint64_t mag = neg ? (static_cast<uint64_t>(-(v + 1)) + 1ull) : static_cast<uint64_t>(v);
+    uint64_t qmag = 0, rem = 0;
+    if (base == g_gfps_div_d) {
+        const int s = g_gfps_div_s;
+        const uint64_t u1 = s ? (mag >> (64 - s)) : 0ull;
+        const uint64_t u0 = mag << s;
+        uint64_t r0 = 0;
+        div2x1_gm(u1, u0, g_gfps_div_dn, g_gfps_div_v, qmag, r0);
+        rem = r0 >> s;
+    } else {
+        qmag = mag / base;
+        rem = mag - qmag * base;
+    }
+    int64_t q = 0;
+    if (!neg) {
+        q = static_cast<int64_t>(qmag);
+        digit = static_cast<int64_t>(rem);
+    } else if (rem == 0) {
+        q = -static_cast<int64_t>(qmag);
+        digit = 0;
+    } else {
+        q = -static_cast<int64_t>(qmag + 1ull);
+        digit = static_cast<int64_t>(base - rem);
+    }
+    if (static_cast<uint64_t>(digit) > (base >> 1)) {
+        digit -= static_cast<int64_t>(base);
+        ++q;
+    }
+    return q;
+}
 __device__ __forceinline__ S128 d_crt3_signed(uint32_t r0, uint32_t r1, uint32_t r2) {
     constexpr uint32_t p0 = 998244353u, p1 = 1004535809u, p2 = 975175681u;
     constexpr uint64_t p01 = 1002772198720536577ull;
@@ -1338,6 +1368,37 @@ __device__ S128 d_centered_divrem(S128 v, uint64_t base, double inv_base,
                                   int64_t& digit);
 __device__ S128 d_centered_divrem_lower_tie(
     S128 v, uint64_t base, double inv_base, int64_t& digit);
+
+__global__ void crt2_fold_kernel(const uint32_t* r0, const uint32_t* r1,
+                                 int m, uint32_t scale, S128* coeff) {
+    constexpr uint32_t p0 = 998244353u;
+    constexpr uint32_t p1 = 1004535809u;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= m) return;
+    int64_t c = d_crt2_signed_i64(
+        d_sub_mod_u32(r0[i], r0[i + m], p0),
+        d_sub_mod_u32(r1[i], r1[i + m], p1));
+    if (scale != 1) c *= static_cast<int64_t>(scale);
+    coeff[i] = d_make_s128_i64(c);
+}
+
+__global__ void crt2_fold_carry_kernel(const uint32_t* r0, const uint32_t* r1,
+                                       int m, uint64_t base, double inv_base, uint32_t scale,
+                                       S128* coeff, int64_t* digits, S128* carry_out) {
+    constexpr uint32_t p0 = 998244353u;
+    constexpr uint32_t p1 = 1004535809u;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= m) return;
+    int64_t c = d_crt2_signed_i64(
+        d_sub_mod_u32(r0[i], r0[i + m], p0),
+        d_sub_mod_u32(r1[i], r1[i + m], p1));
+    if (scale != 1) c *= static_cast<int64_t>(scale);
+    coeff[i] = d_make_s128_i64(c);
+    int64_t digit = 0;
+    const int64_t q = d_centered_divrem_i64(c, base, digit);
+    carry_out[i] = d_make_s128_i64(q);
+    digits[i] = digit;
+}
 
 __global__ void crt3_fold_kernel(const uint32_t* r0, const uint32_t* r1, const uint32_t* r2,
                                  int m, uint32_t scale, S128* coeff) {
@@ -1627,8 +1688,11 @@ __global__ void carry_shift_export_kernel(const S128* raw_coeff,
         digits[i] = digit;
         r0[i] = d_i64_to_mod(digit, 998244353u);
         r1[i] = d_i64_to_mod(digit, 1004535809u);
-        r2[i] = d_i64_to_mod(digit, 975175681u);
-        r0[i + m] = r1[i + m] = r2[i + m] = 0;
+        r0[i + m] = r1[i + m] = 0;
+        if (mod_count >= 3) {
+            r2[i] = d_i64_to_mod(digit, 975175681u);
+            r2[i + m] = 0;
+        }
         if (mod_count == 4) {
             r3[i] = d_i64_to_mod(digit, 943718401u);
             r3[i + m] = 0;
@@ -1653,11 +1717,11 @@ __device__ __forceinline__ int32_t d_norm_centered_i64(int64_t& v, uint64_t base
 
 // Kernel 1 (ONLY full-grid carry kernel): CRT -> in-block 256-thread carry -> exports RNS directly for all m digits!
 // Only writes 80 bytes per 256-digit block (0.31 B/elem) to BlockCarryHead for Kernel 2!
-template<int ModCount>
+template<int ModCount, bool Dup>
 __global__ __launch_bounds__(256, 4) void crt_block_carry_export_kernel(
     uint32_t* __restrict__ r0, uint32_t* __restrict__ r1,
     uint32_t* __restrict__ r2, uint32_t* __restrict__ r3,
-    int m, uint64_t base, double inv_base, uint32_t scale,
+    int m, uint64_t base, double inv_base,
     BlockCarryHead* __restrict__ heads) {
     __shared__ int64_t sh_q1[256];
     __shared__ int32_t sh_q2[256];
@@ -1667,16 +1731,22 @@ __global__ __launch_bounds__(256, 4) void crt_block_carry_export_kernel(
     const int i = (blockIdx.x << 8) + t;
     if (i >= m) return;
 
-    S128 c = (ModCount == 3)
-        ? d_crt3_signed(r0[i], r1[i], r2[i])
-        : d_crt4_signed(r0[i], r1[i], r2[i], r3[i]);
-    if (scale != 1u) c = d_mul_s128_u32(c, scale);
-
-    int64_t d0 = 0;
-    const S128 q = d_centered_divrem(c, base, inv_base, d0);
-    int64_t q1 = 0;
-    const S128 q2_s = d_centered_divrem(q, base, inv_base, q1);
-    const int32_t q2 = q2_s.neg ? -static_cast<int32_t>(q2_s.mag.lo) : static_cast<int32_t>(q2_s.mag.lo);
+    int64_t d0 = 0, q1 = 0;
+    int32_t q2 = 0;
+    if constexpr (ModCount == 2) {
+        int64_t c = d_crt2_signed_i64(r0[i], r1[i]);
+        if constexpr (Dup) c <<= 1;
+        const int64_t q = d_centered_divrem_i64(c, base, d0);
+        q2 = static_cast<int32_t>(d_centered_divrem_i64(q, base, q1));
+    } else {
+        S128 c = (ModCount == 3)
+            ? d_crt3_signed(r0[i], r1[i], r2[i])
+            : d_crt4_signed(r0[i], r1[i], r2[i], r3[i]);
+        if constexpr (Dup) c = d_shl1_s128(c);
+        const S128 q = d_centered_divrem(c, base, inv_base, d0);
+        const S128 q2_s = d_centered_divrem(q, base, inv_base, q1);
+        q2 = q2_s.neg ? -static_cast<int32_t>(q2_s.mag.lo) : static_cast<int32_t>(q2_s.mag.lo);
+    }
 
     sh_q1[t] = q1;
     sh_q2[t] = q2;
@@ -1693,19 +1763,33 @@ __global__ __launch_bounds__(256, 4) void crt_block_carry_export_kernel(
     int64_t spill_out = 0;
     sh_c[t] = c_loc;
     if (t == 255) spill_out += c_loc;
+    __syncthreads();
 
-    while (__syncthreads_or(c_loc != 0)) {
-        c_loc = 0;
-        if (t >= 1) {
-            const int32_t inc = sh_c[t - 1];
-            if (inc != 0) {
-                v += static_cast<int64_t>(inc);
-                c_loc = d_norm_centered_i64(v, base, min_d, max_d);
-            }
+    // Unrolled pass-1 carry ripple: avoids 2 extra __syncthreads() in 99.9999999% of blocks!
+    int32_t c_next = 0;
+    if (t >= 1) {
+        const int32_t inc = sh_c[t - 1];
+        if (inc != 0) {
+            v += static_cast<int64_t>(inc);
+            c_next = d_norm_centered_i64(v, base, min_d, max_d);
         }
-        __syncthreads();
-        sh_c[t] = c_loc;
-        if (t == 255) spill_out += c_loc;
+    }
+    if (__syncthreads_or(c_next != 0)) {
+        sh_c[t] = c_next;
+        if (t == 255) spill_out += c_next;
+        while (__syncthreads_or(c_next != 0)) {
+            c_next = 0;
+            if (t >= 1) {
+                const int32_t inc = sh_c[t - 1];
+                if (inc != 0) {
+                    v += static_cast<int64_t>(inc);
+                    c_next = d_norm_centered_i64(v, base, min_d, max_d);
+                }
+            }
+            __syncthreads();
+            sh_c[t] = c_next;
+            if (t == 255) spill_out += c_next;
+        }
     }
 
     if (t < 8) {
@@ -1719,10 +1803,8 @@ __global__ __launch_bounds__(256, 4) void crt_block_carry_export_kernel(
     if (t >= 2) {
         r0[i] = d_i64_to_mod(v, 998244353u);
         r1[i] = d_i64_to_mod(v, 1004535809u);
-        r2[i] = d_i64_to_mod(v, 975175681u);
-        if constexpr (ModCount == 4) {
-            r3[i] = d_i64_to_mod(v, 943718401u);
-        }
+        if constexpr (ModCount >= 3) r2[i] = d_i64_to_mod(v, 975175681u);
+        if constexpr (ModCount == 4) r3[i] = d_i64_to_mod(v, 943718401u);
     }
 }
 
@@ -1746,7 +1828,7 @@ __global__ void patch_block_heads_kernel(
     auto write_rns = [&](int pos, int64_t val) {
         r0[pos] = d_i64_to_mod(val, 998244353u);
         r1[pos] = d_i64_to_mod(val, 1004535809u);
-        r2[pos] = d_i64_to_mod(val, 975175681u);
+        if constexpr (ModCount >= 3) r2[pos] = d_i64_to_mod(val, 975175681u);
         if constexpr (ModCount == 4) r3[pos] = d_i64_to_mod(val, 943718401u);
     };
 
@@ -1778,6 +1860,20 @@ __global__ void update_block_carries_plain_kernel(S128* carry_in, const S128* ca
 // restored and replayed through the original adaptive normalizer on the host.
 __global__ void latch_carry_failure_kernel(const int* changed, int* sticky) {
     if (*changed != 0) *sticky = 1;
+}
+
+__global__ void digits_to_rns2_kernel(uint32_t* r0, uint32_t* r1,
+                                      const int64_t* digits, int m, int64_t* out) {
+    constexpr uint32_t p0 = 998244353u;
+    constexpr uint32_t p1 = 1004535809u;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= m) return;
+    const int64_t digit = digits[i];
+    if (out != nullptr) out[i] = digit;
+    r0[i] = d_i64_to_mod(digit, p0);
+    r1[i] = d_i64_to_mod(digit, p1);
+    r0[i + m] = 0;
+    r1[i + m] = 0;
 }
 
 __global__ void digits_to_rns3_kernel(uint32_t* r0, uint32_t* r1, uint32_t* r2,
@@ -1861,11 +1957,11 @@ __global__ void try_even_special_residue_kernel(
         if (out != nullptr) out[i] = digit;
         r0[i] = d_i64_to_mod(digit, kMods[0].p);
         r1[i] = d_i64_to_mod(digit, kMods[1].p);
-        r2[i] = d_i64_to_mod(digit, kMods[2].p);
+        if (mod_count >= 3) r2[i] = d_i64_to_mod(digit, kMods[2].p);
         if (mod_count == 4) r3[i] = d_i64_to_mod(digit, kMods[3].p);
         r0[i + m] = 0;
         r1[i + m] = 0;
-        r2[i + m] = 0;
+        if (mod_count >= 3) r2[i + m] = 0;
         if (mod_count == 4) r3[i + m] = 0;
     }
     *status = 0;
@@ -1892,6 +1988,142 @@ void normalize4_split(uint32_t* r0, uint32_t* r1, uint32_t* r2, uint32_t* r3,
                                              coeff, out, status);
     cuda_check(cudaGetLastError(), (std::string(tag) + " carry_normalize launch").c_str());
     cuda_check(cudaDeviceSynchronize(), (std::string(tag) + " normalize synchronize").c_str());
+}
+
+int normalize2_blocked(uint32_t* r0, uint32_t* r1,
+                       int m, uint64_t base, double inv_base, uint32_t scale,
+                       S128* raw_coeff, int64_t* digits, int64_t* out,
+                       S128* carry_in, S128* carry_out, int num_carry_blocks, int carry_block_size,
+                       int* changed, const char* tag) {
+    const int threads = 256;
+    const int coeff_blocks = (m + threads - 1) / threads;
+    crt2_fold_kernel<<<coeff_blocks, threads>>>(r0, r1, m, scale, raw_coeff);
+    cuda_check(cudaGetLastError(), (std::string(tag) + " crt2_fold launch").c_str());
+    cuda_check(cudaMemset(carry_in, 0, sizeof(S128) * num_carry_blocks), (std::string(tag) + " clear carry_in").c_str());
+    cuda_check(cudaMemset(carry_out, 0, sizeof(S128) * num_carry_blocks), (std::string(tag) + " clear carry_out").c_str());
+    bool converged = false;
+    int iterations = 0;
+    const int max_iters = num_carry_blocks + 8;
+    const int carry_update_blocks = (num_carry_blocks + threads - 1) / threads;
+    auto update_and_check = [&]() {
+        cuda_check(cudaMemset(changed, 0, sizeof(int)), (std::string(tag) + " clear changed").c_str());
+        update_block_carries_kernel<<<carry_update_blocks, threads>>>(carry_in, carry_out, num_carry_blocks, changed);
+        cuda_check(cudaGetLastError(), (std::string(tag) + " update carries launch").c_str());
+        int h_changed = 0;
+        cuda_check(cudaMemcpy(&h_changed, changed, sizeof(int), cudaMemcpyDeviceToHost),
+                   (std::string(tag) + " copy changed").c_str());
+        return h_changed == 0;
+    };
+    carry_blocks_kernel<<<num_carry_blocks, 1>>>(raw_coeff, digits, carry_out, carry_in, m, carry_block_size, base, inv_base);
+    cuda_check(cudaGetLastError(), (std::string(tag) + " carry_blocks launch").c_str());
+    update_block_carries_plain_kernel<<<carry_update_blocks, threads>>>(carry_in, carry_out, num_carry_blocks);
+    cuda_check(cudaGetLastError(), (std::string(tag) + " update carries plain launch").c_str());
+    iterations = 1;
+    if (max_iters > 1) {
+        carry_blocks_kernel<<<num_carry_blocks, 1>>>(raw_coeff, digits, carry_out, carry_in, m, carry_block_size, base, inv_base);
+        cuda_check(cudaGetLastError(), (std::string(tag) + " carry_blocks launch").c_str());
+        iterations = 2;
+        converged = update_and_check();
+    }
+    for (int iter = 2; !converged && iter < max_iters; ++iter) {
+        carry_blocks_kernel<<<num_carry_blocks, 1>>>(raw_coeff, digits, carry_out, carry_in, m, carry_block_size, base, inv_base);
+        cuda_check(cudaGetLastError(), (std::string(tag) + " carry_blocks launch").c_str());
+        iterations = iter + 1;
+        if (update_and_check()) { converged = true; break; }
+    }
+    if (!converged) {
+        try_even_special_residue_kernel<<<1, 1>>>(
+            r0, r1, nullptr, nullptr, 2, m, base, inv_base, raw_coeff, digits, out, changed);
+        cuda_check(cudaGetLastError(), (std::string(tag) + " special residue launch").c_str());
+        int special_status = 1;
+        cuda_check(cudaMemcpy(&special_status, changed, sizeof(int), cudaMemcpyDeviceToHost),
+                   (std::string(tag) + " special residue status").c_str());
+        if (special_status == 0) return iterations + 1;
+        throw std::runtime_error(std::string(tag) + " blocked carry did not converge");
+    }
+    digits_to_rns2_kernel<<<coeff_blocks, threads>>>(r0, r1, digits, m, out);
+    cuda_check(cudaGetLastError(), (std::string(tag) + " digits_to_rns2 launch").c_str());
+    cuda_check(cudaDeviceSynchronize(), (std::string(tag) + " normalize synchronize").c_str());
+    return iterations;
+}
+
+void launch_normalize2_relaxed_prefix(
+    uint32_t* r0, uint32_t* r1,
+    int m, uint64_t base, double inv_base, uint32_t scale,
+    S128* raw_coeff, int64_t* digits, S128* carry_in, S128* carry_out,
+    int* changed, cudaStream_t stream) {
+    const int threads = 256;
+    const int coeff_blocks = (m + threads - 1) / threads;
+    crt2_fold_carry_kernel<<<coeff_blocks, threads, 0, stream>>>(
+        r0, r1, m, base, inv_base, scale, raw_coeff, digits, carry_out);
+    cuda_check(cudaGetLastError(), "normalize2 prefix crt2_fold_carry launch");
+    update_block_carries_plain_kernel<<<coeff_blocks, threads, 0, stream>>>(carry_in, carry_out, m);
+    cuda_check(cudaGetLastError(), "normalize2 prefix update1 launch");
+    carry_all_kernel<<<coeff_blocks, threads, 0, stream>>>(raw_coeff, digits, carry_out, carry_in, m, base, inv_base);
+    cuda_check(cudaGetLastError(), "normalize2 prefix carry2 launch");
+    update_block_carries_plain_kernel<<<coeff_blocks, threads, 0, stream>>>(carry_in, carry_out, m);
+    cuda_check(cudaGetLastError(), "normalize2 prefix update2 launch");
+    carry_all_kernel<<<coeff_blocks, threads, 0, stream>>>(raw_coeff, digits, carry_out, carry_in, m, base, inv_base);
+    cuda_check(cudaGetLastError(), "normalize2 prefix carry3 launch");
+    cuda_check(cudaMemsetAsync(changed, 0, sizeof(int), stream), "normalize2 prefix clear changed");
+    update_block_carries_kernel<<<coeff_blocks, threads, 0, stream>>>(carry_in, carry_out, m, changed);
+    cuda_check(cudaGetLastError(), "normalize2 prefix convergence launch");
+}
+
+int normalize2_relaxed(uint32_t* r0, uint32_t* r1,
+                       int m, uint64_t base, double inv_base, uint32_t scale,
+                       S128* raw_coeff, int64_t* digits, int64_t* out,
+                       S128* carry_in, S128* carry_out, int num_carry_blocks, int carry_block_size,
+                       int* changed, const char* tag,
+                       bool prefix_already_launched = false,
+                       cudaStream_t stream = 0,
+                       int* pinned_host_changed = nullptr) {
+    const int threads = 256;
+    const int coeff_blocks = (m + threads - 1) / threads;
+    if (!prefix_already_launched) {
+        launch_normalize2_relaxed_prefix(
+            r0, r1, m, base, inv_base, scale, raw_coeff, digits, carry_in, carry_out, changed, stream);
+    }
+    int local_changed = 0;
+    int* host_changed = pinned_host_changed != nullptr ? pinned_host_changed : &local_changed;
+    cuda_check(cudaMemcpyAsync(host_changed, changed, sizeof(int), cudaMemcpyDeviceToHost, stream),
+               (std::string(tag) + " copy changed").c_str());
+    cuda_check(cudaStreamSynchronize(stream), (std::string(tag) + " prefix synchronize").c_str());
+    bool converged = *host_changed == 0;
+    int iterations = 3;
+    constexpr int max_iters = 32;
+    auto update_and_check = [&]() {
+        cuda_check(cudaMemsetAsync(changed, 0, sizeof(int), stream), (std::string(tag) + " clear changed").c_str());
+        update_block_carries_kernel<<<coeff_blocks, threads, 0, stream>>>(carry_in, carry_out, m, changed);
+        cuda_check(cudaGetLastError(), (std::string(tag) + " update relaxed carries launch").c_str());
+        *host_changed = 0;
+        cuda_check(cudaMemcpyAsync(host_changed, changed, sizeof(int), cudaMemcpyDeviceToHost, stream),
+                   (std::string(tag) + " copy changed").c_str());
+        cuda_check(cudaStreamSynchronize(stream), (std::string(tag) + " carry synchronize").c_str());
+        return *host_changed == 0;
+    };
+    for (int iter = 3; !converged && iter < max_iters; ++iter) {
+        carry_all_kernel<<<coeff_blocks, threads, 0, stream>>>(raw_coeff, digits, carry_out, carry_in, m, base, inv_base);
+        cuda_check(cudaGetLastError(), (std::string(tag) + " carry_all launch").c_str());
+        iterations = iter + 1;
+        if (update_and_check()) { converged = true; break; }
+    }
+    if (!converged) {
+        cuda_check(cudaStreamSynchronize(stream), (std::string(tag) + " before blocked fallback").c_str());
+        try_even_special_residue_kernel<<<1, 1>>>(
+            r0, r1, nullptr, nullptr, 2, m, base, inv_base, raw_coeff, digits, out, changed);
+        cuda_check(cudaGetLastError(), (std::string(tag) + " special residue launch").c_str());
+        int special_status = 1;
+        cuda_check(cudaMemcpy(&special_status, changed, sizeof(int), cudaMemcpyDeviceToHost),
+                   (std::string(tag) + " special residue status").c_str());
+        if (special_status == 0) return iterations + 1;
+        return normalize2_blocked(r0, r1, m, base, inv_base, scale, raw_coeff, digits, out,
+                                  carry_in, carry_out, num_carry_blocks, carry_block_size, changed, tag);
+    }
+    digits_to_rns2_kernel<<<coeff_blocks, threads, 0, stream>>>(r0, r1, digits, m, out);
+    cuda_check(cudaGetLastError(), (std::string(tag) + " digits_to_rns2 launch").c_str());
+    cuda_check(cudaStreamSynchronize(stream), (std::string(tag) + " normalize synchronize").c_str());
+    return iterations;
 }
 
 int normalize3_blocked(uint32_t* r0, uint32_t* r1, uint32_t* r2,
@@ -2642,7 +2874,20 @@ int checked_power_of_two_size(int n) {
     return 1 << n;
 }
 
-int select_resident_mod_count(uint64_t base, int n) {
+std::vector<int64_t> normalize_s128_coeffs(std::vector<S128> coeff, uint64_t base);
+
+struct SuperBasePlan {
+    uint64_t ext_base = 0;
+    int ext_n = 0;
+    int ext_m = 0;
+    uint64_t int_base = 0;
+    int int_n = 0;
+    int int_m = 0;
+    int fold_k = 1;
+    int mod_count = 3;
+};
+
+int select_min_mod_count_any(uint64_t base, int n, int min_mods) {
     using boost::multiprecision::cpp_int;
     if (base < 2) throw std::runtime_error("base must be at least 2");
     const int m = checked_power_of_two_size(n);
@@ -2651,10 +2896,120 @@ int select_resident_mod_count(uint64_t base, int n) {
     cpp_int product = 1;
     for (int count = 1; count <= 4; ++count) {
         product *= kMods[count - 1].p;
-        if (count >= 3 && twice_bound < product) return count;
+        if (count >= min_mods && twice_bound < product) return count;
     }
-    throw std::runtime_error(
-        "CRT dynamic range is insufficient for this base/n; refusing unsafe calculation");
+    return 0;
+}
+
+SuperBasePlan select_superbase_plan(uint64_t ext_base, int ext_n, bool allow_fold, bool allow_2prime) {
+    SuperBasePlan best;
+    best.ext_base = ext_base;
+    best.ext_n = ext_n;
+    best.ext_m = checked_power_of_two_size(ext_n);
+    const int min_mods_0 = (allow_2prime && ext_n >= 11) ? 2 : 3;
+    int m0 = select_min_mod_count_any(ext_base, ext_n, min_mods_0);
+    if (m0 == 0) {
+        throw std::runtime_error(
+            "CRT dynamic range is insufficient for this base/n; refusing unsafe calculation");
+    }
+    best.int_base = ext_base;
+    best.int_n = ext_n;
+    best.int_m = best.ext_m;
+    best.fold_k = 1;
+    best.mod_count = m0;
+    if (!allow_fold || ext_n < 11) return best;
+
+    auto score_plan = [](uint64_t b, int n_cur, int mods) -> double {
+        const int m_cur = 1 << n_cur;
+        const bool bc = (m_cur >= 256) && (b > static_cast<uint64_t>(m_cur) * 4ull) && (b < (1ull << 60));
+        double sc = static_cast<double>(mods) * static_cast<double>(m_cur);
+        if (!bc) sc *= 1.45;
+        if (mods == 3) sc *= 1.12;
+        else if (mods == 4) sc *= 1.25;
+        if (n_cur == 11 || n_cur == 12) sc *= 0.70;
+        return sc;
+    };
+    double best_score = score_plan(best.int_base, best.int_n, best.mod_count);
+    uint64_t cur_b = ext_base;
+    int cur_n = ext_n;
+    int cur_k = 1;
+    while (cur_n > 11 && cur_b <= (1ull << 30)) {
+        const uint64_t next_b = cur_b * cur_b;
+        if (next_b >= (1ull << 60)) break;
+        const int next_n = cur_n - 1;
+        const int next_k = cur_k << 1;
+        const int mods = select_min_mod_count_any(next_b, next_n, allow_2prime ? 2 : 3);
+        if (mods != 0) {
+            const double sc = score_plan(next_b, next_n, mods);
+            if (sc < best_score) {
+                best_score = sc;
+                best.int_base = next_b;
+                best.int_n = next_n;
+                best.int_m = 1 << next_n;
+                best.fold_k = next_k;
+                best.mod_count = mods;
+            }
+        }
+        cur_b = next_b;
+        cur_n = next_n;
+        cur_k = next_k;
+    }
+    return best;
+}
+
+std::vector<int64_t> pack_to_superbase(const std::vector<int64_t>& ext_digits, uint64_t ext_base,
+                                       int fold_k, uint64_t super_base) {
+    const int ext_m = static_cast<int>(ext_digits.size());
+    const int super_m = ext_m / fold_k;
+    std::vector<S128> coeff(static_cast<size_t>(super_m));
+    for (int j = 0; j < super_m; ++j) {
+        int64_t v = 0;
+        for (int r = fold_k - 1; r >= 0; --r) {
+            v = v * static_cast<int64_t>(ext_base) + ext_digits[static_cast<size_t>(j * fold_k + r)];
+        }
+        coeff[static_cast<size_t>(j)] = make_s128(v);
+    }
+    return normalize_s128_coeffs(std::move(coeff), super_base);
+}
+
+std::vector<int64_t> unpack_from_superbase(const std::vector<int64_t>& super_digits,
+                                           uint64_t ext_base, int fold_k) {
+    const int super_m = static_cast<int>(super_digits.size());
+    const int ext_m = super_m * fold_k;
+    std::vector<S128> ext_coeff(static_cast<size_t>(ext_m));
+    const int64_t sb = static_cast<int64_t>(ext_base);
+    const int64_t hi_d = static_cast<int64_t>(ext_base / 2);
+    const int64_t lo_d = -static_cast<int64_t>((ext_base - 1) / 2);
+    for (int j = 0; j < super_m; ++j) {
+        int64_t rem_v = super_digits[static_cast<size_t>(j)];
+        for (int r = 0; r < fold_k; ++r) {
+            int64_t q = rem_v / sb;
+            int64_t d = rem_v - q * sb;
+            if (d > hi_d) { d -= sb; ++q; }
+            else if (d < lo_d) { d += sb; --q; }
+            ext_coeff[static_cast<size_t>(j * fold_k + r)] =
+                add_s128(ext_coeff[static_cast<size_t>(j * fold_k + r)], make_s128(d));
+            rem_v = q;
+        }
+        if (rem_v != 0) {
+            if (j + 1 < super_m) {
+                ext_coeff[static_cast<size_t>((j + 1) * fold_k)] =
+                    add_s128(ext_coeff[static_cast<size_t>((j + 1) * fold_k)], make_s128(rem_v));
+            } else {
+                ext_coeff[0] = sub_s128(ext_coeff[0], make_s128(rem_v));
+            }
+        }
+    }
+    return normalize_s128_coeffs(std::move(ext_coeff), ext_base);
+}
+
+int select_resident_mod_count(uint64_t base, int n) {
+    const int c = select_min_mod_count_any(base, n, 3);
+    if (c == 0) {
+        throw std::runtime_error(
+            "CRT dynamic range is insufficient for this base/n; refusing unsafe calculation");
+    }
+    return c;
 }
 
 int checked_carry_block_size(int requested, int m) {
@@ -2665,31 +3020,49 @@ int checked_carry_block_size(int requested, int m) {
 class GpuResidue {
 public:
     explicit GpuResidue(uint64_t base, int n, int carry_block_size = 256)
-        : _base(base), _m(checked_power_of_two_size(n)), _log_len(n + 1),
-          _len(_m * 2), _mod_count(select_resident_mod_count(base, n)),
-          _carry_block_size(checked_carry_block_size(carry_block_size, _m)),
-          _num_carry_blocks((_m + _carry_block_size - 1) / _carry_block_size),
-          _twiddle_offsets(make_twiddle_offsets(n + 1)) {
+        : _ext_base(base), _ext_n(n), _ext_m(checked_power_of_two_size(n)) {
         if (base > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
             throw std::runtime_error("resident GPU path requires base < 2^63");
         }
         if (base < 2) throw std::runtime_error("base must be at least 2");
-        _inv_base = 1.0 / static_cast<double>(base);
         const auto& algorithm = resident_algorithm_config();
         _negacyclic = !algorithm.reference_mode &&
                       std::getenv("GFPS_DISABLE_NEGACYCLIC") == nullptr;
         _dif = !algorithm.reference_mode && std::getenv("GFPS_DISABLE_DIF") == nullptr;
         _shared_low = _dif && std::getenv("GFPS_DISABLE_SHARED") == nullptr;
+        const bool fast_ntt_allowed = _negacyclic && _dif && _shared_low &&
+                                      std::getenv("GFPS_DISABLE_FUSED_TILE") == nullptr &&
+                                      std::getenv("GFPS_DISABLE_FAST_NTT") == nullptr;
+        const bool allow_fold = fast_ntt_allowed && (std::getenv("GFPS_DISABLE_SUPERBASE") == nullptr);
+        const bool allow_2prime = fast_ntt_allowed && (std::getenv("GFPS_DISABLE_2PRIME") == nullptr);
+        const SuperBasePlan plan = select_superbase_plan(base, n, allow_fold, allow_2prime);
+        _base = plan.int_base;
+        _m = plan.int_m;
+        _fold_k = plan.fold_k;
+        _log_len = plan.int_n + 1;
+        _len = _m * 2;
+        _mod_count = plan.mod_count;
+        _carry_block_size = checked_carry_block_size(carry_block_size, _m);
+        _num_carry_blocks = (_m + _carry_block_size - 1) / _carry_block_size;
+        _twiddle_offsets = make_twiddle_offsets(_log_len);
+        _inv_base = 1.0 / static_cast<double>(_base);
         _square_log_len = _log_len - (_negacyclic ? 1 : 0);
         _square_len = 1 << _square_log_len;
         _fused_tile = _shared_low && _square_log_len >= 10 &&
                       std::getenv("GFPS_DISABLE_FUSED_TILE") == nullptr;
-        _batch_bits = algorithm.reference_mode ? 0 : algorithm.batch_bits;
+        _batch_bits = algorithm.reference_mode
+            ? 0
+            : (algorithm.batch_bits_explicit ? algorithm.batch_bits : (_base >= 1000ull ? 2048 : 512));
         _fast_carry_passes = read_env_int("GFPS_CARRY_PASSES",
                                         _base < 1000000000000ull ? 4 : 3, 3, 8);
         if (gpu_duty_percent() != 100) _batch_bits = 0;
         _force_replay = algorithm.force_replay;
         _fused_carry = std::getenv("GFPS_DISABLE_FUSED_CARRY") == nullptr;
+        if (_fold_k > 1 || _mod_count == 2) {
+            std::cout << "superbase-plan: ext_b=" << _ext_base << ", ext_n=" << _ext_n
+                      << ", fold_k=" << _fold_k << ", int_b=" << _base
+                      << ", int_n=" << plan.int_n << ", rns_primes=" << _mod_count << "\n";
+        }
         std::cout << "resident-algorithm: ntt=" << (_negacyclic ? "negacyclic" : "padded")
                   << ", ntt_length=" << _square_len
                   << ", dif=" << (_dif ? "yes" : "no")
@@ -2809,7 +3182,7 @@ public:
             if (_graphs_enabled) {
                 capture_square_graphs();
                 std::cout << "cuda-graphs: enabled, rns_primes="
-                          << _mod_count << ", variants=2\n";
+                          << _mod_count << ", variants=" << (_have_graphs4 ? "2+16(4bit)" : "2") << "\n";
             } else {
                 std::cout << "cuda-graphs: disabled, rns_primes="
                           << _mod_count << "\n";
@@ -2829,11 +3202,17 @@ public:
 
     void set_coeffs(const std::vector<int64_t>& a) {
         finish_pending();
-        if (static_cast<int>(a.size()) != _m) throw std::runtime_error("bad coefficient vector size");
+        if (static_cast<int>(a.size()) != _ext_m) throw std::runtime_error("bad coefficient vector size");
+        std::vector<int64_t> packed;
+        const std::vector<int64_t>* src_vec = &a;
+        if (_fold_k > 1) {
+            packed = pack_to_superbase(a, _ext_base, _fold_k, _base);
+            src_vec = &packed;
+        }
         int64_t* d_src = nullptr;
         cuda_check(cudaMalloc(&d_src, sizeof(int64_t) * _m), "resident malloc src");
         try {
-            cuda_check(cudaMemcpy(d_src, a.data(), sizeof(int64_t) * _m, cudaMemcpyHostToDevice), "resident copy input");
+            cuda_check(cudaMemcpy(d_src, src_vec->data(), sizeof(int64_t) * _m, cudaMemcpyHostToDevice), "resident copy input");
             const int threads = 256;
             const int blocks = (_len + threads - 1) / threads;
             for (int i = 0; i < _mod_count; ++i) {
@@ -2849,9 +3228,25 @@ public:
     }
 
     [[maybe_unused]] void set_one() {
+        finish_pending();
         std::vector<int64_t> one(_m, 0);
         one[0] = 1;
-        set_coeffs(one);
+        int64_t* d_src = nullptr;
+        cuda_check(cudaMalloc(&d_src, sizeof(int64_t) * _m), "resident malloc one");
+        try {
+            cuda_check(cudaMemcpy(d_src, one.data(), sizeof(int64_t) * _m, cudaMemcpyHostToDevice), "resident copy one");
+            const int threads = 256;
+            const int blocks = (_len + threads - 1) / threads;
+            for (int i = 0; i < _mod_count; ++i) {
+                load_mod_kernel<<<blocks, threads>>>(_d_r[i], d_src, _m, _len, kMods[i].p);
+                cuda_check(cudaGetLastError(), "resident load_one launch");
+            }
+            cuda_check(cudaDeviceSynchronize(), "resident load_one synchronize");
+            cudaFree(d_src);
+        } catch (...) {
+            cudaFree(d_src);
+            throw;
+        }
     }
 
     [[maybe_unused]] void square_dup(bool dup) {
@@ -2865,16 +3260,27 @@ public:
                         "batch snapshot RNS");
                 cuda_check(cudaMemsetAsync(_d_batch_failed, 0, sizeof(int), _stream),
                            "batch reset sticky flag");
+                _pending_pat4 = 0u;
+                _pending_cnt4 = 0;
             }
-            if (_graphs_enabled) {
+            _pending_dups.push_back(dup ? 1 : 0);
+            if (_graphs_enabled && _have_graphs4) {
+                _pending_pat4 = (_pending_pat4 << 1) | (dup ? 1u : 0u);
+                if (++_pending_cnt4 == 4) {
+                    cuda_check(cudaGraphLaunch(_square_graph4_exec[_pending_pat4], _stream),
+                               "batch launch 4-bit square graph");
+                    _pending_pat4 = 0u;
+                    _pending_cnt4 = 0;
+                }
+            } else if (_graphs_enabled) {
                 cuda_check(cudaGraphLaunch(_square_graph_exec[dup ? 1 : 0], _stream),
                            "batch launch complete square graph");
             } else {
-                if (_mod_count == 3) launch_square3_prefix(dup ? 2u : 1u, true);
+                if (_mod_count == 2) launch_square2_prefix(dup ? 2u : 1u, true);
+                else if (_mod_count == 3) launch_square3_prefix(dup ? 2u : 1u, true);
                 else launch_square4_prefix(dup ? 2u : 1u, true);
                 if (!_fused_carry) launch_speculative_tail();
             }
-            _pending_dups.push_back(dup ? 1 : 0);
             if (static_cast<int>(_pending_dups.size()) >= _batch_bits) finish_pending();
             return;
         }
@@ -2883,8 +3289,21 @@ public:
         std::chrono::steady_clock::time_point t_norm0;
         int carry_iterations = 0;
         if (_timing_enabled) t_transform0 = std::chrono::steady_clock::now();
-        if (_mod_count == 3) {
-            const uint32_t scale = dup ? 2u : 1u;
+        const uint32_t scale = dup ? 2u : 1u;
+        if (_mod_count == 2) {
+            if (_graphs_enabled) {
+                cuda_check(cudaGraphLaunch(_square_graph_exec[dup ? 1 : 0], _stream),
+                           "resident launch square graph");
+            } else {
+                launch_square2_prefix(scale);
+            }
+            if (_timing_enabled) t_norm0 = std::chrono::steady_clock::now();
+            carry_iterations = normalize2_relaxed(
+                _d_r[0], _d_r[1], _m, _base, _inv_base,
+                scale, _d_coeff, _d_digits, nullptr, _d_carry_in,
+                _d_carry_out, _num_carry_blocks, _carry_block_size,
+                _d_changed, "resident square", true, _stream, _h_changed);
+        } else if (_mod_count == 3) {
             if (_graphs_enabled) {
                 cuda_check(cudaGraphLaunch(_square_graph_exec[dup ? 1 : 0], _stream),
                            "resident launch square graph");
@@ -2898,7 +3317,6 @@ public:
                 _d_carry_out, _num_carry_blocks, _carry_block_size,
                 _d_changed, "resident square", true, _stream, _h_changed);
         } else if (_mod_count == 4) {
-            const uint32_t scale = dup ? 2u : 1u;
             if (_graphs_enabled) {
                 cuda_check(cudaGraphLaunch(_square_graph_exec[dup ? 1 : 0], _stream),
                            "resident launch square graph");
@@ -2959,6 +3377,7 @@ public:
         if (count_stats) record_carry_iterations(iterations);
         std::vector<int64_t> out(_m);
         cuda_check(cudaMemcpy(out.data(), _d_out, sizeof(int64_t) * _m, cudaMemcpyDeviceToHost), "resident copy digits");
+        if (_fold_k > 1) return unpack_from_superbase(out, _ext_base, _fold_k);
         return out;
     }
 
@@ -3001,6 +3420,14 @@ public:
 
     void finish_pending() {
         if (_pending_dups.empty()) return;
+        if (_pending_cnt4 > 0) {
+            for (int b = _pending_cnt4 - 1; b >= 0; --b) {
+                const int d = static_cast<int>((_pending_pat4 >> b) & 1u);
+                cuda_check(cudaGraphLaunch(_square_graph_exec[d], _stream), "batch flush tail bit");
+            }
+            _pending_pat4 = 0u;
+            _pending_cnt4 = 0;
+        }
         cuda_check(cudaMemcpyAsync(_h_changed, _d_batch_failed, sizeof(int),
                                    cudaMemcpyDeviceToHost, _stream), "batch read sticky flag");
         cuda_check(cudaStreamSynchronize(_stream), "batch completion barrier");
@@ -3017,9 +3444,15 @@ public:
             }
             for (unsigned char bit : _pending_dups) {
                 const uint32_t scale = bit ? 2u : 1u;
-                if (_mod_count == 3) launch_square3_prefix(scale);
+                if (_mod_count == 2) launch_square2_prefix(scale);
+                else if (_mod_count == 3) launch_square3_prefix(scale);
                 else launch_square4_prefix(scale);
-                int iterations = _mod_count == 3
+                int iterations = (_mod_count == 2)
+                    ? normalize2_relaxed(_d_r[0], _d_r[1], _m, _base,
+                        _inv_base, scale, _d_coeff, _d_digits, nullptr, _d_carry_in,
+                        _d_carry_out, _num_carry_blocks, _carry_block_size,
+                        _d_changed, "batch replay", true, _stream, _h_changed)
+                    : (_mod_count == 3)
                     ? normalize3_relaxed(_d_r[0], _d_r[1], _d_r[2], _m, _base,
                         _inv_base, scale, _d_coeff, _d_digits, nullptr, _d_carry_in,
                         _d_carry_out, _num_carry_blocks, _carry_block_size,
@@ -3051,6 +3484,17 @@ public:
 private:
     void release_resources_noexcept() noexcept {
         if (_stream != nullptr) cudaStreamSynchronize(_stream);
+        for (int p = 0; p < 16; ++p) {
+            if (_square_graph4_exec[p] != nullptr) {
+                cudaGraphExecDestroy(_square_graph4_exec[p]);
+                _square_graph4_exec[p] = nullptr;
+            }
+            if (_square_graph4[p] != nullptr) {
+                cudaGraphDestroy(_square_graph4[p]);
+                _square_graph4[p] = nullptr;
+            }
+        }
+        _have_graphs4 = false;
         for (int i = 0; i < 2; ++i) {
             if (_square_graph_exec[i] != nullptr) {
                 cudaGraphExecDestroy(_square_graph_exec[i]);
@@ -3103,6 +3547,13 @@ private:
             cudaStreamDestroy(_stream);
             _stream = nullptr;
         }
+    }
+
+    void launch_square2_prefix(uint32_t scale, bool speculative = false) {
+        _fast_ntt.launch_negacyclic_square(_d_r[0], _d_r[1], nullptr, nullptr, _stream);
+        if (speculative && _fused_carry) { launch_fused_carry(scale); return; }
+        launch_normalize2_relaxed_prefix(_d_r[0], _d_r[1], _m, _base, _inv_base, scale,
+            _d_coeff, _d_digits, _d_carry_in, _d_carry_out, _d_changed, _stream);
     }
 
     void launch_square3_prefix(uint32_t scale, bool speculative = false) {
@@ -3243,22 +3694,39 @@ private:
 
     void capture_square_graphs() {
         cuda_check(cudaDeviceSynchronize(), "resident before graph capture");
+        auto emit_step = [&](int dup) {
+            const uint32_t scale = dup ? 2u : 1u;
+            if (_mod_count == 2) launch_square2_prefix(scale, _batch_bits > 0);
+            else if (_mod_count == 3) launch_square3_prefix(scale, _batch_bits > 0);
+            else launch_square4_prefix(scale, _batch_bits > 0);
+            if (_batch_bits > 0 && !_fused_carry) launch_speculative_tail();
+        };
         for (int dup = 0; dup < 2; ++dup) {
             cuda_check(cudaStreamBeginCapture(
                            _stream, cudaStreamCaptureModeThreadLocal),
                        "resident begin square graph capture");
-            if (_mod_count == 3) {
-                launch_square3_prefix(dup ? 2u : 1u, _batch_bits > 0);
-            } else {
-                launch_square4_prefix(dup ? 2u : 1u, _batch_bits > 0);
-            }
-            if (_batch_bits > 0 && !_fused_carry) launch_speculative_tail();
+            emit_step(dup);
             cuda_check(cudaStreamEndCapture(_stream, &_square_graph[dup]),
                        "resident end square graph capture");
             cuda_check(cudaGraphInstantiate(
                            &_square_graph_exec[dup], _square_graph[dup],
                            nullptr, nullptr, 0),
                        "resident instantiate square graph");
+        }
+        if (_batch_bits >= 4) {
+            for (int pat = 0; pat < 16; ++pat) {
+                cuda_check(cudaStreamBeginCapture(
+                               _stream, cudaStreamCaptureModeThreadLocal),
+                           "resident begin 4-bit graph capture");
+                for (int b = 3; b >= 0; --b) emit_step((pat >> b) & 1);
+                cuda_check(cudaStreamEndCapture(_stream, &_square_graph4[pat]),
+                           "resident end 4-bit graph capture");
+                cuda_check(cudaGraphInstantiate(
+                               &_square_graph4_exec[pat], _square_graph4[pat],
+                               nullptr, nullptr, 0),
+                           "resident instantiate 4-bit graph");
+            }
+            _have_graphs4 = true;
         }
     }
 
@@ -3267,16 +3735,30 @@ private:
         if (_use_block_carry) {
             const int patch_blocks = (blocks + 255) / 256;
             const int patch_threads = std::min(blocks, 256);
-            if (_mod_count == 3) {
-                crt_block_carry_export_kernel<3><<<blocks, 256, 0, _stream>>>(
-                    _d_r[0], _d_r[1], _d_r[2], nullptr, _m, _base, _inv_base, scale, _d_block_heads);
+            const bool dup = (scale != 1u);
+            if (_mod_count == 2) {
+                if (dup) crt_block_carry_export_kernel<2, true><<<blocks, 256, 0, _stream>>>(
+                    _d_r[0], _d_r[1], nullptr, nullptr, _m, _base, _inv_base, _d_block_heads);
+                else crt_block_carry_export_kernel<2, false><<<blocks, 256, 0, _stream>>>(
+                    _d_r[0], _d_r[1], nullptr, nullptr, _m, _base, _inv_base, _d_block_heads);
+                cuda_check(cudaGetLastError(), "block carry CRT2");
+                patch_block_heads_kernel<2><<<patch_blocks, patch_threads, 0, _stream>>>(
+                    _d_block_heads, blocks, _base, _d_batch_failed, _d_r[0], _d_r[1], nullptr, nullptr);
+                cuda_check(cudaGetLastError(), "block carry head patch2");
+            } else if (_mod_count == 3) {
+                if (dup) crt_block_carry_export_kernel<3, true><<<blocks, 256, 0, _stream>>>(
+                    _d_r[0], _d_r[1], _d_r[2], nullptr, _m, _base, _inv_base, _d_block_heads);
+                else crt_block_carry_export_kernel<3, false><<<blocks, 256, 0, _stream>>>(
+                    _d_r[0], _d_r[1], _d_r[2], nullptr, _m, _base, _inv_base, _d_block_heads);
                 cuda_check(cudaGetLastError(), "block carry CRT3");
                 patch_block_heads_kernel<3><<<patch_blocks, patch_threads, 0, _stream>>>(
                     _d_block_heads, blocks, _base, _d_batch_failed, _d_r[0], _d_r[1], _d_r[2], nullptr);
                 cuda_check(cudaGetLastError(), "block carry head patch3");
             } else {
-                crt_block_carry_export_kernel<4><<<blocks, 256, 0, _stream>>>(
-                    _d_r[0], _d_r[1], _d_r[2], _d_r[3], _m, _base, _inv_base, scale, _d_block_heads);
+                if (dup) crt_block_carry_export_kernel<4, true><<<blocks, 256, 0, _stream>>>(
+                    _d_r[0], _d_r[1], _d_r[2], _d_r[3], _m, _base, _inv_base, _d_block_heads);
+                else crt_block_carry_export_kernel<4, false><<<blocks, 256, 0, _stream>>>(
+                    _d_r[0], _d_r[1], _d_r[2], _d_r[3], _m, _base, _inv_base, _d_block_heads);
                 cuda_check(cudaGetLastError(), "block carry CRT4");
                 patch_block_heads_kernel<4><<<patch_blocks, patch_threads, 0, _stream>>>(
                     _d_block_heads, blocks, _base, _d_batch_failed, _d_r[0], _d_r[1], _d_r[2], _d_r[3]);
@@ -3284,7 +3766,11 @@ private:
             }
             return;
         }
-        if (_mod_count == 3) {
+        if (_mod_count == 2) {
+            crt2_fold_carry_kernel<<<blocks,256,0,_stream>>>(
+                _d_r[0],_d_r[1],_m,_base,_inv_base,scale,
+                _d_coeff,_d_digits,_d_carry_out);
+        } else if (_mod_count == 3) {
             crt3_fold_carry_kernel<<<blocks,256,0,_stream>>>(
                 _d_r[0],_d_r[1],_d_r[2],_m,_base,_inv_base,scale,
                 _d_coeff,_d_digits,_d_carry_out);
@@ -3336,7 +3822,10 @@ private:
                 cuda_check(cudaGetLastError(), "batch extra carry convergence");
             }
         }
-        if (_mod_count == 3)
+        if (_mod_count == 2)
+            digits_to_rns2_kernel<<<blocks, threads, 0, _stream>>>(
+                _d_r[0], _d_r[1], _d_digits, _m, nullptr);
+        else if (_mod_count == 3)
             digits_to_rns3_kernel<<<blocks, threads, 0, _stream>>>(
                 _d_r[0], _d_r[1], _d_r[2], _d_digits, _m, nullptr);
         else
@@ -3346,6 +3835,12 @@ private:
     }
 
     int normalize_current_mods(uint32_t scale, int64_t* out, const char* tag) {
+        if (_mod_count == 2) {
+            return normalize2_relaxed(_d_r[0], _d_r[1],
+                                      _m, _base, _inv_base, scale, _d_coeff, _d_digits, out,
+                                      _d_carry_in, _d_carry_out, _num_carry_blocks, _carry_block_size,
+                                      _d_changed, tag, false, _stream, _h_changed);
+        }
         if (_mod_count == 3) {
             return normalize3_relaxed(_d_r[0], _d_r[1], _d_r[2],
                                       _m, _base, _inv_base, scale, _d_coeff, _d_digits, out,
@@ -3363,12 +3858,16 @@ private:
         ++_normalize_calls;
     }
 
-    uint64_t _base;
+    uint64_t _ext_base = 0;
+    int _ext_n = 0;
+    int _ext_m = 0;
+    int _fold_k = 1;
+    uint64_t _base = 0;
     double _inv_base = 0.0;
-    int _m;
-    int _log_len;
-    int _len;
-    int _mod_count;
+    int _m = 0;
+    int _log_len = 0;
+    int _len = 0;
+    int _mod_count = 3;
     bool _negacyclic = false;
     bool _dif = false;
     bool _shared_low = false;
@@ -3413,6 +3912,11 @@ private:
     bool _graphs_enabled = false;
     cudaGraph_t _square_graph[2] = {};
     cudaGraphExec_t _square_graph_exec[2] = {};
+    cudaGraph_t _square_graph4[16] = {};
+    cudaGraphExec_t _square_graph4_exec[16] = {};
+    bool _have_graphs4 = false;
+    uint32_t _pending_pat4 = 0u;
+    int _pending_cnt4 = 0;
     uint64_t _carry_iterations = 0;
     uint64_t _normalize_calls = 0;
     GpuDutyBudget _duty_budget;
@@ -3764,7 +4268,26 @@ void run_selftest() {
         }
     }
     run_special_residue_atomicity_selftest();
-    std::cout << "selftest ok: CUDA NTT square, even-base canonical residues, and special fallback\n";
+    // Verify lossless super-base pack/unpack roundtrip (including even-base special residue!)
+    {
+        for (uint64_t b : {6ull, 10ull, 12ull}) {
+            const int ext_m = 64, fold_k = 4;
+            const uint64_t sb = b * b * b * b;
+            std::vector<int64_t> orig(ext_m);
+            const int64_t half = static_cast<int64_t>(b / 2);
+            std::uniform_int_distribution<int64_t> ddist(1 - half, half);
+            for (int i = 0; i < ext_m; ++i) orig[i] = ddist(rng);
+            auto packed = pack_to_superbase(orig, b, fold_k, sb);
+            auto unpacked = unpack_from_superbase(packed, b, fold_k);
+            if (unpacked != orig) throw std::runtime_error("superbase pack/unpack roundtrip mismatch");
+            // Special even-base residue check
+            std::vector<int64_t> spec(ext_m, 1 - half);
+            spec[0] = -half;
+            auto spec_u = unpack_from_superbase(pack_to_superbase(spec, b, fold_k, sb), b, fold_k);
+            if (spec_u != spec) throw std::runtime_error("superbase special-residue roundtrip mismatch");
+        }
+    }
+    std::cout << "selftest ok: CUDA NTT square, even-base canonical residues, superbase roundtrip, and special fallback\n";
 }
 
 void run_square(uint64_t base, int n) {
@@ -3912,14 +4435,114 @@ boost::multiprecision::cpp_int coeffs_to_cpp_int(const std::vector<int64_t>& a, 
     return x;
 }
 
+boost::multiprecision::cpp_int gfps_fast_mul_cpu(const boost::multiprecision::cpp_int& a,
+                                                 const boost::multiprecision::cpp_int& b) {
+    using boost::multiprecision::cpp_int;
+    if (a == 0 || b == 0) return 0;
+    const unsigned ba = static_cast<unsigned>(boost::multiprecision::msb(a < 0 ? cpp_int(-a) : a)) + 1u;
+    const unsigned bb = static_cast<unsigned>(boost::multiprecision::msb(b < 0 ? cpp_int(-b) : b)) + 1u;
+    if (ba < 4096u || bb < 4096u) return a * b;
+    const bool neg = (a < 0) ^ (b < 0);
+    const bool sq = (&a == &b);
+    std::vector<uint16_t> la, lb;
+    export_bits(a < 0 ? cpp_int(-a) : a, std::back_inserter(la), 15, false);
+    if (!sq) export_bits(b < 0 ? cpp_int(-b) : b, std::back_inserter(lb), 15, false);
+    const size_t na = la.size(), nb = sq ? na : lb.size();
+    // 15-bit limbs with P0=943718401 (225*2^22+1), P1=998244353 (119*2^23+1): BOTH divisible by 2^22!
+    // P0*P1 = 9.4206e17 supports min(na, nb) <= 850,000 limbs (~25.5M bits = 7.6M digits) up to L = 2^22!
+    constexpr uint32_t P0 = 943718401u, G0 = 7u, P1 = 998244353u, G1 = 3u, INV_P0_P1 = 844668317u;
+    if (std::min(na, nb) > 850000) return a * b;
+    size_t L = 1;
+    while (L < na + nb) L <<= 1;
+    if (L > (size_t(1) << 22) || ((P0 - 1ull) % L) != 0 || ((P1 - 1ull) % L) != 0) return a * b;
+    auto ntt = [](std::vector<uint32_t>& v, bool inv, uint32_t p, uint32_t g) {
+        const size_t n = v.size();
+        for (size_t i = 1, j = 0; i < n; ++i) {
+            size_t bit = n >> 1;
+            for (; j & bit; bit >>= 1) j ^= bit;
+            j ^= bit;
+            if (i < j) std::swap(v[i], v[j]);
+        }
+        std::vector<uint32_t> ws;
+        for (size_t len = 2; len <= n; len <<= 1) {
+            uint32_t wl = pow_mod_host(g, (p - 1ull) / len, p);
+            if (inv) wl = pow_mod_host(wl, p - 2ull, p);
+            const size_t half = len >> 1;
+            ws.resize(half);
+            uint64_t cur = 1;
+            for (size_t j = 0; j < half; ++j) { ws[j] = static_cast<uint32_t>(cur); cur = (cur * wl) % p; }
+            for (size_t i = 0; i < n; i += len) {
+                for (size_t j = 0; j < half; ++j) {
+                    const uint32_t u = v[i + j];
+                    const uint32_t w = static_cast<uint32_t>((static_cast<uint64_t>(v[i + j + half]) * ws[j]) % p);
+                    uint32_t s = u + w; if (s >= p) s -= p;
+                    const uint32_t d = (u >= w) ? (u - w) : (u + p - w);
+                    v[i + j] = s;
+                    v[i + j + half] = d;
+                }
+            }
+        }
+        if (inv) {
+            const uint32_t inv_n = pow_mod_host(static_cast<uint32_t>(n), p - 2ull, p);
+            for (auto& x : v) x = static_cast<uint32_t>((static_cast<uint64_t>(x) * inv_n) % p);
+        }
+    };
+    std::vector<uint32_t> a0(L, 0), a1(L, 0);
+    for (size_t i = 0; i < na; ++i) a0[i] = a1[i] = la[i];
+    ntt(a0, false, P0, G0);
+    ntt(a1, false, P1, G1);
+    if (sq) {
+        for (size_t i = 0; i < L; ++i) {
+            a0[i] = static_cast<uint32_t>((static_cast<uint64_t>(a0[i]) * a0[i]) % P0);
+            a1[i] = static_cast<uint32_t>((static_cast<uint64_t>(a1[i]) * a1[i]) % P1);
+        }
+    } else {
+        std::vector<uint32_t> b0(L, 0), b1(L, 0);
+        for (size_t i = 0; i < nb; ++i) b0[i] = b1[i] = lb[i];
+        ntt(b0, false, P0, G0);
+        ntt(b1, false, P1, G1);
+        for (size_t i = 0; i < L; ++i) {
+            a0[i] = static_cast<uint32_t>((static_cast<uint64_t>(a0[i]) * b0[i]) % P0);
+            a1[i] = static_cast<uint32_t>((static_cast<uint64_t>(a1[i]) * b1[i]) % P1);
+        }
+    }
+    ntt(a0, true, P0, G0);
+    ntt(a1, true, P1, G1);
+    const size_t out_n = na + nb;
+    std::vector<uint16_t> out(out_n + 6, 0);
+    uint64_t carry = 0;
+    for (size_t i = 0; i < out_n; ++i) {
+        const uint32_t x0 = a0[i], x1 = a1[i];
+        const uint32_t diff = (x1 >= x0) ? (x1 - x0) : (x1 + P1 - x0);
+        const uint32_t t = static_cast<uint32_t>((static_cast<uint64_t>(diff) * INV_P0_P1) % P1);
+        const uint64_t c = static_cast<uint64_t>(x0) + static_cast<uint64_t>(P0) * t;
+        const uint64_t lo = (c & 0x7FFFull) + (carry & 0x7FFFull);
+        out[i] = static_cast<uint16_t>(lo & 0x7FFFull);
+        carry = (c >> 15) + (carry >> 15) + (lo >> 15);
+    }
+    size_t pos = out_n;
+    while (carry) { out[pos++] = static_cast<uint16_t>(carry & 0x7FFFull); carry >>= 15; }
+    while (pos > 1 && out[pos - 1] == 0) --pos;
+    cpp_int r = 0;
+    import_bits(r, out.begin(), out.begin() + static_cast<std::ptrdiff_t>(pos), 15, false);
+    return neg ? -r : r;
+}
+
 boost::multiprecision::cpp_int pow_cpp(uint64_t base, uint64_t exp) {
     using boost::multiprecision::cpp_int;
+    if (exp == 0) return 1;
+    if (base > 0 && (base & (base - 1)) == 0) {
+        unsigned shift = 0;
+        uint64_t t = base;
+        while ((t >>= 1) != 0) ++shift;
+        return cpp_int(1) << (static_cast<size_t>(shift) * static_cast<size_t>(exp));
+    }
     cpp_int r = 1;
     cpp_int x = base;
     while (exp != 0) {
-        if ((exp & 1) != 0) r *= x;
-        x *= x;
+        if ((exp & 1) != 0) r = (r == 1) ? x : gfps_fast_mul_cpu(r, x);
         exp >>= 1;
+        if (exp != 0) x = gfps_fast_mul_cpu(x, x);
     }
     return r;
 }
@@ -4180,8 +4803,17 @@ void write_checkpoint_file(const std::string& path, uint64_t base, int n, uint64
             " (Windows error " + std::to_string(static_cast<unsigned long>(error)) + ")");
     }
 #else
+    {
+        const int fd = ::open(tmp_path.c_str(), O_RDONLY);
+        if (fd >= 0) { ::fsync(fd); ::close(fd); }
+    }
     if (std::rename(tmp_path.c_str(), path.c_str()) != 0) {
         throw std::runtime_error("cannot move checkpoint temp file into place: " + path);
+    }
+    {
+        const auto parent = std::filesystem::path(path).parent_path();
+        const int dfd = ::open(parent.empty() ? "." : parent.c_str(), O_RDONLY | O_DIRECTORY);
+        if (dfd >= 0) { ::fsync(dfd); ::close(dfd); }
     }
 #endif
 }
@@ -4711,7 +5343,7 @@ void display_banner() {
     printf("%s\n","           `Y8bood8P'   Y8P o888o        Y8P o888o        Y8P 8''88888P'  Y8P           ");
     printf("%s\n","════════════════════════════════════════════════════════════════════════════════════════");
     printf("%s\n","                            Generalized-Fermat-Primes-Seeker                            ");
-    printf("%s\n","                           Version 4.8 CUDA by A.P. Dec 2026                            ");
+    printf("%s\n","                           Version 4.9 CUDA by A.P. Dec 2026                            ");
 }
 
 void usage(const char* argv0) {
@@ -4765,7 +5397,7 @@ int main(int argc, char** argv) {
         argc = static_cast<int>(filtered_argv.size());
         argv = filtered_argv.data();
         print_gpu_throttle_config();
-        if(argc==2 && std::string(argv[1])=="--version") {std::cout<<"GFPS 4.8\n";return 0;}
+        if(argc==2 && std::string(argv[1])=="--version") {std::cout<<"GFPS 4.9\n";return 0;}
         if(argc==2 && (std::string(argv[1])=="--help" || std::string(argv[1])=="-h")) {usage(argv[0]);return 0;}
         if (argc == 2 && std::string(argv[1]) == "--selftest") {
             run_selftest();

@@ -2620,7 +2620,6 @@ static bool run_gprps_fast_driver(uint64_t k, uint64_t b, uint64_t n, int c, int
                                   bool multiply_mode, bool check_mode, uint64_t check_witness) {
     if (std::getenv("GPRPS_FORCE_LEGACY") != nullptr) return false;
     const CheckpointOptions& ck_cfg = checkpoint_options();
-    if (check_mode && (ck_cfg.configured || ck_cfg.resume || !ck_cfg.path.empty())) return false; // keep legacy ckpt 100% intact
     if (check_mode && check_witness >= (1ull << 30)) return false;
 
     uint64_t eff_b = b, eff_n = n;
@@ -2827,41 +2826,121 @@ static bool run_gprps_fast_driver(uint64_t k, uint64_t b, uint64_t n, int c, int
             else launch_sqw_raw();
         };
 
-        eng.upload_mont_one(stream);
-        const auto wall_started = std::chrono::steady_clock::now();
-        uint64_t total_bits = 0, sq_cnt = 0, mul_cnt = 0;
+        uint32_t ck_log_len = 1;
+        while ((uint64_t(1) << ck_log_len) < 2 * static_cast<uint64_t>(plan.active)) ++ck_log_len;
+        const bool ckpt_enabled = !ck_cfg.path.empty();
+        const uint64_t ckpt_every = ck_cfg.every_bits ? ck_cfg.every_bits : 100000ull;
+
+        cpp_int exp_n = 0;
+        uint64_t total_bits = 0;
+        int top_k = 63;
         if (use_b2_smooth) {
-            int top_k = 63; while (top_k > 0 && ((k >> top_k) & 1ull) == 0) --top_k;
-            for (int bit = top_k; bit >= 0; --bit) {
+            while (top_k > 0 && ((k >> top_k) & 1ull) == 0) --top_k;
+            total_bits = eff_n + static_cast<uint64_t>(top_k) + 1;
+        } else {
+            exp_n = cpp_int(k) * gprps_fast::fast_pow_u64(b, n) + c - 1;
+            total_bits = boost::multiprecision::msb(exp_n) + 1;
+        }
+
+        uint64_t done = 0, sq_cnt = 0, mul_cnt = 0;
+        if (ck_cfg.resume) {
+            GprpsCheckpoint loaded = read_gprps_checkpoint(ck_cfg.path);
+            if (loaded.k != k || loaded.b != b || loaded.n != n || loaded.c != c || loaded.witness != check_witness) {
+                destroy_g();
+                throw std::runtime_error("checkpoint metadata does not match candidate/witness");
+            }
+            // If checkpoint was created by legacy engine (different radix/divisor/active/total_bits), fall back cleanly!
+            if (loaded.group_size != static_cast<uint32_t>(plan.g) ||
+                loaded.radix != plan.radix ||
+                loaded.divisor != plan.D ||
+                loaded.window_bits != 1u ||
+                loaded.total_bits != total_bits ||
+                loaded.digits.size() != static_cast<size_t>(plan.active)) {
+                destroy_g();
+                return false;
+            }
+            fast_redc::ck(cudaMemcpyAsync(eng.digits_u32, loaded.digits.data(),
+                                          static_cast<size_t>(plan.active) * 4,
+                                          cudaMemcpyHostToDevice, stream), "ck upload");
+            fast_redc::ck(cudaStreamSynchronize(stream), "ck upsync");
+            done = loaded.processed_bits;
+            sq_cnt = done;
+            mul_cnt = loaded.multiply_count;
+            std::cout << "checkpoint: resumed (fast-general) path=" << ck_cfg.path
+                      << ", processed_bits=" << done << "/" << total_bits
+                      << ", multiplies=" << mul_cnt << "\n";
+        } else {
+            eng.upload_mont_one(stream);
+            if (ckpt_enabled) {
+                std::cout << "checkpoint: fresh (fast-general) path=" << ck_cfg.path
+                          << ", every_bits=" << ckpt_every << "\n";
+            }
+        }
+
+        auto save_fast_ckpt = [&](uint64_t cur_done, uint64_t cur_mul) {
+            if (!ckpt_enabled) return;
+            fast_redc::ck(cudaStreamSynchronize(stream), "ck sync");
+            GprpsCheckpoint ck;
+            ck.k = k; ck.b = b; ck.n = n; ck.witness = check_witness; ck.c = c;
+            ck.group_size = static_cast<uint32_t>(plan.g);
+            ck.log_len = ck_log_len;
+            ck.window_bits = 1u;
+            ck.radix = plan.radix;
+            ck.divisor = plan.D;
+            ck.total_bits = total_bits;
+            ck.processed_bits = cur_done;
+            ck.multiply_count = cur_mul;
+            ck.digits.resize(plan.active);
+            fast_redc::ck(cudaMemcpy(ck.digits.data(), eng.digits_u32,
+                                     static_cast<size_t>(plan.active) * 4,
+                                     cudaMemcpyDeviceToHost), "ck dl");
+            write_gprps_checkpoint(ck_cfg.path, ck);
+        };
+
+        const auto wall_started = std::chrono::steady_clock::now();
+        uint64_t next_ckpt = done + ckpt_every;
+        if (use_b2_smooth) {
+            const uint64_t k_bits = static_cast<uint64_t>(top_k) + 1;
+            while (done < k_bits) {
+                int bit = top_k - static_cast<int>(done);
                 if ((k >> bit) & 1ull) { do_sqw(); ++mul_cnt; }
                 else do_sqs(1);
-                ++sq_cnt;
+                ++sq_cnt; ++done;
             }
             const uint64_t report_step = std::max<uint64_t>(1, eff_n / 20);
-            uint64_t done = 0;
-            total_bits = eff_n + static_cast<uint64_t>(top_k) + 1;
-            while (done < eff_n) {
-                if (g_check_stop_requested != 0) throw GprpsInterrupted("interrupted");
-                const uint64_t step = std::min<uint64_t>(report_step, eff_n - done);
+            while (done < total_bits) {
+                if (g_check_stop_requested != 0) {
+                    save_fast_ckpt(done, mul_cnt);
+                    throw GprpsInterrupted("interrupted at checkpoint");
+                }
+                uint64_t step = std::min<uint64_t>(report_step, total_bits - done);
+                if (ckpt_enabled && done + step > next_ckpt) step = std::max<uint64_t>(1, next_ckpt - done);
                 do_sqs(step);
                 done += step; sq_cnt += step;
                 fast_redc::ck(cudaStreamSynchronize(stream), "psync");
+                if (ckpt_enabled && (done >= next_ckpt || done == total_bits)) {
+                    save_fast_ckpt(done, mul_cnt);
+                    next_ckpt = done + ckpt_every;
+                }
             }
         } else {
             // General base b > 2: exact binary exponentiation on N - 1 = k * b^n + c - 1 with fused scale_w + 4-bit graph batching!
-            cpp_int exp_n = cpp_int(k) * gprps_fast::fast_pow_u64(b, n) + c - 1;
-            total_bits = boost::multiprecision::msb(exp_n) + 1;
-            uint64_t done = 0, last_sync = 0;
+            uint64_t last_sync = done;
             while (done < total_bits) {
-                if (g_check_stop_requested != 0) throw GprpsInterrupted("interrupted");
-                if (have_pat4 && done + 4 <= total_bits) {
+                if (g_check_stop_requested != 0) {
+                    save_fast_ckpt(done, mul_cnt);
+                    throw GprpsInterrupted("interrupted at checkpoint");
+                }
+                uint64_t cap_end = total_bits;
+                if (ckpt_enabled && next_ckpt < cap_end) cap_end = next_ckpt;
+                if (have_pat4 && done + 4 <= cap_end) {
                     unsigned pat = 0;
                     for (int j = 0; j < 4; ++j) {
                         pat = (pat << 1) | (boost::multiprecision::bit_test(exp_n, static_cast<unsigned>(total_bits - 1 - (done + j))) ? 1u : 0u);
                     }
-                    if (pat == 0u && done + 8 <= total_bits) {
+                    if (pat == 0u && done + 8 <= cap_end) {
                         uint64_t run = 4;
-                        while (done + run < total_bits && !boost::multiprecision::bit_test(exp_n, static_cast<unsigned>(total_bits - 1 - (done + run)))) ++run;
+                        while (done + run < cap_end && !boost::multiprecision::bit_test(exp_n, static_cast<unsigned>(total_bits - 1 - (done + run)))) ++run;
                         do_sqs(run); sq_cnt += run; done += run;
                     } else {
                         fast_redc::ck(cudaGraphLaunch(e_pat4[pat], stream), "lp4");
@@ -2875,11 +2954,15 @@ static bool run_gprps_fast_driver(uint64_t k, uint64_t b, uint64_t n, int c, int
                         do_sqw(); ++sq_cnt; ++mul_cnt; ++done;
                     } else {
                         uint64_t run = 1;
-                        while (done + run < total_bits && !boost::multiprecision::bit_test(exp_n, static_cast<unsigned>(total_bits - 1 - (done + run)))) ++run;
+                        while (done + run < cap_end && !boost::multiprecision::bit_test(exp_n, static_cast<unsigned>(total_bits - 1 - (done + run)))) ++run;
                         do_sqs(run); sq_cnt += run; done += run;
                     }
                 }
-                if (done - last_sync >= 16384 || done == total_bits) {
+                if (ckpt_enabled && (done >= next_ckpt || done == total_bits)) {
+                    save_fast_ckpt(done, mul_cnt);
+                    last_sync = done;
+                    next_ckpt = done + ckpt_every;
+                } else if (done - last_sync >= 16384 || done == total_bits) {
                     fast_redc::ck(cudaStreamSynchronize(stream), "gsync");
                     last_sync = done;
                 }
@@ -2957,9 +3040,6 @@ static bool run_gprps_fast_driver(uint64_t k, uint64_t b, uint64_t n, int c, int
 void run_bench_gprps_full(uint64_t k, uint64_t b, uint64_t n, int c, int iterations,
                           bool multiply_mode = false, bool check_mode = false,
                           uint64_t check_witness = 2) {
-    if (run_gprps_fast_driver(k, b, n, c, iterations, multiply_mode, check_mode, check_witness)) return;
-    const auto complete_started = std::chrono::steady_clock::now();
-    const cudaStream_t stream = cudaStreamPerThread;
     if (k == 0 || b < 2) throw std::runtime_error("full path requires k >= 1 and b >= 2");
     if (n == 0) throw std::runtime_error("full path requires positive n");
     if (c != -1 && c != 1) throw std::runtime_error("c must be -1 or +1");
@@ -2977,6 +3057,9 @@ void run_bench_gprps_full(uint64_t k, uint64_t b, uint64_t n, int c, int iterati
     if (check_mode && checkpoint_config.resume && checkpoint_config.path.empty()) {
         throw std::runtime_error("--resume-checkpoint requires --checkpoint");
     }
+    if (run_gprps_fast_driver(k, b, n, c, iterations, multiply_mode, check_mode, check_witness)) return;
+    const auto complete_started = std::chrono::steady_clock::now();
+    const cudaStream_t stream = cudaStreamPerThread;
 #ifndef GPRPS_PREFERRED_RADIX
 #define GPRPS_PREFERRED_RADIX 100000
 #endif

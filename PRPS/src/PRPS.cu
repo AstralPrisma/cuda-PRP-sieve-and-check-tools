@@ -5391,17 +5391,18 @@ bool run_prps_fast_base2(uint64_t k, uint64_t b, uint64_t n, int c, int iteratio
         throw std::runtime_error("--resume-checkpoint requires --checkpoint");
     }
 
-    // Construct N = k * 2^n + c and check_total_bits directly in GMP (O(1) ms even at n=10M!)
-    mpz_t mp_n, mp_exp, mp_x0;
-    mpz_inits(mp_n, mp_exp, mp_x0, nullptr);
-    auto mp_guard = [&]() { mpz_clears(mp_n, mp_exp, mp_x0, nullptr); };
+    // Construct N = k * 2^n + c and check_total_bits directly in GMP (64-bit safe on Windows LLP64!)
+    mpz_t mp_n, mp_exp, mp_x0, mp_k, mp_w;
+    mpz_inits(mp_n, mp_exp, mp_x0, mp_k, mp_w, nullptr);
+    auto mp_guard = [&]() { mpz_clears(mp_n, mp_exp, mp_x0, mp_k, mp_w, nullptr); };
     try {
-        mpz_ui_pow_ui(mp_n, 2ul, static_cast<unsigned long>(n));
-        mpz_mul_ui(mp_n, mp_n, static_cast<unsigned long>(k));
+        mpz_import(mp_k, 1, -1, sizeof(uint64_t), 0, 0, &k);
+        mpz_mul_2exp(mp_n, mp_k, static_cast<mp_bitcnt_t>(n));
         if (c == 1) mpz_add_ui(mp_n, mp_n, 1ul);
         else mpz_sub_ui(mp_n, mp_n, 1ul);
 
-        if (check_mode && mpz_cmp_ui(mp_n, static_cast<unsigned long>(check_witness)) <= 0) {
+        mpz_import(mp_w, 1, -1, sizeof(uint64_t), 0, 0, &check_witness);
+        if (check_mode && mpz_cmp(mp_n, mp_w) <= 0) {
             throw std::runtime_error("Fermat witness must be smaller than the candidate");
         }
         mpz_sub_ui(mp_exp, mp_n, 1ul);
@@ -5738,9 +5739,8 @@ bool run_prps_fast_base2(uint64_t k, uint64_t b, uint64_t n, int c, int iteratio
 
         // ==================== CHECK MODE (--check) ====================
         if (!has_loaded_checkpoint) {
-            // x0 = a^k mod N computed directly in GMP
-            mpz_set_ui(mp_x0, static_cast<unsigned long>(check_witness));
-            mpz_powm_ui(mp_x0, mp_x0, static_cast<unsigned long>(k), mp_n);
+            // x0 = a^k mod N computed directly in GMP (64-bit safe for both witness and k on Windows LLP64!)
+            mpz_powm(mp_x0, mp_w, mp_k, mp_n);
         }
         eng.upload_ordinary_mpz(mp_x0, mp_n, stream);
 
@@ -6396,20 +6396,16 @@ bool run_prps_fast_base2(uint64_t k, uint64_t b, uint64_t n, int c, int iteratio
             if (c == 1) {
                 mpz_set(mp_r, mp_xn);
             } else {
-                const uint64_t sq = check_witness * check_witness;
-                const unsigned long n_mod = mpz_fdiv_ui(mp_n, static_cast<unsigned long>(sq));
-                unsigned long t = 0;
-                for (; t < static_cast<unsigned long>(sq); ++t) {
-                    if ((n_mod * t + 1) % static_cast<unsigned long>(sq) == 0) break;
-                }
-                if (t >= static_cast<unsigned long>(sq)) {
+                // Exact 64-bit-safe O(log w) modular inversion of w^2 mod N via GMP mpz_invert!
+                mpz_t mp_sq; mpz_init(mp_sq);
+                mpz_mul(mp_sq, mp_w, mp_w);
+                if (mpz_invert(mp_inv, mp_sq, mp_n) == 0) {
+                    mpz_clear(mp_sq);
                     mpz_clears(mp_r, mp_inv, mp_low, mp_tmp, mp_xn, nullptr);
                     destroy_pow2_graphs();
                     throw std::runtime_error("witness is not invertible modulo N");
                 }
-                mpz_mul_ui(mp_inv, mp_n, t);
-                mpz_add_ui(mp_inv, mp_inv, 1ul);
-                mpz_divexact_ui(mp_inv, mp_inv, static_cast<unsigned long>(sq));
+                mpz_clear(mp_sq);
                 mpz_mul(mp_r, mp_xn, mp_inv);
                 mpz_mod(mp_r, mp_r, mp_n);
             }
@@ -6493,6 +6489,9 @@ bool run_prps_fast_base2(uint64_t k, uint64_t b, uint64_t n, int c, int iteratio
 void run_bench_gprps_full(uint64_t k, uint64_t b, uint64_t n, int c, int iterations,
                           bool multiply_mode = false, bool check_mode = false,
                           uint64_t check_witness = 2) {
+    if (b != 2) {
+        throw std::runtime_error("PRPS only supports base b=2 (k*2^n +/- 1); use GPRPS for general base b > 2");
+    }
     if (run_prps_fast_base2(k, b, n, c, iterations, multiply_mode, check_mode, check_witness)) {
         return;
     }
@@ -8568,18 +8567,14 @@ void run_bench_gprps_full(uint64_t k, uint64_t b, uint64_t n, int c, int iterati
             if (c == 1) {
                 mpz_set(mp_r, mp_x);
             } else {
-                const uint64_t sq = check_witness * check_witness;
-                const unsigned long n_mod = mpz_fdiv_ui(mp_n, static_cast<unsigned long>(sq));
-                unsigned long t = 0;
-                for (; t < static_cast<unsigned long>(sq); ++t) {
-                    if ((n_mod * t + 1) % static_cast<unsigned long>(sq) == 0) break;
-                }
-                if (t >= static_cast<unsigned long>(sq)) {
+                mpz_t mp_w2, mp_sq; mpz_inits(mp_w2, mp_sq, nullptr);
+                mpz_import(mp_w2, 1, -1, sizeof(uint64_t), 0, 0, &check_witness);
+                mpz_mul(mp_sq, mp_w2, mp_w2);
+                if (mpz_invert(mp_inv, mp_sq, mp_n) == 0) {
+                    mpz_clears(mp_w2, mp_sq, nullptr);
                     throw std::runtime_error("witness is not invertible modulo N");
                 }
-                mpz_mul_ui(mp_inv, mp_n, t);
-                mpz_add_ui(mp_inv, mp_inv, 1);
-                mpz_divexact_ui(mp_inv, mp_inv, static_cast<unsigned long>(sq));
+                mpz_clears(mp_w2, mp_sq, nullptr);
                 mpz_mul(mp_r, mp_x, mp_inv);
                 mpz_mod(mp_r, mp_r, mp_n);
             }

@@ -133,15 +133,17 @@ public:
         wchar_t executable[32768];
         const DWORD size = GetModuleFileNameW(nullptr, executable, 32768);
         if (size > 0 && size < 32768) {
-            std::wstring path(executable, size);
-            const size_t sep = path.find_last_of(L"\\/");
+            std::wstring dir(executable, size);
+            const size_t sep = dir.find_last_of(L"\\/");
             if (sep != std::wstring::npos) {
-                path.resize(sep + 1);
-                path += L"lib\\primesieve.dll";
-                if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) {
-                    if (!try_load(path, "bundled lib/primesieve.dll", true))
-                        throw std::runtime_error("Bundled primesieve: " + error_);
-                    return true;
+                dir.resize(sep + 1);
+                for (const wchar_t* rel : {L"lib\\primesieve.dll", L"primesieve.dll"}) {
+                    std::wstring path = dir + rel;
+                    if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                        if (!try_load(path, "bundled primesieve.dll", true))
+                            throw std::runtime_error("Bundled primesieve: " + error_);
+                        return true;
+                    }
                 }
             }
         }
@@ -152,14 +154,16 @@ public:
         char executable[4096];
         const auto size = readlink("/proc/self/exe", executable, sizeof(executable));
         if (size > 0 && static_cast<size_t>(size) < sizeof(executable)) {
-            std::string path(executable, static_cast<size_t>(size));
-            const size_t sep = path.find_last_of('/');
+            std::string dir(executable, static_cast<size_t>(size));
+            const size_t sep = dir.find_last_of('/');
             if (sep != std::string::npos) {
-                path.resize(sep + 1);
-                path += "lib/libprimesieve.so.12";
-                if (access(path.c_str(), F_OK) == 0) {
-                    if (!try_load(path)) throw std::runtime_error("Bundled primesieve: " + error_);
-                    return true;
+                dir.resize(sep + 1);
+                for (const char* rel : {"lib/libprimesieve.so.12", "libprimesieve.so.12"}) {
+                    std::string path = dir + rel;
+                    if (access(path.c_str(), F_OK) == 0) {
+                        if (!try_load(path)) throw std::runtime_error("Bundled primesieve: " + error_);
+                        return true;
+                    }
                 }
             }
         }

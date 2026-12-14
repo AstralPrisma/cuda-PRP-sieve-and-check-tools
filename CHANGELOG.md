@@ -1,3 +1,24 @@
+# 2026.12.15
+
+- **Full-suite optimization & audit-fix release across all 13 public components**:
+  Linux binaries built on Ubuntu 22.04 + CUDA 12.8 (`max GLIBC_2.34`, static
+  `cudart`/`libstdc++`/`libgcc`/`libgmp`, Driver R570+) alongside Windows CUDA 13.3
+  (Driver R580+).
+- **GFPS 4.9**: 4-bit pattern CUDA graphs, `batch_bits=2048`, fast `d_mul_u128_u32`,
+  unrolled carry, zero-spill `__launch_bounds__` (`STACK: 0`), `2^22` CPU NTT prime fix
+  (`P0=943718401, P1=998244353`). Huge-base 1M-digit GFN16 **1.35x GPU / 1.41x wall**;
+  medium **1.36x**; small `b=6, n=15` **58.7x**.
+- **GPRPS 2.8**: Fixed `--checkpoint` silent fallback to slow engine (**1.89x**).
+- **PRPS 2.8**: Fixed Windows x64 LLP64 32-bit `unsigned long` truncation (`k >= 2^32`)
+  and `b != 2` formula handling (unified 4-SM binary).
+- **GFPPS 1.5 / GHCWPS 1.6 / CSPS 1.4**: `2^22` CPU NTT prime fix (`P0=943718401, P1=998244353`),
+  GHCWPS duplicate `modulus()` removal (**58x** construct, **1.25x** total), GFPPS construct
+  **3.3x** + standalone zero-DLL Windows exe, CSPS construct **4.3x** + GPU **1.24x**.
+- **7 GPU Sievers**: `CSSV 1.4` inverse-free prefix/suffix monotone product (**6.16x / 4.30x / 1.26x**),
+  `GPRSV_K 2.5` (**7.62x** kernel / **2.24x** stream), `GFNSV 1.3` (**2.17x–3.02x**),
+  `GHCWSV 1.6` (**1.25x–1.38x**), `GPRSV_N 1.2` (**1.31x–1.38x**), `GFPDIVSV 1.3` (**+7%**),
+  `GNCWSV 1.2.1` (2-stream default + FAST44 sparse).
+
 # 2026.12.7
 
 - **Unified CUDA 13 release (NVIDIA Driver R580+ required on both Windows and Linux)**:

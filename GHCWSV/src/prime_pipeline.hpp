@@ -243,10 +243,13 @@ private:
             const std::string path(executable, static_cast<size_t>(length));
             const auto slash = path.rfind('/');
             if (slash != std::string::npos) {
-                const auto bundled = path.substr(0, slash) + "/lib/libprimesieve.so.12";
-                if (access(bundled.c_str(), F_OK) == 0) {
-                    if (!try_load(bundled)) fail("Bundled primesieve library: " + error_text_);
-                    return;
+                const auto dir = path.substr(0, slash);
+                for (const char* rel : {"/lib/libprimesieve.so.12", "/libprimesieve.so.12"}) {
+                    const auto bundled = dir + rel;
+                    if (access(bundled.c_str(), F_OK) == 0) {
+                        if (!try_load(bundled)) fail("Bundled primesieve library: " + error_text_);
+                        return;
+                    }
                 }
             }
         }

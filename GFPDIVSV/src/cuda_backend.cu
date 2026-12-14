@@ -91,30 +91,41 @@ __device__ __forceinline__ uint64_t fast_mont_mul_auto(uint64_t a, uint64_t b, u
     return fast_mont_mul_2x32(a, b, mod, ninv);
 }
 
+template<int MulMode>
+__device__ __forceinline__ u64 multiply_mode(u64 a, u64 b, const Mont& c) {
+    if constexpr (MulMode == 0) {
+        return fast_mont_mul_fast44(a, b, c.p, c.negative_inverse);
+    } else if constexpr (MulMode == 1) {
+        return fast_mont_mul_2x32(a, b, c.p, c.negative_inverse);
+    } else {
+        const u64 low = a*b;
+        const u64 m = low*c.negative_inverse;
+        u64 value = __umul64hi(a,b) + __umul64hi(m,c.p) + u64(low != 0);
+        if (value >= c.p) value -= c.p;
+        return value;
+    }
+}
 __device__ __forceinline__ u64 multiply(u64 a, u64 b, const Mont& c) {
-    // Note: in GFPDIVSV product_tile, b = chunks[j+k] can be up to 2^64-1 (NOT < p)!
-    // Check: fast44 requires BOTH a < 2^44 AND b < 2^44; 2x32 requires a < p < 2^62 and b < 2^64 (r < 2*p)!
-    // WAIT: verify 2x32 when b can be up to 2^64-1! If b >= 2^62, t4 can be nonzero!
-    // So ONLY use fast44 when c.p < (1ULL<<44) AND b < (1ULL<<44), else exact 2x32/umul64hi!
-    if (c.p < (1ULL << 44) && b < (1ULL << 44)) return fast_mont_mul_fast44(a, b, c.p, c.negative_inverse);
-    const u64 low = a*b;
-    const u64 m = low*c.negative_inverse;
-    u64 value = __umul64hi(a,b) + __umul64hi(m,c.p) + u64(low != 0);
-    if (value >= c.p) value -= c.p;
-    return value;
+    if (b < (1ULL << 62)) {
+        if (c.p < (1ULL << 44)) return fast_mont_mul_fast44(a, b, c.p, c.negative_inverse);
+        return fast_mont_mul_2x32(a, b, c.p, c.negative_inverse);
+    }
+    return multiply_mode<2>(a, b, c);
 }
 __device__ __forceinline__ Mont make_mont(u64 p) {
     u64 inverse = 1;
     #pragma unroll
     for (int i=0; i<6; ++i) inverse *= 2-p*inverse;
+    const u64 ninv = u64(0) - inverse;
     const u64 one = (u64(0)-p)%p; // exactly 2^64 modulo p
+    // Fast R^2 mod p: 4 doublings (16*R) + 4 Montgomery squarings -> 2^64 * R = R^2 mod p (8 ops vs 64!)
     u64 r2 = one;
-    #pragma unroll 1
-    for (int i=0; i<64; ++i) {
-        r2 += r2; // r2<p<2^62, so no word overflow
-        if (r2 >= p) r2 -= p;
-    }
-    return {p, u64(0)-inverse, one, r2};
+    #pragma unroll
+    for (int i=0; i<4; ++i) { r2 += r2; if (r2 >= p) r2 -= p; }
+    Mont tmp{p, ninv, one, 0};
+    #pragma unroll
+    for (int i=0; i<4; ++i) r2 = multiply(r2, r2, tmp);
+    return {p, ninv, one, r2};
 }
 __device__ __forceinline__ u64 power_encoded(u64 x, uint32_t e, const Mont& c) {
     u64 y=c.one;
@@ -143,7 +154,7 @@ __global__ void initialize_group(const Mont* contexts, size_t count, uint32_t ch
     #pragma unroll
     for (int k=0;k<Chains;++k) accumulators[size_t(k)*count+i]=k<int(r)?extra:seed;
 }
-template<int Chains>
+template<int Chains, int MulMode>
 __global__ void product_tile(const Mont* contexts, size_t count, const u64* chunks,
                             uint32_t begin, uint32_t end, uint32_t total,
                             u64* accumulators) {
@@ -157,7 +168,7 @@ __global__ void product_tile(const Mont* contexts, size_t count, const u64* chun
     for (uint32_t j=begin; j<end; j+=Chains) {
         #pragma unroll
         for (int k=0;k<Chains;++k)
-            if (j+k<total && j+k<end) values[k]=multiply(values[k],chunks[j+k],c);
+            if (j+k<total && j+k<end) values[k]=multiply_mode<MulMode>(values[k],chunks[j+k],c);
     }
     #pragma unroll
     for (int k=0;k<Chains;++k) accumulators[size_t(k)*count+i]=values[k];
@@ -186,6 +197,7 @@ struct Backend::Impl {
     cudaEvent_t started=nullptr, ended=nullptr;
     int chains;
     uint32_t tile;
+    bool all_chunks_lt62 = true;
     double elapsed=0;
     std::string identity;
     Impl(const Groups& input, int device, int c, uint32_t t):chains(c),tile(t) {
@@ -205,6 +217,7 @@ struct Backend::Impl {
         for (const auto& group:input) {
             if (all.size()+group.size()>UINT32_MAX) throw std::runtime_error("CUDA product representation too large");
             groups.push_back({uint32_t(all.size()),uint32_t(group.size())});
+            for (u64 w : group) if (w >= (1ULL << 62)) all_chunks_lt62 = false;
             all.insert(all.end(),group.begin(),group.end());
         }
         chunks.reserve(std::max<size_t>(1,all.size()));
@@ -217,7 +230,7 @@ struct Backend::Impl {
         if (ended) cudaEventDestroy(ended);
         if (stream) cudaStreamDestroy(stream);
     }
-    template<int C> bool run_groups(size_t n, const std::function<bool()>& stop) {
+    template<int C, int MulMode> bool run_groups(size_t n, const std::function<bool()>& stop) {
         const unsigned blocks=unsigned((n+127)/128);
         for (auto [offset,size]:groups) {
             if (stop()) return false;
@@ -226,7 +239,7 @@ struct Backend::Impl {
             for (uint32_t begin=0;begin<size;) {
                 if (stop()) return false;
                 const uint32_t end=uint32_t(std::min<uint64_t>(size,uint64_t(begin)+tile));
-                product_tile<C><<<blocks,128,0,stream>>>(contexts.p,n,chunks.p+offset,begin,end,size,accumulators.p);
+                product_tile<C, MulMode><<<blocks,128,0,stream>>>(contexts.p,n,chunks.p+offset,begin,end,size,accumulators.p);
                 check(cudaGetLastError(),"CUDA product tile");
                 begin=end;
             }
@@ -240,18 +253,29 @@ struct Backend::Impl {
         const size_t n=input.size();
         if (!n) {output.clear();return true;}
         if (n>1048576) throw std::runtime_error("CUDA batch exceeds1048576 primes");
-        for (u64 p:input) if (p<3||p>max_modulus||!(p&1)) throw std::runtime_error("CUDA requires odd modulus3..2^62-1");
+        u64 max_p = 0;
+        for (u64 p:input) {
+            if (p<3||p>max_modulus||!(p&1)) throw std::runtime_error("CUDA requires odd modulus3..2^62-1");
+            if (p > max_p) max_p = p;
+        }
         primes.reserve(n);contexts.reserve(n);accumulators.reserve(n*chains);totals.reserve(n);
         check(cudaMemcpyAsync(primes.p,input.data(),n*sizeof(u64),cudaMemcpyHostToDevice,stream),"upload sieve primes");
         check(cudaEventRecord(started,stream),"start CUDA timing");
         initialize<<<unsigned((n+127)/128),128,0,stream>>>(primes.p,n,contexts.p,totals.p);
         check(cudaGetLastError(),"initialize modular contexts");
+        const int mul_mode = !all_chunks_lt62 ? 2 : (max_p < (1ULL << 44) ? 0 : 1);
+        auto dispatch_mode = [&](auto c_tag) -> bool {
+            constexpr int C = decltype(c_tag)::value;
+            if (mul_mode == 0) return run_groups<C, 0>(n, stop);
+            if (mul_mode == 1) return run_groups<C, 1>(n, stop);
+            return run_groups<C, 2>(n, stop);
+        };
         bool complete=false;
         switch(chains) {
-            case 1:complete=run_groups<1>(n,stop);break;
-            case 2:complete=run_groups<2>(n,stop);break;
-            case 4:complete=run_groups<4>(n,stop);break;
-            case 8:complete=run_groups<8>(n,stop);break;
+            case 1:complete=dispatch_mode(std::integral_constant<int,1>{});break;
+            case 2:complete=dispatch_mode(std::integral_constant<int,2>{});break;
+            case 4:complete=dispatch_mode(std::integral_constant<int,4>{});break;
+            case 8:complete=dispatch_mode(std::integral_constant<int,8>{});break;
         }
         if (!complete) {check(cudaStreamSynchronize(stream),"discard interrupted CUDA batch");output.clear();return false;}
         decode<<<unsigned((n+127)/128),128,0,stream>>>(contexts.p,n,totals.p);

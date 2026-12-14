@@ -4,41 +4,41 @@
 
 A collection of **13 CUDA C++17 tools** for experimental large-integer probable-prime (PRP) testing and GPU sieving across generalized Fermat, Proth/Riesel, factorial/primorial, hyper-Cullen/Woodall, near-Cullen/Woodall, and Catena Siderum families.
 
-Source code is tracked in Git. Prebuilt **Windows x64 (CUDA 13.3)** and **Linux x86-64 (Ubuntu 22.04+, CUDA 13.0, GLIBC 2.34, no CUDA Toolkit required; **NVIDIA Driver R580+ required on both Windows and Linux**)** packages are published as [GitHub Releases](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases).
+Source code is tracked in Git. Prebuilt **Windows x64 (CUDA 13.3)** and **Linux x86-64 (Ubuntu 22.04+, CUDA 12.8, GLIBC 2.34, no CUDA Toolkit required; **NVIDIA Driver R570+ on Linux / R580+ on Windows**)** packages are published as [GitHub Releases](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases).
 
 > [!IMPORTANT]
 > A probable-prime (**PRP**) result is **not** a deterministic primality proof. Treat every PRP hit as a candidate requiring independent verification (and a proof tool such as [Cuda-Prime-Prover](https://github.com/AstralPrisma/Cuda-Prime-Prover) / PFGW / PRST when a proof is needed). Sieve outputs list surviving candidates only.
 
 ---
 
-## Tool Matrix (`v2026.12.7`)
+## Tool Matrix (`v2026.12.15`)
 
 ### PRP Checkers (6)
 
 | Tool | Version | Candidate Form | Notes |
 | --- | ---: | --- | --- |
-| [`GFPS/`](GFPS/) | **4.8** | `b^(2^n) + 1` (`1 <= n <= 20`) | Half-length negacyclic 3/4-prime NTT (`< 2^30` primes, branchless lazy Montgomery/Shoup), 1-pass shared-memory carry, DFT-merged twist, `BGFNCK2` checkpoints. |
-| [`GPRPS/`](GPRPS/) | **2.7** | `k*b^n ± 1` (general base `b >= 2`) | 2-kernel Montgomery fold, fused `scale_w` witness multiply, automatic `b = 2^m -> b = 2` reduction, 4-bit graph batching, `GPRPS` checkpoints. |
-| [`PRPS/`](PRPS/) | **2.7** | `k*2^n ± 1` (base-2 specialized) | Unified 4-SM binary; `a^k` + `n`-squaring chain, 2-kernel Montgomery fold, `prst`-verifiable certificates and proof-point dumps. |
-| [`GFPPS/`](GFPPS/) | **1.4** | `k*n! ± 1`, `k*n# ± 1`, `k*n!/d ± 1`, `k*n#/q ± 1` | Shared 2.5-convolution half-length Montgomery core (`fast_montgomery_core.cuh`), fused carry resolve/patch, 4-bit graph batching, `GFPPS001`/`GFPPS002` checkpoints. |
-| [`GHCWPS/`](GHCWPS/) | **1.5** | `b^n * n^b ± 1` | Shares `fast_montgomery_core.cuh`; adaptive 15/18/21-bit checkpoint radix selection and safe resume. |
-| [`CSPS/`](CSPS/) | **1.3** | `∏(x + j*d)^(x + j*d + 1) ± 1` (`d ∈ {1, 2}`) | Catena Siderum PRP checker sharing `fast_montgomery_core.cuh`. |
+| [`GFPS/`](GFPS/) | **4.9** | `b^(2^n) + 1` (`1 <= n <= 20`) | Half-length negacyclic 3/4-prime NTT (`< 2^30` primes, branchless lazy Montgomery/Shoup), 1-pass shared-memory carry, DFT-merged twist, `BGFNCK2` checkpoints. |
+| [`GPRPS/`](GPRPS/) | **2.8** | `k*b^n ± 1` (general base `b >= 2`) | 2-kernel Montgomery fold, fused `scale_w` witness multiply, automatic `b = 2^m -> b = 2` reduction, 4-bit graph batching, `GPRPS` checkpoints. |
+| [`PRPS/`](PRPS/) | **2.8** | `k*2^n ± 1` (base-2 specialized) | Unified 4-SM binary; `a^k` + `n`-squaring chain, 2-kernel Montgomery fold, `prst`-verifiable certificates and proof-point dumps. |
+| [`GFPPS/`](GFPPS/) | **1.5** | `k*n! ± 1`, `k*n# ± 1`, `k*n!/d ± 1`, `k*n#/q ± 1` | Shared 2.5-convolution half-length Montgomery core (`fast_montgomery_core.cuh`), fused carry resolve/patch, 4-bit graph batching, `GFPPS001`/`GFPPS002` checkpoints. |
+| [`GHCWPS/`](GHCWPS/) | **1.6** | `b^n * n^b ± 1` | Shares `fast_montgomery_core.cuh`; adaptive 15/18/21-bit checkpoint radix selection and safe resume. |
+| [`CSPS/`](CSPS/) | **1.4** | `∏(x + j*d)^(x + j*d + 1) ± 1` (`d ∈ {1, 2}`) | Catena Siderum PRP checker sharing `fast_montgomery_core.cuh`. |
 
 ### GPU Sievers (7)
 
 | Tool | Version | Candidate Form | Notes |
 | --- | ---: | --- | --- |
-| [`GFNSV/`](GFNSV/) | **1.2** | `b^(2^n) + 1` (even `b`) | Integer-only root-parallel GPU sieve; ordinary-domain stepping, 4-chain ILP, branchless range/parity filter, self-contained v4 SHA-256 checkpoints. |
-| [`GHCWSV/`](GHCWSV/) | **1.5** | `b^n * n^b ± 1` (`+1`, `-1`, or `both`) | 2D shared-memory tiled GPU sieve, register gap powers, SM-scaled work batching, optional `primesieve 12.x` runtime loader. |
-| [`GNCWSV/`](GNCWSV/) | **1.2.0** | `n*b^n ± 1`, `n*b^(n±1) ± 1` | Generalized Cullen/Woodall and near-Cullen/Woodall sieve with dense + sparse hot-gap GPU paths. |
-| [`GPRSV_K/`](GPRSV_K/) | **2.4** | `k*b^n ± 1`, `k*n# ± 1`, `k*n! ± 1` (fixed `n`, range of `k`) | Modular-inverse GPU sieve supporting single signs and twins. |
-| [`GPRSV_N/`](GPRSV_N/) | **1.1** | `k*b^n ± 1` (fixed `k`, range of `n`) | Unified 4-SM binary; warp-cooperative shared-memory BSGS discrete-log sieve. |
-| [`GFPDIVSV/`](GFPDIVSV/) | **1.2** | `n!/d ± 1`, `n#/q ± 1` | Multi-chain GPU factorial/primorial single-factor removal sieve with offline GFPPS task export. |
-| [`CSSV/`](CSSV/) | **1.3** | Catena Siderum (`step 1` or `2`, `+`/`-`/`both`) | CPU/CUDA sliding-window sieve with independent sign tracking and checked continuation. |
+| [`GFNSV/`](GFNSV/) | **1.3** | `b^(2^n) + 1` (even `b`) | Integer-only root-parallel GPU sieve; ordinary-domain stepping, 4-chain ILP, branchless range/parity filter, self-contained v4 SHA-256 checkpoints. |
+| [`GHCWSV/`](GHCWSV/) | **1.6** | `b^n * n^b ± 1` (`+1`, `-1`, or `both`) | 2D shared-memory tiled GPU sieve, register gap powers, SM-scaled work batching, optional `primesieve 12.x` runtime loader. |
+| [`GNCWSV/`](GNCWSV/) | **1.2.1** | `n*b^n ± 1`, `n*b^(n±1) ± 1` | Generalized Cullen/Woodall and near-Cullen/Woodall sieve with dense + sparse hot-gap GPU paths. |
+| [`GPRSV_K/`](GPRSV_K/) | **2.5** | `k*b^n ± 1`, `k*n# ± 1`, `k*n! ± 1` (fixed `n`, range of `k`) | Modular-inverse GPU sieve supporting single signs and twins. |
+| [`GPRSV_N/`](GPRSV_N/) | **1.2** | `k*b^n ± 1` (fixed `k`, range of `n`) | Unified 4-SM binary; warp-cooperative shared-memory BSGS discrete-log sieve. |
+| [`GFPDIVSV/`](GFPDIVSV/) | **1.3** | `n!/d ± 1`, `n#/q ± 1` | Multi-chain GPU factorial/primorial single-factor removal sieve with offline GFPPS task export. |
+| [`CSSV/`](CSSV/) | **1.4** | Catena Siderum (`step 1` or `2`, `+`/`-`/`both`) | CPU/CUDA sliding-window sieve with independent sign tracking and checked continuation. |
 
 ---
 
-## Latest Release: [`v2026.12.7`](docs/releases/v2026.12.7.md)
+## Latest Release: [`v2026.12.15`](docs/releases/v2026.12.15.md)
 
 **3-Pass Fused Top-Group NTT + `SWIZ64` Coalesced Carry across all 6 PRP Checkers & Unified CUDA 13 Toolchain (NVIDIA Driver R580+ required on both Windows and Linux)**, verified with bit-for-bit residue/SHA-256 parity on **RTX 5090 (Ubuntu 22.04, `sm_120`, CUDA 13.0)** and **RTX 4060 Laptop (Windows 11, `sm_89`, CUDA 13.3)**:
 
@@ -49,7 +49,7 @@ Source code is tracked in Git. Prebuilt **Windows x64 (CUDA 13.3)** and **Linux 
 
 ---
 
-## Prebuilt Downloads (`v2026.12.7`)
+## Prebuilt Downloads (`v2026.12.15`)
 
 Every package ships for **four native CUDA SM targets**: `sm_86` (Ampere / RTX 30xx), `sm_89` (Ada / RTX 40xx), `sm_100` (Blackwell datacenter), and `sm_120` (Blackwell consumer / RTX 50xx).
 
@@ -59,19 +59,19 @@ Every package ships for **four native CUDA SM targets**: `sm_86` (Ampere / RTX 3
 
 | Component | Version | Linux x86-64 (CUDA 12.8) | Windows x64 (CUDA 13.3) | Binary Layout |
 | --- | ---: | --- | --- | --- |
-| **GFPS** | 4.8 | [tar.xz](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.7/gfps-4.8-linux-x86_64-cuda13.0.tar.xz) | [zip](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.7/gfps-4.8-windows-x86_64-cuda13.3.zip) | 4 per-SM |
-| **GPRPS** | 2.7 | [tar.xz](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.7/gprps-2.7-linux-x86_64-cuda13.0.tar.xz) | [zip](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.7/gprps-2.7-windows-x86_64-cuda13.3.zip) | 4 per-SM |
-| **PRPS** | 2.7 | [tar.xz](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.7/prps-2.7-linux-x86_64-cuda13.0.tar.xz) | [zip](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.7/prps-2.7-windows-x86_64-cuda13.3.zip) | Unified 4-SM |
-| **GFPPS** | 1.4 | [tar.xz](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.7/gfpps-1.4-linux-x86_64-cuda13.0.tar.xz) | [zip](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.7/gfpps-1.4-windows-x86_64-cuda13.3.zip) | 4 per-SM |
-| **GHCWPS** | 1.5 | [tar.xz](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.7/ghcwps-1.5-linux-x86_64-cuda13.0.tar.xz) | [zip](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.7/ghcwps-1.5-windows-x86_64-cuda13.3.zip) | 4 per-SM |
-| **CSPS** | 1.3 | [tar.xz](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.7/csps-1.3-linux-x86_64-cuda13.0.tar.xz) | [zip](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.7/csps-1.3-windows-x86_64-cuda13.3.zip) | 4 per-SM |
-| **GFNSV** | 1.2 | [tar.xz](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.7/gfnsv-1.2-linux-x86_64-cuda13.0.tar.xz) | [zip](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.7/gfnsv-1.2-windows-x86_64-cuda13.3.zip) | 4 per-SM |
-| **GHCWSV** | 1.5 | [tar.xz](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.7/ghcwsv-1.5-linux-x86_64-cuda13.0.tar.xz) | [zip](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.7/ghcwsv-1.5-windows-x86_64-cuda13.3.zip) | 4 per-SM |
-| **GNCWSV** | 1.2.0 | [tar.xz](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.7/gncwsv-1.2.0-linux-x86_64-cuda13.0.tar.xz) | [zip](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.7/gncwsv-1.2.0-windows-x86_64-cuda13.3.zip) | 4 per-SM |
-| **GPRSV_K** | 2.4 | [tar.xz](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.7/gprsv_k-2.4-linux-x86_64-cuda13.0.tar.xz) | [zip](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.7/gprsv_k-2.4-windows-x86_64-cuda13.3.zip) | 4 per-SM |
-| **GPRSV_N** | 1.1 | [tar.xz](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.7/gprsv_n-1.1-linux-x86_64-cuda13.0.tar.xz) | [zip](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.7/gprsv_n-1.1-windows-x86_64-cuda13.3.zip) | Unified 4-SM |
-| **GFPDIVSV** | 1.2 | [tar.xz](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.7/gfpdivsv-1.2-linux-x86_64-cuda13.0.tar.xz) | [zip](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.7/gfpdivsv-1.2-windows-x86_64-cuda13.3.zip) | 4 per-SM |
-| **CSSV** | 1.3 | [tar.xz](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.7/cssv-1.3-linux-x86_64-cuda13.0.tar.xz) | [zip](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.7/cssv-1.3-windows-x86_64-cuda13.3.zip) | 4 per-SM |
+| **GFPS** | 4.9 | [tar.xz](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.15/gfps-4.9-linux-x86_64-cuda12.8.tar.xz) | [zip](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.15/gfps-4.9-windows-x86_64-cuda13.3.zip) | 4 per-SM |
+| **GPRPS** | 2.8 | [tar.xz](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.15/gprps-2.8-linux-x86_64-cuda12.8.tar.xz) | [zip](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.15/gprps-2.8-windows-x86_64-cuda13.3.zip) | 4 per-SM |
+| **PRPS** | 2.8 | [tar.xz](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.15/prps-2.8-linux-x86_64-cuda12.8.tar.xz) | [zip](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.15/prps-2.8-windows-x86_64-cuda13.3.zip) | Unified 4-SM |
+| **GFPPS** | 1.5 | [tar.xz](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.15/gfpps-1.5-linux-x86_64-cuda12.8.tar.xz) | [zip](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.15/gfpps-1.5-windows-x86_64-cuda13.3.zip) | 4 per-SM |
+| **GHCWPS** | 1.6 | [tar.xz](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.15/ghcwps-1.6-linux-x86_64-cuda12.8.tar.xz) | [zip](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.15/ghcwps-1.6-windows-x86_64-cuda13.3.zip) | 4 per-SM |
+| **CSPS** | 1.4 | [tar.xz](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.15/csps-1.4-linux-x86_64-cuda12.8.tar.xz) | [zip](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.15/csps-1.4-windows-x86_64-cuda13.3.zip) | 4 per-SM |
+| **GFNSV** | 1.3 | [tar.xz](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.15/gfnsv-1.3-linux-x86_64-cuda12.8.tar.xz) | [zip](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.15/gfnsv-1.3-windows-x86_64-cuda13.3.zip) | 4 per-SM |
+| **GHCWSV** | 1.6 | [tar.xz](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.15/ghcwsv-1.6-linux-x86_64-cuda12.8.tar.xz) | [zip](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.15/ghcwsv-1.6-windows-x86_64-cuda13.3.zip) | 4 per-SM |
+| **GNCWSV** | 1.2.1 | [tar.xz](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.15/gncwsv-1.2.1-linux-x86_64-cuda12.8.tar.xz) | [zip](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.15/gncwsv-1.2.1-windows-x86_64-cuda13.3.zip) | 4 per-SM |
+| **GPRSV_K** | 2.5 | [tar.xz](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.15/gprsv_k-2.5-linux-x86_64-cuda12.8.tar.xz) | [zip](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.15/gprsv_k-2.5-windows-x86_64-cuda13.3.zip) | 4 per-SM |
+| **GPRSV_N** | 1.2 | [tar.xz](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.15/gprsv_n-1.2-linux-x86_64-cuda12.8.tar.xz) | [zip](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.15/gprsv_n-1.2-windows-x86_64-cuda13.3.zip) | Unified 4-SM |
+| **GFPDIVSV** | 1.3 | [tar.xz](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.15/gfpdivsv-1.3-linux-x86_64-cuda12.8.tar.xz) | [zip](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.15/gfpdivsv-1.3-windows-x86_64-cuda13.3.zip) | 4 per-SM |
+| **CSSV** | 1.4 | [tar.xz](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.15/cssv-1.4-linux-x86_64-cuda12.8.tar.xz) | [zip](https://github.com/AstralPrisma/cuda-PRP-sieve-and-check-tools/releases/download/v2026.12.15/cssv-1.4-windows-x86_64-cuda13.3.zip) | 4 per-SM |
 
 Checksums and build provenance are published alongside every release in `SHA256SUMS`, `manifest.json`, and each archive's `BUILDINFO.txt`.
 

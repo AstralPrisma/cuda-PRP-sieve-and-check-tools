@@ -90,9 +90,9 @@ int run(int argc,char** argv) {
         } else if(arg!="--verify-cpp-int" && arg!="--print-residue")
             throw std::runtime_error("unknown option: "+arg);
     }
-    auto dispatch=[&](int radix) {
-        if(radix==21)return ghcwps21::run(int(forwarded.size()),forwarded.data());
-        return radix==18?ghcwps18::run(int(forwarded.size()),forwarded.data()):ghcwps15::run(int(forwarded.size()),forwarded.data());
+    auto dispatch=[&](int radix,const cpp_int* pre_n=nullptr) {
+        if(radix==21)return ghcwps21::run(int(forwarded.size()),forwarded.data(),pre_n);
+        return radix==18?ghcwps18::run(int(forwarded.size()),forwarded.data(),pre_n):ghcwps15::run(int(forwarded.size()),forwarded.data(),pre_n);
     };
     if(help || expression.empty())return dispatch(15);
     if(resume) {
@@ -134,7 +134,7 @@ int run(int argc,char** argv) {
             && wide.length<fast.length && (wide.length==32768 || wide.length==65536))chosen=21;
     }
     std::cout<<"radix-selection: bits="<<chosen<<", reason="<<(chosen!=15?"validated-profile":"baseline")<<"\n";
-    n=0;return dispatch(chosen);
+    return dispatch(chosen,&n);
 }
 }
 

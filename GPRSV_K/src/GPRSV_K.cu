@@ -2073,10 +2073,42 @@ __device__ __forceinline__ Mont64 d_make_mont(uint64_t p) {
     c.ninv = d_mont_ninv(p);
     c.rmod = (uint64_t(0) - p) % p; // 2^64 mod p
     uint64_t x = c.rmod;
-#pragma unroll 1
-    for (int i = 0; i < 64; ++i) x = d_add_mod(x, x, p);
+    x = d_add_mod(x, x, p); x = d_add_mod(x, x, p);
+    x = d_add_mod(x, x, p); x = d_add_mod(x, x, p);
+    x = d_mont_mul(x, x, c); x = d_mont_mul(x, x, c);
+    x = d_mont_mul(x, x, c); x = d_mont_mul(x, x, c);
     c.r2 = x; // 2^128 mod p
     return c;
+}
+
+__device__ __forceinline__ uint32_t d_mont32_ninv(uint32_t n) {
+    uint32_t x = 1u;
+#pragma unroll
+    for (int i = 0; i < 5; ++i) x *= 2u - n * x;
+    return 0u - x;
+}
+__device__ __forceinline__ uint32_t d_mont32_mul(uint32_t a, uint32_t b, uint32_t m, uint32_t ni) {
+    const uint64_t t = static_cast<uint64_t>(a) * b;
+    const uint32_t lo = static_cast<uint32_t>(t);
+    const uint32_t hi = static_cast<uint32_t>(t >> 32);
+    const uint32_t k = lo * ni;
+    const uint32_t mhi = __umulhi(k, m);
+    uint64_t u = static_cast<uint64_t>(hi) + mhi + (lo != 0u);
+    if (u >= m) u -= m;
+    return static_cast<uint32_t>(u);
+}
+__device__ __forceinline__ uint32_t d_mont32_pow_normal(uint32_t a, uint32_t e, uint32_t m) {
+    const uint32_t ni = d_mont32_ninv(m);
+    const uint32_t rmod = (0u - m) % m;
+    const uint32_t r2 = static_cast<uint32_t>((static_cast<uint64_t>(rmod) * rmod) % m);
+    uint32_t x = d_mont32_mul(a >= m ? a % m : a, r2, m, ni);
+    uint32_t r = rmod;
+    while (e) {
+        if (e & 1u) r = d_mont32_mul(r, x, m, ni);
+        e >>= 1;
+        if (e) x = d_mont32_mul(x, x, m, ni);
+    }
+    return d_mont32_mul(r, 1u, m, ni);
 }
 
 __device__ __forceinline__ uint64_t d_mont_pow_normal(uint64_t a, uint64_t e, const Mont64& c) {
@@ -2173,16 +2205,30 @@ __device__ __forceinline__ uint64_t d_multiplier_inverse(
 
     if (p <= UINT32_MAX) {
         uint32_t pp = static_cast<uint32_t>(p);
-        uint64_t x = 1;
+        if (pp == 2u) {
+            if (term_type == static_cast<int>(TermType::BN)) return (base & 1u) ? 1ULL : 0ULL;
+            for (uint32_t i = 0; i < chunk_count; ++i) if ((chunks[i] & 1ULL) == 0ULL) return 0ULL;
+            return 1ULL;
+        }
         if (term_type == static_cast<int>(TermType::BN)) {
             uint32_t a = base % pp;
-            if (a == 0) return 0;
-            uint64_t inv = d_pow_small(a, pp - 2U, p);
-            return d_pow_small(inv, n, p);
+            if (a == 0u) return 0ULL;
+            uint32_t inv = (base < pp) ? static_cast<uint32_t>(d_inverse_base_large(base, p))
+                                       : d_inverse_u32(a, pp);
+            if (inv == 0u) return 0ULL;
+            return static_cast<uint64_t>(d_mont32_pow_normal(inv, n, pp));
         }
-        for (uint32_t i = 0; i < chunk_count; ++i)
-            x = (x * (chunks[i] % p)) % p;
-        return d_pow_small(x, pp - 2U, p);
+        const uint32_t ni = d_mont32_ninv(pp);
+        const uint32_t rmod = (0u - pp) % pp;
+        const uint32_t r2 = static_cast<uint32_t>((static_cast<uint64_t>(rmod) * rmod) % pp);
+        uint32_t acc = rmod;
+        for (uint32_t i = 0; i < chunk_count; ++i) {
+            uint32_t xm = d_mont32_mul(static_cast<uint32_t>(chunks[i] % p), r2, pp, ni);
+            acc = d_mont32_mul(acc, xm, pp, ni);
+        }
+        uint32_t normal = d_mont32_mul(acc, 1u, pp, ni);
+        if (normal == 0u) return 0ULL;
+        return static_cast<uint64_t>(d_inverse_u32(normal, pp));
     }
 
     Mont64 c = d_make_mont(p);
