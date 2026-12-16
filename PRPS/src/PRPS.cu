@@ -4439,6 +4439,7 @@ __global__ __launch_bounds__(128, 6) void crt_mont_fold_block_carry_kernel(
     const int t_end = (tid + 1 == active_threads) ? b_len : (t_start + 8);
     const bool is_full8 = (tid < active_threads) && (t_end - t_start == 8);
 
+    const bool has_g3 = (g < 20);
     __shared__ uint64_t shc[kFoldBlockLimbs + 4];
     __shared__ uint32_t sh_tail[16];
     __shared__ FastCarryMap warp_agg[4];
@@ -4458,21 +4459,21 @@ __global__ __launch_bounds__(128, 6) void crt_mont_fold_block_carry_kernel(
         uint64_t c3 = shc[base0 - 3];
         uint64_t c2 = shc[base0 - 2];
         uint64_t c1 = shc[base0 - 1];
-        uint64_t s_prev = (c1 & mask) + ((c2 >> g) & mask) + ((c3 >> g2) & mask) + (c4 >> g3);
+        uint64_t s_prev = (c1 & mask) + ((c2 >> g) & mask) + ((c3 >> g2) & mask) + (has_g3 ? (c4 >> g3) : 0ull);
         #pragma unroll
         for (int m = 0; m < 8; ++m) {
             const uint64_t c0 = shc[base0 + m];
-            const uint64_t s0 = (c0 & mask) + ((c1 >> g) & mask) + ((c2 >> g2) & mask) + (c3 >> g3);
+            const uint64_t s0 = (c0 & mask) + ((c1 >> g) & mask) + ((c2 >> g2) & mask) + (has_g3 ? (c3 >> g3) : 0ull);
             v_lo[m] = static_cast<uint32_t>((s0 & mask) + (s_prev >> g));
             s_prev = s0; c3 = c2; c2 = c1; c1 = c0;
         }
     } else if (tid < active_threads) {
         const int base0 = 4 + t_start;
         uint64_t c4 = shc[base0 - 4], c3 = shc[base0 - 3], c2 = shc[base0 - 2], c1 = shc[base0 - 1];
-        uint64_t s_prev = (c1 & mask) + ((c2 >> g) & mask) + ((c3 >> g2) & mask) + (c4 >> g3);
+        uint64_t s_prev = (c1 & mask) + ((c2 >> g) & mask) + ((c3 >> g2) & mask) + (has_g3 ? (c4 >> g3) : 0ull);
         for (int m = 0; m < t_end - t_start; ++m) {
             const uint64_t c0 = shc[base0 + m];
-            const uint64_t s0 = (c0 & mask) + ((c1 >> g) & mask) + ((c2 >> g2) & mask) + (c3 >> g3);
+            const uint64_t s0 = (c0 & mask) + ((c1 >> g) & mask) + ((c2 >> g2) & mask) + (has_g3 ? (c3 >> g3) : 0ull);
             sh_tail[m] = static_cast<uint32_t>((s0 & mask) + (s_prev >> g));
             s_prev = s0; c3 = c2; c2 = c1; c1 = c0;
         }
@@ -4494,12 +4495,12 @@ __global__ __launch_bounds__(128, 6) void crt_mont_fold_block_carry_kernel(
     if (is_full8) {
         const int base0 = 4 + t_start;
         uint64_t c4 = shc[base0 - 4], c3 = shc[base0 - 3], c2 = shc[base0 - 2], c1 = shc[base0 - 1];
-        uint64_t s_prev = (c1 & mask) + ((c2 >> g) & mask) + ((c3 >> g2) & mask) + (c4 >> g3);
+        uint64_t s_prev = (c1 & mask) + ((c2 >> g) & mask) + ((c3 >> g2) & mask) + (has_g3 ? (c4 >> g3) : 0ull);
         int64_t seg_carry = 0;
         #pragma unroll
         for (int m = 0; m < 8; ++m) {
             const uint64_t c0 = shc[base0 + m];
-            const uint64_t s0 = (c0 & mask) + ((c1 >> g) & mask) + ((c2 >> g2) & mask) + (c3 >> g3);
+            const uint64_t s0 = (c0 & mask) + ((c1 >> g) & mask) + ((c2 >> g2) & mask) + (has_g3 ? (c3 >> g3) : 0ull);
             const uint32_t v_hi = static_cast<uint32_t>((s0 & mask) + (s_prev >> g));
             s_prev = s0; c3 = c2; c2 = c1; c1 = c0;
             int64_t w = static_cast<int64_t>(v_hi) + sD * static_cast<int64_t>(v_lo[m]);
@@ -4527,11 +4528,11 @@ __global__ __launch_bounds__(128, 6) void crt_mont_fold_block_carry_kernel(
         const int base0 = 4 + t_start;
         const int seg_len = t_end - t_start;
         uint64_t c4 = shc[base0 - 4], c3 = shc[base0 - 3], c2 = shc[base0 - 2], c1 = shc[base0 - 1];
-        uint64_t s_prev = (c1 & mask) + ((c2 >> g) & mask) + ((c3 >> g2) & mask) + (c4 >> g3);
+        uint64_t s_prev = (c1 & mask) + ((c2 >> g) & mask) + ((c3 >> g2) & mask) + (has_g3 ? (c4 >> g3) : 0ull);
         int64_t seg_carry = 0;
         for (int m = 0; m < seg_len; ++m) {
             const uint64_t c0 = shc[base0 + m];
-            const uint64_t s0 = (c0 & mask) + ((c1 >> g) & mask) + ((c2 >> g2) & mask) + (c3 >> g3);
+            const uint64_t s0 = (c0 & mask) + ((c1 >> g) & mask) + ((c2 >> g2) & mask) + (has_g3 ? (c3 >> g3) : 0ull);
             const uint32_t v_hi = static_cast<uint32_t>((s0 & mask) + (s_prev >> g));
             s_prev = s0; c3 = c2; c2 = c1; c1 = c0;
             int64_t w = static_cast<int64_t>(v_hi) + sD * static_cast<int64_t>(sh_tail[m]);
@@ -4617,8 +4618,8 @@ __global__ __launch_bounds__(128, 6) void crt_mont_fold_block_carry_kernel(
             uint64_t c2 = (idx - 2 >= 0 && idx - 2 < coeff_count) ? crt2_shoup_fast(r0[idx - 2], r1[idx - 2]) : 0ull;
             uint64_t c3 = (idx - 3 >= 0 && idx - 3 < coeff_count) ? crt2_shoup_fast(r0[idx - 3], r1[idx - 3]) : 0ull;
             uint64_t c4 = (idx - 4 >= 0 && idx - 4 < coeff_count) ? crt2_shoup_fast(r0[idx - 4], r1[idx - 4]) : 0ull;
-            const uint64_t s0 = (c0 & mask) + ((c1 >> g) & mask) + ((c2 >> g2) & mask) + (c3 >> g3);
-            const uint64_t s1 = (c1 & mask) + ((c2 >> g) & mask) + ((c3 >> g2) & mask) + (c4 >> g3);
+            const uint64_t s0 = (c0 & mask) + ((c1 >> g) & mask) + ((c2 >> g2) & mask) + (has_g3 ? (c3 >> g3) : 0ull);
+            const uint64_t s1 = (c1 & mask) + ((c2 >> g) & mask) + ((c3 >> g2) & mask) + (has_g3 ? (c4 >> g3) : 0ull);
             const uint64_t vj = (s0 & mask) + (s1 >> g);
             w_top = u128_shl(w_top, g);
             w_top = u128_add_u64(w_top, vj);

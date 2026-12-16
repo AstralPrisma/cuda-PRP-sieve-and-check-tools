@@ -892,6 +892,16 @@ private:
             return;
         }
 #endif
+        using VerFn = const char* (*)();
+        if (auto ver_fn = symbol<VerFn>("primesieve_version")) {
+            const char* vstr = ver_fn();
+            int maj = vstr ? std::atoi(vstr) : 0;
+            if (maj < 7 || maj > 13) {
+                error_text_ = std::string("unsupported libprimesieve ABI version: ") + (vstr ? vstr : "null");
+                close();
+                return;
+            }
+        }
         init_ = symbol<InitFn>("primesieve_init");
         free_ = symbol<FreeFn>("primesieve_free_iterator");
         jump_ = symbol<JumpFn>("primesieve_jump_to");
@@ -2184,6 +2194,7 @@ __device__ __forceinline__ bool d_term_equals_prime_gncw(
 // Dense-lattice path: unlike the original implementation, x_starts[] is not
 // built serially by thread 0.  Every lane derives step^lane in parallel, which
 // removes O(blockDim) serialized Montgomery multiplies from every prime.
+template <bool FAST44>
 __global__ void gncwsieve_dense_kernel(
     const uint64_t* primes, uint64_t prime_count,
     uint32_t base, int exponent_offset, int sign,
@@ -2210,21 +2221,21 @@ __global__ void gncwsieve_dense_kernel(
                 mc = d_make_mont(p);
                 const uint64_t inv_base = d_inverse_base(base, p);
                 if (inv_base != 0) {
-                    const uint64_t y_m = d_mont_mul(inv_base, mc.r2, mc);
+                    const uint64_t y_m = d_sparse_mont_mul<FAST44>(inv_base, mc.r2, mc);
                     const uint64_t max_exp = exponent_offset > 0 ? max_a + 1
                                            : exponent_offset < 0 ? max_a - 1
                                                                  : max_a;
-                    x0_m = d_mont_pow_rep(y_m, max_exp, mc);
+                    x0_m = d_sparse_mont_pow_rep<FAST44>(y_m, max_exp, mc);
                     if (sign > 0 && x0_m != 0) x0_m = p - x0_m; // multiply by -1
 
-                    uint64_t b_m = d_mont_mul(base_mod, mc.r2, mc);
+                    uint64_t b_m = d_sparse_mont_mul<FAST44>(base_mod, mc.r2, mc);
                     step_m = b_m;
-                    if (stride == 2) step_m = d_mont_mul(step_m, step_m, mc);
-                    jump_m = d_mont_pow_rep(step_m, static_cast<uint64_t>(blockDim.x), mc);
+                    if (stride == 2) step_m = d_sparse_mont_mul<FAST44>(step_m, step_m, mc);
+                    jump_m = d_sparse_mont_pow_rep<FAST44>(step_m, static_cast<uint64_t>(blockDim.x), mc);
 
                     const uint64_t delta_raw = stride * static_cast<uint64_t>(blockDim.x);
                     const uint64_t delta = delta_raw < p ? delta_raw : delta_raw % p;
-                    delta_a_m = d_mont_mul(delta, mc.r2, mc);
+                    delta_a_m = d_sparse_mont_mul<FAST44>(delta, mc.r2, mc);
                     valid_prime = 1;
                 }
             }
@@ -2236,18 +2247,14 @@ __global__ void gncwsieve_dense_kernel(
             uint64_t idx = candidate_count - 1 - t;
             uint64_t a = max_a - t * stride;
 
-            // x(t) = x(0) * (b^stride)^t.  Computing this per lane costs only
-            // O(log blockDim) dependent steps instead of the old 255-deep
-            // thread-0 chain for a 256-thread block.
-            uint64_t lane_step = d_mont_pow_rep(step_m, t, mc);
-            uint64_t x_m = d_mont_mul(x0_m, lane_step, mc);
+            uint64_t lane_step = d_sparse_mont_pow_rep<FAST44>(step_m, t, mc);
+            uint64_t x_m = d_sparse_mont_mul<FAST44>(x0_m, lane_step, mc);
             const uint64_t a_mod = a < p ? a : a % p;
-            uint64_t a_m = d_mont_mul(a_mod, mc.r2, mc);
+            uint64_t a_m = d_sparse_mont_mul<FAST44>(a_mod, mc.r2, mc);
 
             for (;;) {
                 const uint64_t wi = idx >> 5;
                 const uint32_t mask = UINT32_C(1) << (idx & 31);
-                // Avoid the ordinary sieve special case where the candidate itself equals p.
                 if (x_m == a_m && (term_bits[wi] & mask)) {
                     const uint64_t exponent = exponent_offset > 0 ? a + 1
                                               : exponent_offset < 0 ? a - 1
@@ -2264,7 +2271,7 @@ __global__ void gncwsieve_dense_kernel(
                 if (idx < static_cast<uint64_t>(blockDim.x)) break;
                 idx -= static_cast<uint64_t>(blockDim.x);
                 a -= stride * static_cast<uint64_t>(blockDim.x);
-                x_m = d_mont_mul(x_m, jump_m, mc);
+                x_m = d_sparse_mont_mul<FAST44>(x_m, jump_m, mc);
                 a_m = (a_m >= delta_a_m) ? (a_m - delta_a_m)
                                          : (a_m + (p - delta_a_m));
             }
@@ -2492,6 +2499,10 @@ __global__ void gncwsieve_sparse_hotgap_kernel(
     const uint32_t tid = threadIdx.x;
     const uint64_t first_pi = static_cast<uint64_t>(blockIdx.x) * blockDim.x + tid;
     const uint64_t pi_stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+    const uint64_t warp_id = first_pi >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint64_t cold_rows = (max_gap > HOT_GAPS) ? static_cast<uint64_t>(max_gap - HOT_GAPS) : 0ULL;
+    uint64_t* const warp_cold = gap_x_table + (warp_id * cold_rows) * 32ULL;
 
     for (uint64_t pi = first_pi; pi < prime_count; pi += pi_stride) {
         const uint64_t p = primes[pi];
@@ -2520,10 +2531,10 @@ __global__ void gncwsieve_sparse_hotgap_kernel(
                 if (g <= HOT_GAPS) {
                     hot_gap_mul[(static_cast<uint64_t>(g) - 1ULL) * blockDim.x + tid] = power_m;
                 } else {
-                    gap_x_table[(static_cast<uint64_t>(g) - 1ULL) * prime_count + pi] = power_m;
+                    warp_cold[(static_cast<uint64_t>(g - HOT_GAPS - 1u)) * 32ULL + lane] = power_m;
                 }
             } else {
-                gap_x_table[(static_cast<uint64_t>(g) - 1ULL) * prime_count + pi] = power_m;
+                warp_cold[(static_cast<uint64_t>(g) - 1ULL) * 32ULL + lane] = power_m;
             }
         }
 
@@ -2555,9 +2566,9 @@ __global__ void gncwsieve_sparse_hotgap_kernel(
                 if constexpr (HOT_GAPS != 0) {
                     x_mul_m = gap <= HOT_GAPS
                         ? hot_gap_mul[(static_cast<uint64_t>(gap) - 1ULL) * blockDim.x + tid]
-                        : gap_x_table[(static_cast<uint64_t>(gap) - 1ULL) * prime_count + pi];
+                        : warp_cold[(static_cast<uint64_t>(gap - HOT_GAPS - 1u)) * 32ULL + lane];
                 } else {
-                    x_mul_m = gap_x_table[(static_cast<uint64_t>(gap) - 1ULL) * prime_count + pi];
+                    x_mul_m = warp_cold[(static_cast<uint64_t>(gap) - 1ULL) * 32ULL + lane];
                 }
                 x = d_sparse_mont_mul<FAST44>(x, x_mul_m, mc);
                 a_cur -= stride * static_cast<uint64_t>(gap);
@@ -2579,9 +2590,9 @@ __global__ void gncwsieve_sparse_hotgap_kernel(
                 if constexpr (HOT_GAPS != 0) {
                     x_mul_m = gap <= HOT_GAPS
                         ? hot_gap_mul[(static_cast<uint64_t>(gap) - 1ULL) * blockDim.x + tid]
-                        : gap_x_table[(static_cast<uint64_t>(gap) - 1ULL) * prime_count + pi];
+                        : warp_cold[(static_cast<uint64_t>(gap - HOT_GAPS - 1u)) * 32ULL + lane];
                 } else {
-                    x_mul_m = gap_x_table[(static_cast<uint64_t>(gap) - 1ULL) * prime_count + pi];
+                    x_mul_m = warp_cold[(static_cast<uint64_t>(gap) - 1ULL) * 32ULL + lane];
                 }
                 x = d_sparse_mont_mul<FAST44>(x, x_mul_m, mc);
                 const uint64_t delta_raw = stride * static_cast<uint64_t>(gap);
@@ -2981,11 +2992,19 @@ public:
         } else {
             const int grid_blocks = static_cast<int>(std::min<uint64_t>(
                 static_cast<uint64_t>(grid_block_limit_), static_cast<uint64_t>(prime_count)));
-            gncwsieve_dense_kernel<<<grid_blocks, kernel_threads_, 0, s.stream>>>(
-                s.d_primes.ptr, prime_count,
-                p_.opt.base, mode_offset(p_.opt.mode), mode_sign(p_.opt.mode),
-                p_.opt.min_a, p_.opt.max_a, p_.stride, p_.candidate_count,
-                d_terms_.ptr, d_factor_.ptr, s.d_removed.ptr);
+            if (primes[prime_count - 1] < (UINT64_C(1) << 44)) {
+                gncwsieve_dense_kernel<true><<<grid_blocks, kernel_threads_, 0, s.stream>>>(
+                    s.d_primes.ptr, prime_count,
+                    p_.opt.base, mode_offset(p_.opt.mode), mode_sign(p_.opt.mode),
+                    p_.opt.min_a, p_.opt.max_a, p_.stride, p_.candidate_count,
+                    d_terms_.ptr, d_factor_.ptr, s.d_removed.ptr);
+            } else {
+                gncwsieve_dense_kernel<false><<<grid_blocks, kernel_threads_, 0, s.stream>>>(
+                    s.d_primes.ptr, prime_count,
+                    p_.opt.base, mode_offset(p_.opt.mode), mode_sign(p_.opt.mode),
+                    p_.opt.min_a, p_.opt.max_a, p_.stride, p_.candidate_count,
+                    d_terms_.ptr, d_factor_.ptr, s.d_removed.ptr);
+            }
             CUDA_CHECK(cudaGetLastError());
         }
         CUDA_CHECK(cudaEventRecord(s.kernel_done, s.stream));
@@ -3079,9 +3098,22 @@ private:
 
     void ensure_sparse_table_capacity(Slot& s, size_t chunk_primes) {
         if (!sparse_mode_) return;
-        const size_t rows = sparse_direct_gap8_
-            ? static_cast<size_t>(sparse_max_gap_)
-            : static_cast<size_t>(sparse_gap_count_);
+        if (sparse_direct_gap8_) {
+            const size_t cold_rows = (sparse_max_gap_ > p_.opt.sparse_hot_gaps)
+                ? static_cast<size_t>(sparse_max_gap_ - p_.opt.sparse_hot_gaps) : 0u;
+            if (cold_rows == 0) return;
+            const uint64_t needed_blocks =
+                (static_cast<uint64_t>(chunk_primes) + static_cast<uint64_t>(kernel_threads_) - 1ULL) /
+                static_cast<uint64_t>(kernel_threads_);
+            const size_t grid_blocks = static_cast<size_t>(std::max<uint64_t>(1ULL, std::min<uint64_t>(
+                static_cast<uint64_t>(grid_block_limit_), needed_blocks)));
+            const size_t active_threads = grid_blocks * static_cast<size_t>(kernel_threads_);
+            const size_t needed = active_threads * cold_rows;
+            if (s.d_gap_x_table.count >= needed) return;
+            s.d_gap_x_table.allocate(needed);
+            return;
+        }
+        const size_t rows = static_cast<size_t>(sparse_gap_count_);
         if (rows == 0) return;
         if (chunk_primes > std::numeric_limits<size_t>::max() / rows)
             fail("Sparse x-only gap table size overflow");

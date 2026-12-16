@@ -34,10 +34,11 @@ __device__ __forceinline__ uint32_t d_mont32_ninv(uint32_t n) {
 __device__ __forceinline__ uint32_t d_mont32_mul(uint32_t a, uint32_t b, uint32_t p, uint32_t ninv) {
     const uint64_t t = static_cast<uint64_t>(a) * b;
     const uint32_t m = static_cast<uint32_t>(t) * ninv;
-    const uint64_t u = t + static_cast<uint64_t>(m) * p;
-    uint32_t r = static_cast<uint32_t>(u >> 32);
-    if (r >= p) r -= p;
-    return r;
+    const uint64_t mp = static_cast<uint64_t>(m) * p;
+    const uint64_t u = t + mp;
+    const uint32_t r = static_cast<uint32_t>(u >> 32);
+    // Capture 64-bit addition carry (u < t): true quotient is 2^32 + r in [p, 2p), so r - p (mod 2^32) is exact in [0, p)!
+    return (u < t || r >= p) ? (r - p) : r;
 }
 struct Mont32 {
     uint32_t p, ninv, r2, one;
@@ -51,25 +52,38 @@ __device__ __forceinline__ Mont32 d_make_mont32(uint32_t p) {
     return m;
 }
 __device__ __forceinline__ uint32_t d_mont32_pow_reduced(uint32_t a_mod, u64 exp, const Mont32& m) {
-    uint32_t a = d_mont32_mul(a_mod, m.r2, m.p, m.ninv);
-    uint32_t val = m.one;
-    while (exp) {
-        if (exp & 1ULL) val = d_mont32_mul(val, a, m.p, m.ninv);
-        exp >>= 1;
-        if (exp) a = d_mont32_mul(a, a, m.p, m.ninv);
+    if (exp == 0ULL) return m.one;
+    const uint32_t a = d_mont32_mul(a_mod, m.r2, m.p, m.ninv);
+    const int top = 63 - __clzll(exp);
+    uint32_t val = a;
+    for (int bit = top - 1; bit >= 0; --bit) {
+        val = d_mont32_mul(val, val, m.p, m.ninv);
+        if ((exp >> bit) & 1ULL) val = d_mont32_mul(val, a, m.p, m.ninv);
     }
     return val;
 }
+// Zero-division binary modular inverse for odd 32-bit prime p and 0 < a < p:
 __device__ __forceinline__ uint32_t d_inv_mod32_euclid(uint32_t a, uint32_t p) {
-    int64_t t = 0, nt = 1;
-    int64_t r = p, nr = a;
-    while (nr != 0) {
-        int64_t q = r / nr;
-        int64_t tmp = t - q * nt; t = nt; nt = tmp;
-        tmp = r - q * nr; r = nr; nr = tmp;
+    uint32_t u = a, v = p;
+    uint32_t x1 = 1u, x2 = 0u;
+    while (u != 1u && v != 1u) {
+        while ((u & 1u) == 0u) {
+            u >>= 1;
+            x1 = (x1 & 1u) ? static_cast<uint32_t>((static_cast<uint64_t>(x1) + p) >> 1) : (x1 >> 1);
+        }
+        while ((v & 1u) == 0u) {
+            v >>= 1;
+            x2 = (x2 & 1u) ? static_cast<uint32_t>((static_cast<uint64_t>(x2) + p) >> 1) : (x2 >> 1);
+        }
+        if (u >= v) {
+            u -= v;
+            x1 = (x1 >= x2) ? (x1 - x2) : (x1 + p - x2);
+        } else {
+            v -= u;
+            x2 = (x2 >= x1) ? (x2 - x1) : (x2 + p - x1);
+        }
     }
-    if (t < 0) t += p;
-    return static_cast<uint32_t>(t);
+    return (u == 1u) ? x1 : x2;
 }
 __device__ __forceinline__ uint32_t d_mont32_term(u64 a, const Mont32& m) {
     const uint32_t am = (a < m.p) ? static_cast<uint32_t>(a) : static_cast<uint32_t>(a % m.p);
@@ -142,6 +156,124 @@ __device__ __forceinline__ uint64_t fast_mont_mul_2x32(uint64_t a, uint64_t b, u
     uint64_t r = static_cast<uint64_t>(t2) | (static_cast<uint64_t>(t3) << 32);
     if (r >= mod) r -= mod;
     return r;
+}
+__device__ __forceinline__ uint64_t fast_mont_sqr_fast44(uint64_t a, uint64_t mod, uint64_t ninv) {
+    const uint32_t a0 = static_cast<uint32_t>(a), a1 = static_cast<uint32_t>(a >> 32);
+    const uint32_t n0 = static_cast<uint32_t>(mod), n1 = static_cast<uint32_t>(mod >> 32);
+    const uint32_t ni = static_cast<uint32_t>(ninv);
+    const uint64_t p00 = static_cast<uint64_t>(a0) * a0;
+    const uint64_t p01 = static_cast<uint64_t>(a0) * a1;
+    const uint64_t cross = (p00 >> 32) + (p01 << 1);
+    const uint32_t t0 = static_cast<uint32_t>(p00);
+    uint32_t t1 = static_cast<uint32_t>(cross);
+    uint64_t t2 = (cross >> 32) + static_cast<uint64_t>(a1) * a1;
+    const uint32_t m0 = t0 * ni;
+    const uint64_t u0 = static_cast<uint64_t>(t0) + static_cast<uint64_t>(m0) * n0;
+    const uint64_t u1 = static_cast<uint64_t>(t1) + static_cast<uint64_t>(m0) * n1 + (u0 >> 32);
+    t1 = static_cast<uint32_t>(u1); t2 += (u1 >> 32);
+    const uint32_t m1 = t1 * ni;
+    const uint64_t v0 = static_cast<uint64_t>(t1) + static_cast<uint64_t>(m1) * n0;
+    uint64_t r = t2 + static_cast<uint64_t>(m1) * n1 + (v0 >> 32);
+    if (r >= mod) r -= mod;
+    return r;
+}
+__device__ __forceinline__ uint64_t fast_mont_sqr_2x32(uint64_t a, uint64_t mod, uint64_t ninv) {
+    const uint32_t a0 = static_cast<uint32_t>(a), a1 = static_cast<uint32_t>(a >> 32);
+    const uint32_t n0 = static_cast<uint32_t>(mod), n1 = static_cast<uint32_t>(mod >> 32);
+    const uint32_t ni = static_cast<uint32_t>(ninv);
+    const uint64_t p00 = static_cast<uint64_t>(a0) * a0;
+    const uint64_t p01 = static_cast<uint64_t>(a0) * a1;
+    const uint64_t p11 = static_cast<uint64_t>(a1) * a1;
+    const uint32_t t0 = static_cast<uint32_t>(p00);
+    const uint64_t s1 = (p00 >> 32) + (static_cast<uint64_t>(static_cast<uint32_t>(p01)) << 1);
+    uint32_t t1 = static_cast<uint32_t>(s1);
+    const uint64_t s2 = ((p01 >> 32) << 1) + static_cast<uint32_t>(p11) + (s1 >> 32);
+    uint32_t t2 = static_cast<uint32_t>(s2);
+    const uint64_t s3 = (p11 >> 32) + (s2 >> 32);
+    uint32_t t3 = static_cast<uint32_t>(s3);
+    uint32_t m = t0 * ni;
+    uint64_t u = static_cast<uint64_t>(t0) + static_cast<uint64_t>(m) * n0;
+    uint64_t carry = u >> 32;
+    u = static_cast<uint64_t>(t1) + static_cast<uint64_t>(m) * n1 + carry;
+    t1 = static_cast<uint32_t>(u); carry = u >> 32;
+    u = static_cast<uint64_t>(t2) + carry; t2 = static_cast<uint32_t>(u); carry = u >> 32;
+    u = static_cast<uint64_t>(t3) + carry; t3 = static_cast<uint32_t>(u);
+    m = t1 * ni;
+    u = static_cast<uint64_t>(t1) + static_cast<uint64_t>(m) * n0;
+    carry = u >> 32;
+    u = static_cast<uint64_t>(t2) + static_cast<uint64_t>(m) * n1 + carry;
+    t2 = static_cast<uint32_t>(u); carry = u >> 32;
+    u = static_cast<uint64_t>(t3) + carry; t3 = static_cast<uint32_t>(u);
+    uint64_t r = static_cast<uint64_t>(t2) | (static_cast<uint64_t>(t3) << 32);
+    if (r >= mod) r -= mod;
+    return r;
+}
+__device__ __forceinline__ uint64_t d_inv_mod64_fast(uint64_t a, uint64_t p, uint32_t ni32) {
+    uint64_t u = a, v = p;
+    uint64_t x1 = 1ULL, x2 = 0ULL;
+    while (u != 1ULL && v != 1ULL) {
+        if ((u & 1ULL) == 0ULL) {
+            int s = __ffsll(u) - 1;
+            u >>= s;
+            if (s == 1) {
+                x1 = (x1 & 1ULL) ? ((x1 + p) >> 1) : (x1 >> 1);
+            } else {
+                if (s > 31) s = 31;
+                const uint32_t mask = (1u << s) - 1u;
+                const uint32_t k = (static_cast<uint32_t>(x1) * ni32) & mask;
+                const uint64_t prod_lo = static_cast<uint64_t>(k) * p;
+                const uint64_t prod_hi = __umul64hi(static_cast<uint64_t>(k), p);
+                const uint64_t sum_lo = x1 + prod_lo;
+                const uint64_t sum_hi = prod_hi + (sum_lo < x1 ? 1ULL : 0ULL);
+                x1 = (sum_lo >> s) | (sum_hi << (64 - s));
+                if (x1 >= p) x1 -= p;
+            }
+        } else if ((v & 1ULL) == 0ULL) {
+            int s = __ffsll(v) - 1;
+            v >>= s;
+            if (s == 1) {
+                x2 = (x2 & 1ULL) ? ((x2 + p) >> 1) : (x2 >> 1);
+            } else {
+                if (s > 31) s = 31;
+                const uint32_t mask = (1u << s) - 1u;
+                const uint32_t k = (static_cast<uint32_t>(x2) * ni32) & mask;
+                const uint64_t prod_lo = static_cast<uint64_t>(k) * p;
+                const uint64_t prod_hi = __umul64hi(static_cast<uint64_t>(k), p);
+                const uint64_t sum_lo = x2 + prod_lo;
+                const uint64_t sum_hi = prod_hi + (sum_lo < x2 ? 1ULL : 0ULL);
+                x2 = (sum_lo >> s) | (sum_hi << (64 - s));
+                if (x2 >= p) x2 -= p;
+            }
+        } else if (u >= v) {
+            u -= v;
+            x1 = (x1 >= x2) ? (x1 - x2) : (x1 + p - x2);
+        } else {
+            v -= u;
+            x2 = (x2 >= x1) ? (x2 - x1) : (x2 + p - x1);
+        }
+    }
+    return (u == 1ULL) ? x1 : x2;
+}
+__device__ __forceinline__ Mod d_make_mod64(u64 p) {
+    uint32_t inv32 = 1u;
+    const uint32_t p32 = static_cast<uint32_t>(p);
+    #pragma unroll
+    for (int i = 0; i < 5; ++i) inv32 *= 2u - p32 * inv32;
+    u64 inv = inv32;
+    inv *= 2ULL - p * inv;
+    const u64 ninv = u64(0) - inv;
+    const u64 one = (u64(0) - p) % p;
+    u64 r2 = one;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) { r2 += r2; if (r2 >= p) r2 -= p; }
+    if (p < (1ULL << 44)) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) r2 = fast_mont_sqr_fast44(r2, p, ninv);
+    } else {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) r2 = fast_mont_sqr_2x32(r2, p, ninv);
+    }
+    return {p, ninv, r2, one};
 }
 __device__ __forceinline__ uint64_t fast_mont_mul_auto(uint64_t a, uint64_t b, uint64_t mod, uint64_t ninv) {
     if (mod < (1ULL << 44)) return fast_mont_mul_fast44(a, b, mod, ninv);
@@ -265,7 +397,7 @@ struct GpuTierOps<0> {
     using Val = uint32_t;
     using Ctx = Mont32;
     static constexpr unsigned kMaxMonoidTerms = 64u;
-    __device__ __forceinline__ static Ctx make(const Mod& m) { return d_make_mont32(static_cast<uint32_t>(m.p)); }
+    __device__ __forceinline__ static Ctx make(u64 p) { return d_make_mont32(static_cast<uint32_t>(p)); }
     __device__ __forceinline__ static Val one(const Ctx& ctx) { return ctx.one; }
     __device__ __forceinline__ static Val neg_one(const Ctx& ctx) { return ctx.p - ctx.one; }
     __device__ __forceinline__ static u64 prime(const Ctx& ctx) { return ctx.p; }
@@ -274,23 +406,48 @@ struct GpuTierOps<0> {
     __device__ __forceinline__ static Val inv_term(u64 a, const Ctx& ctx) { return d_mont32_inv_term(a, ctx); }
 };
 
+struct Fast44Ctx {
+    u64 p, ninv, r2, one, mu; // mu = floor(2^64 / p) for fast Barrett small-base multiply!
+};
+
 template<>
 struct GpuTierOps<1> {
     using Val = u64;
-    using Ctx = Mod;
+    using Ctx = Fast44Ctx;
     static constexpr unsigned kMaxMonoidTerms = 32u;
-    __device__ __forceinline__ static Ctx make(const Mod& m) { return m; }
+    __device__ __forceinline__ static Ctx make(u64 p) {
+        Mod m = d_make_mod64(p);
+        // Compute mu = floor(2^64 / p): exact for p >= 3 using ((2^64 - p) / p) + 1
+        u64 mu = ((0ULL - p) / p) + 1ULL;
+        return {m.p, m.ninv, m.r2, m.one, mu};
+    }
     __device__ __forceinline__ static Val one(const Ctx& ctx) { return ctx.one; }
     __device__ __forceinline__ static Val neg_one(const Ctx& ctx) { return ctx.p - ctx.one; }
     __device__ __forceinline__ static u64 prime(const Ctx& ctx) { return ctx.p; }
     __device__ __forceinline__ static Val mul(Val a, Val b, const Ctx& ctx) { return fast_mont_mul_fast44(a, b, ctx.p, ctx.ninv); }
     __device__ __forceinline__ static Val pow_red(u64 am, u64 e, const Ctx& ctx) {
-        u64 a = fast_mont_mul_fast44(am, ctx.r2, ctx.p, ctx.ninv);
-        u64 val = ctx.one;
-        while (e) {
-            if (e & 1ULL) val = fast_mont_mul_fast44(val, a, ctx.p, ctx.ninv);
-            e >>= 1;
-            if (e) a = fast_mont_mul_fast44(a, a, ctx.p, ctx.ninv);
+        if (e == 0ULL) return ctx.one;
+        const int top = 63 - __clzll(e);
+        if (am < (1ULL << 20)) {
+            // Fast MSB-first small-base Barrett multiply (2 IMUL vs 10 IMUL) + dedicated squaring!
+            u64 val = fast_mont_mul_fast44(am, ctx.r2, ctx.p, ctx.ninv);
+            for (int bit = top - 1; bit >= 0; --bit) {
+                val = fast_mont_sqr_fast44(val, ctx.p, ctx.ninv);
+                if ((e >> bit) & 1ULL) {
+                    const u64 prod = val * am; // < 2^44 * 2^20 = 2^64 (zero overflow!)
+                    const u64 q = __umul64hi(prod, ctx.mu);
+                    u64 r = prod - q * ctx.p;
+                    if (r >= ctx.p) r -= ctx.p;
+                    val = r;
+                }
+            }
+            return val;
+        }
+        const u64 a = fast_mont_mul_fast44(am, ctx.r2, ctx.p, ctx.ninv);
+        u64 val = a;
+        for (int bit = top - 1; bit >= 0; --bit) {
+            val = fast_mont_sqr_fast44(val, ctx.p, ctx.ninv);
+            if ((e >> bit) & 1ULL) val = fast_mont_mul_fast44(val, a, ctx.p, ctx.ninv);
         }
         return val;
     }
@@ -306,7 +463,7 @@ struct GpuTierOps<1> {
         u64 pm1 = ctx.p - 1ULL;
         u64 e = (a + 1ULL < pm1) ? (a + 1ULL) : ((a + 1ULL) % pm1);
         if (e == 0ULL) return ctx.one;
-        if (e < (ctx.p >> 2)) return pow_red(hd_inv_mod64(am, ctx.p), e, ctx);
+        if (e < (ctx.p >> 2)) return pow_red(d_inv_mod64_fast(am, ctx.p, static_cast<uint32_t>(ctx.ninv)), e, ctx);
         return pow_red(am, pm1 - e, ctx);
     }
 };
@@ -316,18 +473,19 @@ struct GpuTierOps<2> {
     using Val = u64;
     using Ctx = Mod;
     static constexpr unsigned kMaxMonoidTerms = 32u;
-    __device__ __forceinline__ static Ctx make(const Mod& m) { return m; }
+    __device__ __forceinline__ static Ctx make(u64 p) { return d_make_mod64(p); }
     __device__ __forceinline__ static Val one(const Ctx& ctx) { return ctx.one; }
     __device__ __forceinline__ static Val neg_one(const Ctx& ctx) { return ctx.p - ctx.one; }
     __device__ __forceinline__ static u64 prime(const Ctx& ctx) { return ctx.p; }
     __device__ __forceinline__ static Val mul(Val a, Val b, const Ctx& ctx) { return fast_mont_mul_2x32(a, b, ctx.p, ctx.ninv); }
     __device__ __forceinline__ static Val pow_red(u64 am, u64 e, const Ctx& ctx) {
-        u64 a = fast_mont_mul_2x32(am, ctx.r2, ctx.p, ctx.ninv);
-        u64 val = ctx.one;
-        while (e) {
-            if (e & 1ULL) val = fast_mont_mul_2x32(val, a, ctx.p, ctx.ninv);
-            e >>= 1;
-            if (e) a = fast_mont_mul_2x32(a, a, ctx.p, ctx.ninv);
+        if (e == 0ULL) return ctx.one;
+        const u64 a = fast_mont_mul_2x32(am, ctx.r2, ctx.p, ctx.ninv);
+        const int top = 63 - __clzll(e);
+        u64 val = a;
+        for (int bit = top - 1; bit >= 0; --bit) {
+            val = fast_mont_sqr_2x32(val, ctx.p, ctx.ninv);
+            if ((e >> bit) & 1ULL) val = fast_mont_mul_2x32(val, a, ctx.p, ctx.ninv);
         }
         return val;
     }
@@ -343,7 +501,7 @@ struct GpuTierOps<2> {
         u64 pm1 = ctx.p - 1ULL;
         u64 e = (a + 1ULL < pm1) ? (a + 1ULL) : ((a + 1ULL) % pm1);
         if (e == 0ULL) return ctx.one;
-        if (e < (ctx.p >> 2)) return pow_red(hd_inv_mod64(am, ctx.p), e, ctx);
+        if (e < (ctx.p >> 2)) return pow_red(d_inv_mod64_fast(am, ctx.p, static_cast<uint32_t>(ctx.ninv)), e, ctx);
         return pow_red(am, pm1 - e, ctx);
     }
 };
@@ -360,12 +518,12 @@ __device__ __forceinline__ void d_match_tier(const Config& c, const Entry& e, ty
 
 // Requires m.p >= 3 (p == 2 is handled in host/generic path).
 template<int Tier, bool UseMonoid>
-__device__ void d_scan_tier(const Config& c, const Mod& m, const Entry* entries, u64 count,
+__device__ void d_scan_tier(const Config& c, u64 p, const Entry* entries, u64 count,
                             u64* factors, unsigned* changed, void* smem_raw) {
     using Ops = GpuTierOps<Tier>;
     using Val = typename Ops::Val;
-    if (c.terms >= m.p) return;
-    const auto ctx = Ops::make(m);
+    if (c.terms >= p) return;
+    const auto ctx = Ops::make(p);
     const Val v_one = Ops::one(ctx);
 
     if (c.reference) {
@@ -462,7 +620,7 @@ __device__ void d_scan_tier(const Config& c, const Mod& m, const Entry* entries,
                 for (u64 j = 0; j < gap; ++j) {
                     const u64 outgoing = previous + c.step * j;
                     const u64 incoming = outgoing + c.step * c.terms;
-                    if ((outgoing < m.p) ? (outgoing != 0ULL) : ((outgoing % m.p) != 0ULL)) {
+                    if ((outgoing < p) ? (outgoing != 0ULL) : ((outgoing % p) != 0ULL)) {
                         product = Ops::mul(product, Ops::inv_term(outgoing, ctx), ctx);
                     } else {
                         --zeros;

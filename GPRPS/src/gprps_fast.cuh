@@ -34,7 +34,7 @@ inline cpp_int fast_mul_cpu(const cpp_int& a, const cpp_int& b) {
     export_bits(a < 0 ? cpp_int(-a) : a, std::back_inserter(la), 16, false);
     if (!sq) export_bits(b < 0 ? cpp_int(-b) : b, std::back_inserter(lb), 16, false);
     const size_t na = la.size(), nb = sq ? na : lb.size();
-    if (std::min(na, nb) > 190000) return a * b;
+    if (std::min(na, nb) > 4000000) return a * b;
     size_t L = 1; while (L < na + nb) L <<= 1;
     if (L > (1u << 22)) return a * b;
     auto pm = [](uint32_t x, uint64_t e, uint32_t p) {
@@ -2645,21 +2645,30 @@ __global__ __launch_bounds__(128, 4) void crt_mont_fold_general_kernel(
         const int64_t mul_lo = (c == 1) ? -static_cast<int64_t>(D) : static_cast<int64_t>(D);
         const int64_t sw64 = static_cast<int64_t>(scale_w);
 
+        const bool has_g3 = (g < 20);
         auto relax_step_pow2 = [&](int idx, uint64_t& c1, uint64_t& c2, uint64_t& c3, uint64_t& s_prev, const uint64_t* shc) -> uint64_t {
             const uint64_t c0 = shc[idx];
-            const uint64_t s0 = (c0 & mask) + ((c1 >> g) & mask) + ((c2 >> g2) & mask) + (c3 >> g3);
+            const uint64_t s0 = (c0 & mask) + ((c1 >> g) & mask) + ((c2 >> g2) & mask) + (has_g3 ? (c3 >> g3) : 0ull);
             const uint64_t v = (s0 & mask) + (s_prev >> g);
             s_prev = s0; c3 = c2; c2 = c1; c1 = c0;
             return v;
+        };
+        auto divmod_lt4rad = [rad](uint64_t s0, uint64_t& rem_out) -> uint64_t {
+            uint64_t q0 = 0, r = s0;
+            const uint64_t two_rad = rad << 1;
+            if (r >= two_rad) { r -= two_rad; q0 += 2; }
+            if (r >= rad)  { r -= rad;  q0 += 1; }
+            rem_out = r;
+            return q0;
         };
         auto relax_step_gen = [&](int idx, uint64_t& s_prev_q, const uint4* sh) -> uint64_t {
             const uint64_t s0 = static_cast<uint64_t>(sh[idx].x)
                               + static_cast<uint64_t>(sh[idx - 1].y)
                               + static_cast<uint64_t>(sh[idx - 2].z)
                               + static_cast<uint64_t>(sh[idx - 3].w);
-            uint32_t rem0 = 0;
-            const uint64_t q0 = divmod_u64_barrett(s0, rad, rad_recip, rem0);
-            const uint64_t v = static_cast<uint64_t>(rem0) + s_prev_q;
+            uint64_t rem0 = 0;
+            const uint64_t q0 = divmod_lt4rad(s0, rem0);
+            const uint64_t v = rem0 + s_prev_q;
             s_prev_q = q0;
             return v;
         };
@@ -2668,15 +2677,15 @@ __global__ __launch_bounds__(128, 4) void crt_mont_fold_general_kernel(
         uint64_t hc3=0, hc2=0, hc1=0, hs_prev=0;
         if constexpr (IsPow2Radix) {
             uint64_t lc4 = shc_lo[base0 - 4]; lc3 = shc_lo[base0 - 3]; lc2 = shc_lo[base0 - 2]; lc1 = shc_lo[base0 - 1];
-            ls_prev = (lc1 & mask) + ((lc2 >> g) & mask) + ((lc3 >> g2) & mask) + (lc4 >> g3);
+            ls_prev = (lc1 & mask) + ((lc2 >> g) & mask) + ((lc3 >> g2) & mask) + (has_g3 ? (lc4 >> g3) : 0ull);
             uint64_t hc4 = shc_hi[base0 - 4]; hc3 = shc_hi[base0 - 3]; hc2 = shc_hi[base0 - 2]; hc1 = shc_hi[base0 - 1];
-            hs_prev = (hc1 & mask) + ((hc2 >> g) & mask) + ((hc3 >> g2) & mask) + (hc4 >> g3);
+            hs_prev = (hc1 & mask) + ((hc2 >> g) & mask) + ((hc3 >> g2) & mask) + (has_g3 ? (hc4 >> g3) : 0ull);
         } else {
-            uint32_t dummy = 0;
+            uint64_t dummy = 0;
             const uint64_t ls0 = static_cast<uint64_t>(sh_lo[base0 - 1].x) + sh_lo[base0 - 2].y + sh_lo[base0 - 3].z + sh_lo[base0 - 4].w;
-            ls_prev = divmod_u64_barrett(ls0, rad, rad_recip, dummy);
+            ls_prev = divmod_lt4rad(ls0, dummy);
             const uint64_t hs0 = static_cast<uint64_t>(sh_hi[base0 - 1].x) + sh_hi[base0 - 2].y + sh_hi[base0 - 3].z + sh_hi[base0 - 4].w;
-            hs_prev = divmod_u64_barrett(hs0, rad, rad_recip, dummy);
+            hs_prev = divmod_lt4rad(hs0, dummy);
         }
 
         if (is_full8) {

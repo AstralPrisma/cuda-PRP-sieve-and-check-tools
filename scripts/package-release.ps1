@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string]$SuiteVersion = "v2026.12.15",
+    [string]$SuiteVersion = "v2026.12.17",
     [string]$RawDirectory = (Join-Path $PSScriptRoot "..\release-assets\raw"),
     [string]$OutputDirectory = (Join-Path $PSScriptRoot "..\release-assets\packages"),
     [string]$BuildMetadataPath = "",
@@ -16,19 +16,19 @@ $releaseRoot = [IO.Path]::GetFullPath((Join-Path $repoDirectory "release-assets"
 $stagingPath = Join-Path $releaseRoot "package-staging"
 $architectures = @("sm_86", "sm_89", "sm_100", "sm_120")
 $versions = [ordered]@{
-    GFPS = "4.9"
-    GPRPS = "2.8"
-    PRPS = "2.8"
-    GFPPS = "1.5"
-    GFNSV = "1.3"
-    GPRSV_K = "2.5"
-    GPRSV_N = "1.2"
-    GNCWSV = "1.2.1"
-    GHCWSV = "1.6"
-    GHCWPS = "1.6"
-    CSPS = "1.4"
-    CSSV = "1.4"
-    GFPDIVSV = "1.3"
+    GFPS = "4.10"
+    GPRPS = "2.9"
+    PRPS = "2.9"
+    GFPPS = "1.6"
+    GFNSV = "1.4"
+    GPRSV_K = "2.6"
+    GPRSV_N = "1.3"
+    GNCWSV = "1.2.2"
+    GHCWSV = "1.7"
+    GHCWPS = "1.7"
+    CSPS = "1.5"
+    CSSV = "1.5"
+    GFPDIVSV = "1.4"
 }
 $selected = [ordered]@{}
 foreach ($tool in $Tools) { $selected[$tool] = $versions[$tool] }

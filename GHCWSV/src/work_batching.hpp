@@ -27,7 +27,9 @@ public:
     std::size_t basis() const { return basis_; }
 private:
     std::uint64_t choose(std::size_t n_values) const {
-        return std::min(limit_, std::max<std::uint64_t>(1, budget_ / n_values));
+        // Keep >= 4096 primes/batch (bounded by limit_) so large n_values (500k..1M) never starve GPU SMs!
+        const std::uint64_t min_gpu_batch = std::min<std::uint64_t>(limit_, 4096ULL);
+        return std::min(limit_, std::max<std::uint64_t>(min_gpu_batch, budget_ / n_values));
     }
     std::uint64_t limit_, selected_;
     std::size_t basis_;

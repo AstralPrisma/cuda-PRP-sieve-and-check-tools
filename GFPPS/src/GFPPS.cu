@@ -301,7 +301,7 @@ int run(int argc,char** argv) {
         ++done;
         const bool report_due=done-last_progress>=progress;
         const bool checkpoint_due=!checkpoint.empty() && every && done-last_saved>=every;
-        if((done-start_done)%2048==0 || done==limit || report_due || checkpoint_due) {
+        if((done-start_done)%16384==0 || done==limit || report_due || checkpoint_due) {
             gpu.check();
             if(checkpoint_due) { save("periodic"); last_saved=done; }
             if(report_due || done==limit) {

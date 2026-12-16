@@ -109,9 +109,13 @@ __device__ __noinline__ void record_ghcw_hit(uint32_t b, uint32_t n_val, uint64_
 struct PrepPrime {
     uint64_t p, ninv, rmod, r2, step;
 };
+__device__ __forceinline__ uint64_t d_gcd64(uint64_t a, uint64_t b) {
+    while (b) { uint64_t t = a % b; a = b; b = t; }
+    return a;
+}
 template<bool Fast44, bool UseTransform, bool HasCoeffs>
 __global__ void prepare_ghcw_primes_kernel(const uint64_t* __restrict__ primes, size_t count,
-        uint32_t b, PrepPrime* __restrict__ out) {
+        uint32_t b, uint32_t b_odd, bool coprime_odd_b, PrepPrime* __restrict__ out) {
     const size_t stride = size_t(blockDim.x) * gridDim.x;
     for (size_t pi = size_t(blockIdx.x) * blockDim.x + threadIdx.x; pi < count; pi += stride) {
         const uint64_t p = primes[pi];
@@ -127,7 +131,21 @@ __global__ void prepare_ghcw_primes_kernel(const uint64_t* __restrict__ primes, 
             const uint64_t e = inverse_exponent(b, p - 1);
             step = e ? gh_pow_t<Fast44>(bm, p - 1 - e, mc) : 0ULL;
         } else {
-            step = gh_mul_t<Fast44>(b_mod, mc.r2, mc);
+            const uint64_t bm = gh_mul_t<Fast44>(b_mod, mc.r2, mc);
+            // Exact q-th power residue skip: since every surviving n has gcd(n, b_odd) == 1
+            // and odd G = gcd(b_odd, p-1) divides b and (p-1)/2, any solution requires
+            // (b^n * n^b)^((p-1)/G) = (b^((p-1)/G))^n == (+-1)^((p-1)/G) = 1 (mod p),
+            // hence b^((p-1)/G) == 1 (mod p)! Skips (G-1)/G of all direct primes in 1 powm!
+            if (coprime_odd_b && b_odd > 1u) {
+                const uint64_t G = d_gcd64(static_cast<uint64_t>(b_odd), p - 1ULL);
+                if (G > 1ULL) {
+                    if (gh_pow_t<Fast44>(bm, (p - 1ULL) / G, mc) != mc.rmod) {
+                        out[pi].p = 0;
+                        continue;
+                    }
+                }
+            }
+            step = bm;
         }
         out[pi] = {mc.mod, mc.ninv, mc.rmod, mc.r2, step};
     }
@@ -136,6 +154,7 @@ __global__ void prepare_ghcw_primes_kernel(const uint64_t* __restrict__ primes, 
 template<bool Fast44, bool UseTransform, bool HasCoeffs>
 __global__ void sieve_kernel_opt(const PrepPrime* __restrict__ prep, size_t count,
         const uint32_t* __restrict__ ns, size_t nc, uint32_t b, uint32_t sign_mask,
+        bool even_gaps,
         uint32_t* __restrict__ alive, uint64_t* __restrict__ factors,
         const uint64_t* __restrict__ coefficients, unsigned* __restrict__ changed) {
     constexpr size_t tile = 1024;
@@ -163,17 +182,20 @@ __global__ void sieve_kernel_opt(const PrepPrime* __restrict__ prep, size_t coun
         const uint64_t p = pp.p;
         if (p == 0) continue;
         const Mont64 mc{p, pp.ninv, pp.r2, pp.rmod};
-        const uint64_t s1 = pp.step;
+        const uint64_t s1_raw = pp.step;
         if constexpr (UseTransform) {
-            if (s1 == 0) continue;
+            if (s1_raw == 0) continue;
         }
-        const uint64_t s2 = gh_mul_t<Fast44>(s1, s1, mc);
-        const uint64_t s3 = gh_mul_t<Fast44>(s2, s1, mc);
-        const uint64_t s4 = gh_mul_t<Fast44>(s2, s2, mc);
-        const uint64_t s5 = gh_mul_t<Fast44>(s4, s1, mc);
-        const uint64_t s6 = gh_mul_t<Fast44>(s4, s2, mc);
-        const uint64_t s7 = gh_mul_t<Fast44>(s4, s3, mc);
-        const uint64_t s8 = gh_mul_t<Fast44>(s4, s4, mc);
+        // When all gaps are even (always true for odd b!), step unit is step^2 so 8 cached entries cover gaps 2..16 (and 2-mul covers up to 32)!
+        const uint64_t u1 = even_gaps ? gh_mul_t<Fast44>(s1_raw, s1_raw, mc) : s1_raw;
+        const uint64_t u2 = gh_mul_t<Fast44>(u1, u1, mc);
+        const uint64_t u3 = gh_mul_t<Fast44>(u2, u1, mc);
+        const uint64_t u4 = gh_mul_t<Fast44>(u2, u2, mc);
+        const uint64_t u5 = gh_mul_t<Fast44>(u4, u1, mc);
+        const uint64_t u6 = gh_mul_t<Fast44>(u4, u2, mc);
+        const uint64_t u7 = gh_mul_t<Fast44>(u4, u3, mc);
+        const uint64_t u8 = gh_mul_t<Fast44>(u4, u4, mc);
+        const uint64_t s1 = s1_raw;
 
         uint64_t value = gh_pow_t<Fast44>(s1, sh_ns[0], mc);
         const bool fast_b2_direct = (!HasCoeffs && !UseTransform && b == 2u);
@@ -233,19 +255,36 @@ __global__ void sieve_kernel_opt(const PrepPrime* __restrict__ prep, size_t coun
             }
             if (k + 1 < tile_n) {
                 const uint32_t gap = sh_gap[k];
-                uint64_t mult;
-                switch (gap) {
-                    case 1: mult = s1; break;
-                    case 2: mult = s2; break;
-                    case 3: mult = s3; break;
-                    case 4: mult = s4; break;
-                    case 5: mult = s5; break;
-                    case 6: mult = s6; break;
-                    case 7: mult = s7; break;
-                    case 8: mult = s8; break;
-                    default: mult = gh_pow_t<Fast44>(s1, gap, mc); break;
+                const uint32_t g = even_gaps ? (gap >> 1) : gap;
+                if (g <= 8u) {
+                    uint64_t mult;
+                    switch (g) {
+                        case 1u: mult = u1; break;
+                        case 2u: mult = u2; break;
+                        case 3u: mult = u3; break;
+                        case 4u: mult = u4; break;
+                        case 5u: mult = u5; break;
+                        case 6u: mult = u6; break;
+                        case 7u: mult = u7; break;
+                        default: mult = u8; break;
+                    }
+                    value = gh_mul_t<Fast44>(value, mult, mc);
+                } else if (g <= 16u) {
+                    uint64_t mult;
+                    switch (g - 8u) {
+                        case 1u: mult = u1; break;
+                        case 2u: mult = u2; break;
+                        case 3u: mult = u3; break;
+                        case 4u: mult = u4; break;
+                        case 5u: mult = u5; break;
+                        case 6u: mult = u6; break;
+                        case 7u: mult = u7; break;
+                        default: mult = u8; break;
+                    }
+                    value = gh_mul_t<Fast44>(gh_mul_t<Fast44>(value, u8, mc), mult, mc);
+                } else {
+                    value = gh_mul_t<Fast44>(value, gh_pow_t<Fast44>(u1, g, mc), mc);
                 }
-                value = gh_mul_t<Fast44>(value, mult, mc);
             }
         }
     }
@@ -546,39 +585,55 @@ int run(int argc,char** argv){
        batch.count=ghcw_work::next_chunk(produced.count,cursor,sizing.selected());
        auto begin=std::chrono::steady_clock::now();size_t count=q.ns.size();
        alive.resize(count);fs.resize(2*count);
+       static bool cached_coprime_odd_b = false;
+       static bool cached_even_gaps = false;
+       static bool cached_coeffs_uploaded = false;
+       static uint32_t cached_b_odd = 0;
        if(!resident_host_cache||resident_dirty){
            CUDA_CHECK(cudaMemcpy(dn.p,q.ns.data(),count*4,cudaMemcpyHostToDevice));
            CUDA_CHECK(cudaMemcpy(da.p,q.masks.data(),count*4,cudaMemcpyHostToDevice));
-           CUDA_CHECK(cudaMemset(df.p,0,count*16));resident_dirty=false;
+           CUDA_CHECK(cudaMemset(df.p,0,count*16));
+           cached_b_odd = q.b;
+           while (cached_b_odd > 0u && (cached_b_odd & 1u) == 0u) cached_b_odd >>= 1;
+           cached_coprime_odd_b = (cached_b_odd > 1u);
+           cached_even_gaps = (count >= 2);
+           for (size_t i = 0; i < count; ++i) {
+               if (cached_coprime_odd_b && std::gcd(q.ns[i], cached_b_odd) > 1u) cached_coprime_odd_b = false;
+               if (cached_even_gaps && i > 0 && ((q.ns[i] - q.ns[i - 1]) & 1u) != 0u) cached_even_gaps = false;
+           }
+           cached_coeffs_uploaded = false;
+           resident_dirty=false;
        }
        if(resident_host_cache)CUDA_CHECK(cudaMemset(d_changed.p,0,sizeof(unsigned)));
-       size_t root_count=0;std::vector<uint64_t> ordered,coefficients;
-       // When every n^b fits below this batch's smallest prime, coefficients
-       // can be prepared once on the CPU and compared directly without a pow.
-       if(o.algorithm=="auto" && power_capped(q.ns.back(),q.b,batch.first()-1)<batch.first()) {
-           coefficients.reserve(count);for(auto n:q.ns)coefficients.push_back(power_capped(n,q.b,batch.first()-1));
+       size_t root_count=0;std::vector<uint64_t> ordered;
+       const bool use_coeffs = (o.algorithm=="auto" && power_capped(q.ns.back(),q.b,batch.first()-1)<batch.first());
+       if(use_coeffs && !cached_coeffs_uploaded) {
+           std::vector<uint64_t> coefficients;
+           coefficients.reserve(count);
+           for(auto n:q.ns)coefficients.push_back(power_capped(n,q.b,batch.first()-1));
            CUDA_CHECK(cudaMemcpy(dc.p,coefficients.data(),count*8,cudaMemcpyHostToDevice));
+           cached_coeffs_uploaded = true;
        }
-       if(coefficients.empty() && (o.algorithm=="transform" || (o.algorithm=="auto" && q.b>=3 && count>=24)) && (q.b&1)) {
+       if(!use_coeffs && (o.algorithm=="transform" || (o.algorithm=="auto" && q.b>=3 && count>=24)) && (q.b&1)) {
            ordered.assign(batch.data,batch.data+batch.count);
            auto cut=std::partition(ordered.begin(),ordered.end(),[&](uint64_t p){return p>2 && q.b%p && std::gcd(uint64_t(q.b),p-1)==1;});
            root_count=size_t(cut-ordered.begin());
        }
        CUDA_CHECK(cudaMemcpy(dp.p,ordered.empty()?batch.data:ordered.data(),batch.count*8,cudaMemcpyHostToDevice));
        const bool fast44_batch = (batch.last() < (1ULL << 44));
-       const bool has_coeffs = !coefficients.empty();
+       const bool has_coeffs = use_coeffs;
        auto launch_prep=[&](size_t pi,size_t np,bool direct){
            if(!np)return;
            const unsigned pblocks = unsigned(std::max<size_t>(1, (np + 127) / 128));
            if (has_coeffs) {
-               if (fast44_batch) prepare_ghcw_primes_kernel<true, false, true><<<pblocks, 128>>>(dp.p+pi, np, q.b, d_prep.p+pi);
-               else prepare_ghcw_primes_kernel<false, false, true><<<pblocks, 128>>>(dp.p+pi, np, q.b, d_prep.p+pi);
+               if (fast44_batch) prepare_ghcw_primes_kernel<true, false, true><<<pblocks, 128>>>(dp.p+pi, np, q.b, cached_b_odd, cached_coprime_odd_b, d_prep.p+pi);
+               else prepare_ghcw_primes_kernel<false, false, true><<<pblocks, 128>>>(dp.p+pi, np, q.b, cached_b_odd, cached_coprime_odd_b, d_prep.p+pi);
            } else if (!direct) {
-               if (fast44_batch) prepare_ghcw_primes_kernel<true, true, false><<<pblocks, 128>>>(dp.p+pi, np, q.b, d_prep.p+pi);
-               else prepare_ghcw_primes_kernel<false, true, false><<<pblocks, 128>>>(dp.p+pi, np, q.b, d_prep.p+pi);
+               if (fast44_batch) prepare_ghcw_primes_kernel<true, true, false><<<pblocks, 128>>>(dp.p+pi, np, q.b, cached_b_odd, cached_coprime_odd_b, d_prep.p+pi);
+               else prepare_ghcw_primes_kernel<false, true, false><<<pblocks, 128>>>(dp.p+pi, np, q.b, cached_b_odd, cached_coprime_odd_b, d_prep.p+pi);
            } else {
-               if (fast44_batch) prepare_ghcw_primes_kernel<true, false, false><<<pblocks, 128>>>(dp.p+pi, np, q.b, d_prep.p+pi);
-               else prepare_ghcw_primes_kernel<false, false, false><<<pblocks, 128>>>(dp.p+pi, np, q.b, d_prep.p+pi);
+               if (fast44_batch) prepare_ghcw_primes_kernel<true, false, false><<<pblocks, 128>>>(dp.p+pi, np, q.b, cached_b_odd, cached_coprime_odd_b, d_prep.p+pi);
+               else prepare_ghcw_primes_kernel<false, false, false><<<pblocks, 128>>>(dp.p+pi, np, q.b, cached_b_odd, cached_coprime_odd_b, d_prep.p+pi);
            }
            CUDA_CHECK(cudaGetLastError());
        };
@@ -594,21 +649,20 @@ int run(int argc,char** argv){
                 const uint64_t* cptr = has_coeffs ? (dc.p + offset) : nullptr;
                 unsigned* chptr = resident_host_cache ? d_changed.p : nullptr;
                 if (has_coeffs) {
-                    if (fast44_batch) sieve_kernel_opt<true, false, true><<<grid, o.threads>>>(d_prep.p+pi,np,dn.p+offset,take,q.b,q.sign_mask(),da.p+offset,df.p+2*offset,cptr,chptr);
-                    else sieve_kernel_opt<false, false, true><<<grid, o.threads>>>(d_prep.p+pi,np,dn.p+offset,take,q.b,q.sign_mask(),da.p+offset,df.p+2*offset,cptr,chptr);
+                    if (fast44_batch) sieve_kernel_opt<true, false, true><<<grid, o.threads>>>(d_prep.p+pi,np,dn.p+offset,take,q.b,q.sign_mask(),cached_even_gaps,da.p+offset,df.p+2*offset,cptr,chptr);
+                    else sieve_kernel_opt<false, false, true><<<grid, o.threads>>>(d_prep.p+pi,np,dn.p+offset,take,q.b,q.sign_mask(),cached_even_gaps,da.p+offset,df.p+2*offset,cptr,chptr);
                 } else if (!direct) {
-                    if (fast44_batch) sieve_kernel_opt<true, true, false><<<grid, o.threads>>>(d_prep.p+pi,np,dn.p+offset,take,q.b,q.sign_mask(),da.p+offset,df.p+2*offset,nullptr,chptr);
-                    else sieve_kernel_opt<false, true, false><<<grid, o.threads>>>(d_prep.p+pi,np,dn.p+offset,take,q.b,q.sign_mask(),da.p+offset,df.p+2*offset,nullptr,chptr);
+                    if (fast44_batch) sieve_kernel_opt<true, true, false><<<grid, o.threads>>>(d_prep.p+pi,np,dn.p+offset,take,q.b,q.sign_mask(),cached_even_gaps,da.p+offset,df.p+2*offset,nullptr,chptr);
+                    else sieve_kernel_opt<false, true, false><<<grid, o.threads>>>(d_prep.p+pi,np,dn.p+offset,take,q.b,q.sign_mask(),cached_even_gaps,da.p+offset,df.p+2*offset,nullptr,chptr);
                 } else {
-                    if (fast44_batch) sieve_kernel_opt<true, false, false><<<grid, o.threads>>>(d_prep.p+pi,np,dn.p+offset,take,q.b,q.sign_mask(),da.p+offset,df.p+2*offset,nullptr,chptr);
-                    else sieve_kernel_opt<false, false, false><<<grid, o.threads>>>(d_prep.p+pi,np,dn.p+offset,take,q.b,q.sign_mask(),da.p+offset,df.p+2*offset,nullptr,chptr);
+                    if (fast44_batch) sieve_kernel_opt<true, false, false><<<grid, o.threads>>>(d_prep.p+pi,np,dn.p+offset,take,q.b,q.sign_mask(),cached_even_gaps,da.p+offset,df.p+2*offset,nullptr,chptr);
+                    else sieve_kernel_opt<false, false, false><<<grid, o.threads>>>(d_prep.p+pi,np,dn.p+offset,take,q.b,q.sign_mask(),cached_even_gaps,da.p+offset,df.p+2*offset,nullptr,chptr);
                 }
-                CUDA_CHECK(cudaGetLastError());CUDA_CHECK(cudaDeviceSynchronize());
+                CUDA_CHECK(cudaGetLastError());
             };
-           // Keep each warp on one arithmetic path. The original sorted batch
-           // boundary is committed only after BOTH groups and all tiles finish.
            launch(0,root_count,false);launch(root_count,batch.count-root_count,true);
        }
+       CUDA_CHECK(cudaDeviceSynchronize());
        unsigned changed=1;
        if(resident_host_cache)CUDA_CHECK(cudaMemcpy(&changed,d_changed.p,sizeof(changed),cudaMemcpyDeviceToHost));
        if(changed){

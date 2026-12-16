@@ -69,11 +69,7 @@
 #endif
 
 namespace gprn_cuda {
-#ifdef _WIN32
 static bool bulk_prime_copy = true;
-#else
-static bool bulk_prime_copy = false;
-#endif
 constexpr uint64_t KMAX_MAX = (UINT64_C(1) << 62);
 constexpr uint64_t PMAX_MAX = (UINT64_C(1) << 62) - 1;
 constexpr uint32_t BMAX_MAX = (UINT32_C(1) << 31);
@@ -1755,8 +1751,9 @@ struct TermsHeader {
     bool has_plus = false;
     bool has_minus = false;
     bool native = false;
-    bool independent = false;   // rows carry their sign
-    bool sign_plus = true;      // native independent: enabled signs
+    bool independent = false;
+    bool has_row_sign = false;
+    bool sign_plus = true;
     bool sign_minus = true;
     uint64_t nmin = 0;
     uint64_t nmax = 0;
@@ -1807,17 +1804,24 @@ static TermsHeader parse_terms_header(const std::string& raw_line) {
         if (std::regex_search(comment, s, std::regex(R"(signs=([a-z]+))"))) {
             const std::string signs = s[1];
             h.independent = true;
+            h.has_row_sign = true;
             h.sign_plus = signs != "minus";
             h.sign_minus = signs != "plus";
         } else {
             h.independent = false;
+            h.has_row_sign = false;
         }
     } else {
         // Plain ABC form, e.g. srsieve2 output: "ABC 12345*2^$a-1 // Sieved to 1e6"
         std::smatch s;
-        if (std::regex_search(comment, s, std::regex(R"(Sieved\s+to\s+([0-9]+))", std::regex::icase)))
-            h.sieved_to = std::stoull(s[1]);
+        if (std::regex_search(comment, s, std::regex(R"(Sieved\s+to\s+([0-9]+(?:\.[0-9]+)?(?:[eE][+]?[0-9]+)?))", std::regex::icase)))
+            h.sieved_to = parse_u64(s[1].str(), 1, PMAX_MAX, "sieved_to");
         h.independent = !(h.has_plus && h.has_minus);
+        h.has_row_sign = false;
+        if (h.independent) {
+            h.sign_plus = h.has_plus;
+            h.sign_minus = h.has_minus;
+        }
     }
     return h;
 }
@@ -1836,11 +1840,13 @@ static void scan_term_rows(const std::string& filename, const TermsHeader& h,
         uint64_t n = 0;
         if (!(iss >> n)) fail("Malformed terms line: " + line);
         int c = 0;
-        if (h.independent) {
+        if (h.has_row_sign) {
             std::string sign;
             if (!(iss >> sign) || (sign != "+1" && sign != "-1"))
                 fail("Independent terms rows require n and +1/-1: " + line);
             c = sign == "+1" ? 1 : -1;
+        } else if (h.independent) {
+            c = h.sign_plus ? 1 : -1;
         }
         fn(n, c);
         ++rows;
@@ -2443,31 +2449,53 @@ __global__ void gprn_bsgs_kernel(
         const uint64_t p = primes[pi];
         if (p < 3 || (a.base % p) == 0 || (a.k % p) == 0) continue;
 
-        const Mont64 mc = d_make_mont(p);
-        const uint64_t base_m = d_to_mont(a.base, mc);
-        uint64_t f = 0, g0 = 0;
+        // Fast setup: fold k into baby-steps (v_j = k*b^j) so giant-steps need ONLY b^{-1} via O(1) d_inverse_base_large (ZERO p-2 Fermat inversion!)
+        Mont64 mc;
+        uint64_t base_m = 0, km = 0, f = 0, g0 = 0;
         if (lane == 0) {
-            const uint64_t bm = d_pow_mont_m<Mode>(base_m, m, mc);          // b^m
-            const uint64_t km = d_to_mont(a.k % p, mc);
-            const uint64_t inv = d_pow_mont_m<Mode>(
-                d_prod_mul_m<Mode>(bm, km, mc), p - 2, mc);                 // 1/(b^m*k)
-            f = d_prod_mul_m<Mode>(inv, km, mc);                            // b^-m
-            const uint64_t c = d_prod_mul_m<Mode>(inv, bm, mc);             // k^-1
-            const uint64_t fq = (a.q == 0) ? mc.rmod : d_pow_mont_m<Mode>(f, a.q, mc);
-            g0 = d_prod_mul_m<Mode>(c, fq, mc);                             // k^-1 * b^-base_n
+            mc = d_make_mont(p);
+            const uint64_t b_mod = (static_cast<uint64_t>(a.base) < p) ? static_cast<uint64_t>(a.base) : (static_cast<uint64_t>(a.base) % p);
+            const uint64_t k_mod = (a.k < p) ? a.k : (a.k % p);
+            base_m = d_prod_mul_m<Mode>(b_mod, mc.r2, mc);
+            km = d_prod_mul_m<Mode>(k_mod, mc.r2, mc);
+            const uint64_t inv_b = (static_cast<uint64_t>(a.base) < p)
+                ? d_inverse_base_large(a.base, p)
+                : static_cast<uint64_t>(d_inverse_u32(static_cast<uint32_t>(b_mod), static_cast<uint32_t>(p)));
+            const uint64_t inv_bm = d_prod_mul_m<Mode>(inv_b, mc.r2, mc);
+            f = d_pow_mont_m<Mode>(inv_bm, m, mc);                          // b^-m
+            g0 = (a.q == 0) ? mc.rmod : d_pow_mont_m<Mode>(f, a.q, mc);     // b^-base_n
         }
-        f = __shfl_sync(0xffffffffU, f, 0);
-        g0 = __shfl_sync(0xffffffffU, g0, 0);
+        mc.mod  = p;
+        mc.ninv = __shfl_sync(0xffffffffU, mc.ninv, 0);
+        mc.rmod = __shfl_sync(0xffffffffU, mc.rmod, 0);
+        mc.r2   = __shfl_sync(0xffffffffU, mc.r2, 0);
+        base_m  = __shfl_sync(0xffffffffU, base_m, 0);
+        km      = __shfl_sync(0xffffffffU, km, 0);
+        f       = __shfl_sync(0xffffffffU, f, 0);
+        g0      = __shfl_sync(0xffffffffU, g0, 0);
 
         for (uint32_t s = lane; s < 2 * m; s += 32) tab[s] = TAB_EMPTY32;
         __syncwarp();
 
-        const uint64_t step32 = d_pow_mont_m<Mode>(base_m, 32, mc);         // b^32
-        uint64_t v = d_pow_mont_m<Mode>(base_m, lane, mc);                  // b^lane
+        // Branchless 5-step warp prefix product for b^lane and b^32!
+        uint64_t bl = (lane == 0) ? mc.rmod : base_m;
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const uint64_t prev = __shfl_up_sync(0xffffffffU, bl, off);
+            if (lane >= off) bl = d_prod_mul_m<Mode>(bl, prev, mc);
+        }
+        const uint64_t step32 = __shfl_sync(0xffffffffU, d_prod_mul_m<Mode>(bl, base_m, mc), 31);
+        const bool want_minus = (a.mode == 0) || ((a.sign_mask & 1u) != 0u);
+        const bool want_plus  = (a.mode == 0) || ((a.sign_mask & 2u) != 0u);
+        const bool dual_canon = want_minus && want_plus;
+
+        uint64_t v = d_prod_mul_m<Mode>(km, bl, mc);                        // k * b^lane
         for (uint32_t j = lane; j < m; j += 32) {
-            const uint32_t key = static_cast<uint32_t>(v) & TAB_KEY_MASK;
+            // For dual-sign mode on odd p, canon(v) = (v&1)?(p-v):v maps {v, p-v} to 1 slot -> halves probes!
+            const uint64_t hv = (dual_canon && (v & 1ULL)) ? (p - v) : v;
+            const uint32_t key = static_cast<uint32_t>(hv) & TAB_KEY_MASK;
             const uint32_t entry = (j << 16) | key;
-            uint32_t slot = d_table_slot(v, mask);
+            uint32_t slot = d_table_slot(hv, mask);
             for (uint32_t probes = 0; probes <= mask; ++probes) {
                 const uint32_t old = tab[slot];
                 if (old == TAB_EMPTY32) {
@@ -2488,15 +2516,44 @@ __global__ void gprn_bsgs_kernel(
         }
         __syncwarp();
 
-        const uint64_t fl = d_pow_mont_m<Mode>(f, lane, mc);                // f^lane
-        const uint64_t f32 = d_pow_mont_m<Mode>(f, 32, mc);                 // f^32
+        // Branchless 5-step warp prefix product for f^lane and f^32!
+        uint64_t fl = (lane == 0) ? mc.rmod : f;
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const uint64_t prev = __shfl_up_sync(0xffffffffU, fl, off);
+            if (lane >= off) fl = d_prod_mul_m<Mode>(fl, prev, mc);
+        }
+        const uint64_t f32 = __shfl_sync(0xffffffffU, d_prod_mul_m<Mode>(fl, f, mc), 31);
         uint64_t g = d_prod_mul_m<Mode>(g0, fl, mc);
-        const bool want_minus = (a.mode == 0) || ((a.sign_mask & 1u) != 0u);
-        const bool want_plus  = (a.mode == 0) || ((a.sign_mask & 2u) != 0u);
+
         for (uint64_t i = lane; i < a.giants; i += 32) {
-            for (int sign = -1; sign <= 1; sign += 2) {
-                if (sign < 0 ? !want_minus : !want_plus) continue;
-                const uint64_t value = sign < 0 ? g : p - g;
+            if (dual_canon) {
+                const uint64_t hg = (g & 1ULL) ? (p - g) : g;
+                const uint32_t key = static_cast<uint32_t>(hg) & TAB_KEY_MASK;
+                uint32_t slot = d_table_slot(hg, mask);
+                for (uint32_t probes = 0; probes <= mask; ++probes) {
+                    const uint32_t e = tab[slot];
+                    if (e == TAB_EMPTY32) break;
+                    if ((e & TAB_KEY_MASK) == key) {
+                        for (uint32_t j = static_cast<uint32_t>(e >> 16);
+                             j != TAB_NONE; j = nxt[j]) {
+                            const uint64_t vj = d_prod_mul_m<Mode>(km, d_pow_mont_m<Mode>(base_m, j, mc), mc);
+                            int sign = 0;
+                            if (vj == g) sign = -1;
+                            else if (vj == p - g) sign = +1;
+                            else continue;
+                            const uint64_t n = a.base_n + i * static_cast<uint64_t>(m) + j;
+                            if (n < a.nmin || n > a.nmax) continue;
+                            if (d_term_equals_prime(p, a.k, a.base, n, sign)) continue;
+                            d_clear_candidate(a, p, n, sign);
+                        }
+                        break;
+                    }
+                    slot = (slot + 1) & mask;
+                }
+            } else {
+                const int sign = want_minus ? -1 : +1;
+                const uint64_t value = (sign < 0) ? g : (p - g);
                 const uint32_t key = static_cast<uint32_t>(value) & TAB_KEY_MASK;
                 uint32_t slot = d_table_slot(value, mask);
                 for (uint32_t probes = 0; probes <= mask; ++probes) {
@@ -2505,7 +2562,8 @@ __global__ void gprn_bsgs_kernel(
                     if ((e & TAB_KEY_MASK) == key) {
                         for (uint32_t j = static_cast<uint32_t>(e >> 16);
                              j != TAB_NONE; j = nxt[j]) {
-                            if (d_pow_mont_m<Mode>(base_m, j, mc) != value) continue;
+                            const uint64_t vj = d_prod_mul_m<Mode>(km, d_pow_mont_m<Mode>(base_m, j, mc), mc);
+                            if (vj != value) continue;
                             const uint64_t n = a.base_n + i * static_cast<uint64_t>(m) + j;
                             if (n < a.nmin || n > a.nmax) continue;
                             if (d_term_equals_prime(p, a.k, a.base, n, sign)) continue;

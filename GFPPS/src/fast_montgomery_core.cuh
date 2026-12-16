@@ -1318,7 +1318,7 @@ __device__ __forceinline__ void tile2048_plane(
     dft8_dif_const<Tr>(x); dft8_dif_const<Tr>(x + 8);
     if constexpr (DifOnly) {
         #pragma unroll
-        for (int t = 0; t < 16; ++t) r[base + cpos + t] = shoup_mul2<P>(x[t], scale_inv);
+        for (int t = 0; t < 16; ++t) r[base + tid + (t << 7)] = shoup_mul2<P>(x[t], scale_inv);
         return;
     }
     if constexpr (Square) {
@@ -1326,7 +1326,7 @@ __device__ __forceinline__ void tile2048_plane(
         for (int t = 0; t < 16; ++t) { const uint32_t v = x[t]; x[t] = mont_mul<P, NPRIME>(v, shoup_mul2<P>(v, scale_inv)); }
     } else {
         #pragma unroll
-        for (int t = 0; t < 16; ++t) x[t] = mont_mul<P, NPRIME>(x[t], mul[base + cpos + t]);
+        for (int t = 0; t < 16; ++t) x[t] = mont_mul<P, NPRIME>(x[t], mul[base + tid + (t << 7)]);
     }
     dft8_dit_const<Tr>(x); dft8_dit_const<Tr>(x + 8);
     #pragma unroll
@@ -1401,7 +1401,7 @@ __device__ __forceinline__ void tile4096_plane(
     dft16_dif_const<Tr>(x);
     if constexpr (DifOnly) {
         #pragma unroll
-        for (int t = 0; t < 16; ++t) r[base + cpos + t] = shoup_mul2<P>(x[t], scale_inv);
+        for (int t = 0; t < 16; ++t) r[base + tid + (t << 8)] = shoup_mul2<P>(x[t], scale_inv);
         return;
     }
     if constexpr (Square) {
@@ -1409,7 +1409,7 @@ __device__ __forceinline__ void tile4096_plane(
         for (int t = 0; t < 16; ++t) { const uint32_t v = x[t]; x[t] = mont_mul<P, NPRIME>(v, shoup_mul2<P>(v, scale_inv)); }
     } else {
         #pragma unroll
-        for (int t = 0; t < 16; ++t) x[t] = mont_mul<P, NPRIME>(x[t], mul[base + cpos + t]);
+        for (int t = 0; t < 16; ++t) x[t] = mont_mul<P, NPRIME>(x[t], mul[base + tid + (t << 8)]);
     }
     dft16_dit_const<Tr>(x);
     #pragma unroll
@@ -1857,20 +1857,31 @@ __global__ void resolve_and_patch_unsigned_kernel(
     }
 }
 
-// Single-block warp-shuffle block-carry-in resolver (supports up to 1024 blocks = 20M+ bits)!
+// Multi-block chunked warp-shuffle block-carry-in resolver (supports arbitrary num_blocks -> 50M+ digits!)
 template<bool CyclicWrap>
 __global__ void resolve_unsigned_block_cin_kernel(
     const UCarryMap* __restrict__ block_maps,
     uint64_t* __restrict__ block_cin_out,
     int num_blocks) {
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-    const int num_warps = (num_blocks + 31) >> 5;
+    const int nthreads = blockDim.x;
+    const int chunk = (num_blocks + nthreads - 1) / nthreads;
+    const int start = tid * chunk;
+    const int end = min(num_blocks, start + chunk);
+    const int active_chunks = (num_blocks + chunk - 1) / chunk;
+    const int num_warps = (active_chunks + 31) >> 5;
     __shared__ UCarryMap warp_agg[32];
     __shared__ uint64_t sh_wrap;
 
-    UCarryMap v = (tid < num_blocks) ? block_maps[tid] : UCarryMap{0, UINT64_MAX};
+    UCarryMap v{0, UINT64_MAX};
+    if (start < end) {
+        v = block_maps[start];
+        for (int i = start + 1; i < end; ++i) {
+            v = compose_ucm(v, block_maps[i]);
+        }
+    }
     UCarryMap wscan = warp_scan_ucm(v, lane);
-    const int last_lane = min(31, num_blocks - 1 - (warp << 5));
+    const int last_lane = min(31, active_chunks - 1 - (warp << 5));
     if (warp < num_warps && lane == last_lane) warp_agg[warp] = wscan;
     __syncthreads();
 
@@ -1888,16 +1899,19 @@ __global__ void resolve_unsigned_block_cin_kernel(
     }
     __syncthreads();
 
-    UCarryMap total_incl = (warp > 0 && tid < num_blocks) ? compose_ucm(warp_agg[warp - 1], wscan) : wscan;
+    UCarryMap total_incl = (warp > 0 && tid < active_chunks) ? compose_ucm(warp_agg[warp - 1], wscan) : wscan;
     UCarryMap prev_in_warp = shfl_up_ucm(total_incl, 1);
-    if (tid < num_blocks) {
+    if (start < end) {
         const uint64_t wrap_in = CyclicWrap ? sh_wrap : 0ull;
         uint64_t cin = wrap_in;
         if (tid > 0) {
             UCarryMap excl = (lane == 0) ? warp_agg[warp - 1] : prev_in_warp;
             cin = eval_ucm(excl, wrap_in);
         }
-        block_cin_out[tid] = cin;
+        for (int i = start; i < end; ++i) {
+            block_cin_out[i] = cin;
+            if (i + 1 < end) cin = eval_ucm(block_maps[i], cin);
+        }
     }
 }
 
@@ -2243,12 +2257,15 @@ struct NttPlan {
         auto max_fused_G = [](int r) { return (r == 1) ? 8 : (r == 3) ? 7 : 6; };
 
         if (s >= 11) {
-            // Pick tile_log in {11, 12}: require total len >= 2^18 for tile4096 so high-SM GPUs stay saturated.
-            if (allow_topfuse && s >= 16 && ((om << s) >= (1 << 18)) && (s - 12) >= 4 && (s - 12) <= max_fused_G(om)) {
+            int sm_count = 32;
+            { int dev = 0; cudaDeviceProp pr{}; if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&pr, dev) == cudaSuccess) sm_count = pr.multiProcessorCount; }
+            // Keep exact 2^18 threshold on <=64-SM GPUs (e.g. RTX 4060); require 2^19 on >=80-SM GPUs (RTX 4090/5090) so all SMs stay saturated!
+            const int min_len_t12 = (sm_count >= 80) ? (1 << 19) : (1 << 18);
+            if (allow_topfuse && s >= 16 && ((om << s) >= min_len_t12) && (s - 12) >= 4 && (s - 12) <= max_fused_G(om)) {
                 tile_log = 12;
             } else if (allow_topfuse && (s - 11) >= 4 && (s - 11) <= max_fused_G(om)) {
                 tile_log = 11;
-            } else if (s >= 12 && ((om << s) >= (1 << 18)) && om == 3 && ((s - 12) % 4) == 1) {
+            } else if (s >= 12 && ((om << s) >= min_len_t12) && om == 3 && ((s - 12) % 4) == 1) {
                 tile_log = 12;
             } else {
                 tile_log = 11;

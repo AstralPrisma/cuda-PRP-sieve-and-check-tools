@@ -204,42 +204,99 @@ uint64_t apply(State& s,const cpp_int& a,const std::vector<Hit>& hits,std::ofstr
 // Encode factorial prime valuations as binary-weight groups. This avoids
 // multiplying n-1 ordinary factorial factors for every sieve prime.
 // For primorials every valuation is1, so one packed prime group remains.
-gfpdiv_cuda::Groups product_groups(const State& s,const Integer& exact,bool raw) {
- gfpdiv_cuda::Groups low_to_high(1);std::vector<uint64_t> packed(1,1);
- auto add=[&](size_t bit,uint64_t factor){
-  if(low_to_high.size()<=bit){low_to_high.resize(bit+1);packed.resize(bit+1,1);}
-  auto& current=packed[bit];
-  constexpr uint64_t PACK_LIMIT = (UINT64_C(1) << 62) - 1ULL;
-  if(current>PACK_LIMIT/factor){low_to_high[bit].push_back(current);current=1;}
-  current*=factor;
+std::vector<uint64_t> export_limbs64(const Integer& x) {
+ if(x<=1)return {};
+ std::vector<uint64_t> out;
+#ifdef GFPDIVSV_USE_GMP
+ size_t nwords=(mpz_sizeinbase(x.backend().data(),2)+63)/64;
+ out.resize(nwords,0ULL);
+ size_t cnt=0;
+ mpz_export(out.data(),&cnt,-1,sizeof(uint64_t),0,0,x.backend().data());
+ out.resize(cnt);
+#else
+ boost::multiprecision::export_bits(x,std::back_inserter(out),64,false);
+#endif
+ return out;
+}
+Integer import_limbs64(const std::vector<uint64_t>& v) {
+ if(v.empty())return Integer(1);
+ Integer x=0;
+#ifdef GFPDIVSV_USE_GMP
+ mpz_import(x.backend().data(),v.size(),-1,sizeof(uint64_t),0,0,v.data());
+#else
+ boost::multiprecision::import_bits(x,v.begin(),v.end(),64,false);
+#endif
+ return x;
+}
+gfpdiv_cuda::ReverseHornerPlan product_plan(const State& s,const Integer& exact,bool raw) {
+ gfpdiv_cuda::ReverseHornerPlan plan;
+ auto prod_tree=[&](const std::vector<uint64_t>& vals) -> Integer {
+  if(vals.empty())return Integer(1);
+  // Pre-pack 64-bit sub-products to reduce tree leaves by ~3x
+  std::vector<uint64_t> packed;
+  uint64_t cur=1;
+  for(uint64_t v:vals){
+   if(cur>UINT64_MAX/v){packed.push_back(cur);cur=1;}
+   cur*=v;
+  }
+  if(cur!=1)packed.push_back(cur);
+  std::function<Integer(size_t,size_t)> mul=[&](size_t lo,size_t hi)->Integer{
+   if(stopped())throw std::runtime_error("interrupted product tree");
+   if(hi-lo<16){Integer p=1;for(size_t i=lo;i<hi;++i)p*=packed[i];return p;}
+   size_t mid=lo+(hi-lo)/2;
+   return mul(lo,mid)*mul(mid,hi);
+  };
+  return mul(0,packed.size());
  };
- if(raw){for(auto factor:gfpps_model::factors(s.n,s.family,stopped))add(0,factor);}
- else{
+ if(raw || s.family=='#'){
+  // Primorial or raw: exact mother product is ALREADY constructed on host -> 1 single full-64b group!
+  plan.binary_groups.push_back(export_limbs64(exact));
+ }else{
+  // Factorial: exact-multiplicity prefix groups for v=1..31 (ZERO valuation duplication on ~97% of primes!)
+  // + binary-weight groups for high valuations v >= 32!
+  constexpr size_t V_MAX = 31;
+  std::vector<std::vector<uint64_t>> by_mult(V_MAX+1);
+  std::vector<std::vector<uint64_t>> bin_lo_hi;
   auto primes=gfpps_model::factors(s.n,'#',stopped);
   for(auto prime:primes){
    if(stopped())throw std::runtime_error("interrupted product encoding");
-   uint64_t valuation=1;
-   if(s.family=='!'){valuation=0;for(uint64_t q=s.n/prime;q;q/=prime)valuation+=q;}
-   for(size_t bit=0;valuation;++bit,valuation>>=1)if(valuation&1)add(bit,prime);
+   uint64_t val=0;for(uint64_t q=s.n/prime;q;q/=prime)val+=q;
+   if(val<=V_MAX){
+    by_mult[val].push_back(prime);
+   }else{
+    for(size_t bit=0;val;++bit,val>>=1){
+     if(val&1){
+      if(bin_lo_hi.size()<=bit)bin_lo_hi.resize(bit+1);
+      bin_lo_hi[bit].push_back(prime);
+     }
+    }
+   }
+  }
+  for(size_t b=bin_lo_hi.size();b>0;--b){
+   plan.binary_groups.push_back(export_limbs64(prod_tree(bin_lo_hi[b-1])));
+  }
+  size_t top_v=V_MAX;
+  while(top_v>0 && by_mult[top_v].empty())--top_v;
+  for(size_t v=top_v;v>=1;--v){
+   plan.mult_groups.push_back(export_limbs64(prod_tree(by_mult[v])));
   }
  }
- for(size_t i=0;i<packed.size();++i)if(packed[i]!=1)low_to_high[i].push_back(packed[i]);
- gfpdiv_cuda::Groups result(low_to_high.rbegin(),low_to_high.rend());
- // Prove the representation equals the independently built GMP/Boost mother
- // product before uploading it. No GPU result is trusted for this equality.
- std::function<Integer(const std::vector<uint64_t>&,size_t,size_t)> multiply_words;
- multiply_words=[&](const std::vector<uint64_t>& v,size_t lo,size_t hi)->Integer{
-  if(stopped())throw std::runtime_error("interrupted product representation validation");
-  if(hi-lo<16){Integer p=1;for(size_t i=lo;i<hi;++i)p*=v[i];return p;}
-  size_t mid=lo+(hi-lo)/2;Integer left=multiply_words(v,lo,mid),right=multiply_words(v,mid,hi);return left*right;
- };
+ // Prove the Reverse-Horner limb plan equals the independently built mother product BEFORE GPU upload!
  Integer reconstructed=1;
- for(const auto& group:result){reconstructed*=reconstructed;reconstructed*=multiply_words(group,0,group.size());}
- if(reconstructed!=exact)throw std::runtime_error("CUDA product representation mismatch");
- size_t words=0;for(const auto& group:result)words+=group.size();
- std::cout<<"CUDA product: groups="<<result.size()<<", words="<<words
-          <<", encoding="<<(raw?"raw-packed":"prime-valuation-binary")<<", exact_host_equality=yes\n";
- return result;
+ for(const auto& g:plan.binary_groups){reconstructed*=reconstructed;if(!g.empty())reconstructed*=import_limbs64(g);}
+ if(!plan.mult_groups.empty()){
+  Integer S=1,A=1;
+  for(const auto& g:plan.mult_groups){if(!g.empty())S*=import_limbs64(g);A*=S;}
+  reconstructed*=A;
+ }
+ if(reconstructed!=exact)throw std::runtime_error("CUDA Reverse-Horner product representation mismatch");
+ size_t limbs=0;
+ for(const auto& g:plan.binary_groups)limbs+=g.size();
+ for(const auto& g:plan.mult_groups)limbs+=g.size();
+ std::cout<<"CUDA product: bin_groups="<<plan.binary_groups.size()<<", mult_groups="<<plan.mult_groups.size()
+          <<", limbs64="<<limbs<<", encoding="<<(raw?"raw-rh64":s.family=='#'?"primorial-rh64":"exact-mult-rh64")
+          <<", exact_host_equality=yes\n";
+ return plan;
 }
 void verify_gpu_hits(const State& s,const Integer& a,const std::vector<Hit>& hits) {
  if(hits.empty())return;
@@ -256,20 +313,24 @@ void verify_gpu_hits(const State& s,const Integer& a,const std::vector<Hit>& hit
   for(auto [p,value]:checked)moduli.push_back(p);
   std::vector<uint64_t> values(moduli.size(), 0);
   const size_t nthr = (moduli.size() >= 64) ? std::min<size_t>(8, std::max<size_t>(1, std::thread::hardware_concurrency())) : 1;
-  if(nthr > 1){
-   std::vector<std::thread> pool;
-   const size_t step = (moduli.size() + nthr - 1) / nthr;
-   for(size_t t = 0; t < nthr; ++t){
-    size_t lo = t * step, hi = std::min(moduli.size(), lo + step);
-    if(lo >= hi) break;
-    pool.emplace_back([&, lo, hi](){
-     std::vector<uint64_t> sub(moduli.begin() + lo, moduli.begin() + hi);
-     auto res = remainders(a, sub);
-     for(size_t k = 0; k < res.size(); ++k) values[lo + k] = res[k];
-    });
-   }
-   for(auto& th : pool) th.join();
-  } else {
+   if(nthr > 1){
+    std::vector<std::thread> pool;
+    std::vector<std::exception_ptr> errs(nthr);
+    const size_t step = (moduli.size() + nthr - 1) / nthr;
+    for(size_t t = 0; t < nthr; ++t){
+     size_t lo = t * step, hi = std::min(moduli.size(), lo + step);
+     if(lo >= hi) break;
+     pool.emplace_back([&, lo, hi, t](){
+      try {
+       std::vector<uint64_t> sub(moduli.begin() + lo, moduli.begin() + hi);
+       auto res = remainders(a, sub);
+       for(size_t k = 0; k < res.size(); ++k) values[lo + k] = res[k];
+      } catch(...) { errs[t] = std::current_exception(); }
+     });
+    }
+    for(auto& th : pool) th.join();
+    for(auto& ep : errs) if(ep) std::rethrow_exception(ep);
+   } else {
    values = remainders(a, moduli);
   }
   size_t i=0;
@@ -607,7 +668,7 @@ int run(int argc,char**argv){
  if(o.input.empty()){std::cout<<"checking primes cancelled by each divisor...\n";auto hits=cancellation_checks(s,a);removed+=apply(s,exact,hits,log);s.p=s.n;}
  auto save=[&](){if(log.is_open()){log.flush();if(!log)throw std::runtime_error("factor log flush failed");}atomic_write(output,s.encode());std::cout<<"checkpoint: saved p="<<s.p<<", survivors="<<s.count()<<", file="<<o.output<<"\n";};
  save();auto last_save=Clock::now(),last_report=Clock::now();
- auto gpu=std::make_unique<gfpdiv_cuda::Backend>(product_groups(s,a,o.gpu_product=="raw"),int(o.device),int(o.gpu_chains),uint32_t(o.gpu_tile));
+ auto gpu=std::make_unique<gfpdiv_cuda::Backend>(product_plan(s,a,o.gpu_product=="raw"),int(o.device),int(o.gpu_chains),uint32_t(o.gpu_tile));
  std::cout<<"host_integer_backend="
 #ifdef GFPDIVSV_USE_GMP
  <<"GMP exact construction/verification"

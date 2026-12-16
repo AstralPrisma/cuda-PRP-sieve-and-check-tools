@@ -46,7 +46,7 @@ bool alias(const std::filesystem::path& a,const std::filesystem::path& b){
 void cuda_ok(cudaError_t e,const char* label){if(e!=cudaSuccess)throw std::runtime_error(std::string(label)+": "+cudaGetErrorString(e));}
 template<class T>struct Device{T* p=nullptr;explicit Device(size_t n){cuda_ok(cudaMalloc(&p,n*sizeof(T)),"allocate");}~Device(){if(p)cudaFree(p);}Device(const Device&)=delete;};
 template<int Tier,bool UseMonoid>
-__global__ void kernel_tier(Config c,const Mod* primes,size_t n,const Entry* entries,size_t count,u64 chunk,u64* factors,unsigned* changed){
+__global__ void kernel_tier(Config c,const u64* primes,size_t n,const Entry* entries,size_t count,u64 chunk,u64* factors,unsigned* changed){
  extern __shared__ uint64_t smem_u64[];
  size_t k=blockIdx.x*blockDim.x+threadIdx.x;
  u64 offset=u64(blockIdx.y)*chunk;
@@ -127,8 +127,9 @@ int run(int argc,char** argv){if(argc==1){help();return 0;}if(argc==3&&std::stri
  bool gpu=false;
 #ifdef __CUDACC__
  if(o.backend!="cpu"){int devices=0;auto e=cudaGetDeviceCount(&devices);if(e==cudaSuccess&&devices>int(o.device)){cuda_ok(cudaSetDevice(o.device),"select device");gpu=true;}else if(o.backend=="gpu")throw std::runtime_error("requested CUDA device unavailable");}
- std::unique_ptr<Device<u64>> df;std::unique_ptr<Device<Mod>> dp;std::unique_ptr<Device<Entry>> de;std::unique_ptr<Device<unsigned>> d_changed;
- if(gpu){df=std::make_unique<Device<u64>>(s.factors.size());dp=std::make_unique<Device<Mod>>(o.batch);de=std::make_unique<Device<Entry>>(count);d_changed=std::make_unique<Device<unsigned>>(1);cuda_ok(cudaMemcpy(df->p,s.factors.data(),s.factors.size()*8,cudaMemcpyHostToDevice),"upload factors");cudaDeviceProp prop{};cuda_ok(cudaGetDeviceProperties(&prop,o.device),"device properties");std::cout<<"device="<<prop.name<<"\n";}
+ std::unique_ptr<Device<u64>> df;std::unique_ptr<Device<u64>> dp;std::unique_ptr<Device<Entry>> de;std::unique_ptr<Device<unsigned>> d_changed;
+ unsigned gpu_sm_count=32;
+ if(gpu){df=std::make_unique<Device<u64>>(s.factors.size());dp=std::make_unique<Device<u64>>(o.batch);de=std::make_unique<Device<Entry>>(count);d_changed=std::make_unique<Device<unsigned>>(1);cuda_ok(cudaMemcpy(df->p,s.factors.data(),s.factors.size()*8,cudaMemcpyHostToDevice),"upload factors");cudaDeviceProp prop{};cuda_ok(cudaGetDeviceProperties(&prop,o.device),"device properties");gpu_sm_count=std::max(1u,unsigned(prop.multiProcessorCount));std::cout<<"device="<<prop.name<<", SMs="<<gpu_sm_count<<"\n";}
 #else
  require(o.backend!="gpu","this build has no CUDA backend");
 #endif
@@ -146,7 +147,6 @@ int run(int argc,char** argv){if(argc==1){help();return 0;}if(argc==3&&std::stri
   if(entries_dirty){rebuild();if(active.empty()){s.frontier=c.pmax;std::cout<<"All eligible candidates already have proper factors; no further arithmetic needed.\n";break;}}
   auto tick=Clock::now();auto ps=generator.next(next_batch);u64 generated_frontier=generator.frontier();size_t used=ps.size();
   if(!ps.empty()){
-   std::vector<Mod> mods;mods.reserve(ps.size());
    size_t gpu_start=0;
    if(gpu && ps[0]==2){
     Mod m2=make_mod(2);
@@ -155,27 +155,29 @@ int run(int argc,char** argv){if(argc==1){help();return 0;}if(argc==3&&std::stri
     if(ch2){cuda_ok(cudaMemcpy(df->p,s.factors.data(),s.factors.size()*8,cudaMemcpyHostToDevice),"sync p=2 factors");rebuild();entries_dirty=true;}
     gpu_start=1;
    }
-   for(size_t pi=gpu_start;pi<ps.size();++pi)mods.push_back(make_mod(ps[pi]));
 #ifdef __CUDACC__
    if(gpu){
-    if(!mods.empty() && !active.empty()){
+    const size_t n_gpu = (ps.size() > gpu_start) ? (ps.size() - gpu_start) : 0;
+    if(n_gpu > 0 && !active.empty()){
      if(entries_dirty){cuda_ok(cudaMemcpy(de->p,active.data(),active.size()*sizeof(Entry),cudaMemcpyHostToDevice),"upload survivors");entries_dirty=false;}
-     cuda_ok(cudaMemcpy(dp->p,mods.data(),mods.size()*sizeof(Mod),cudaMemcpyHostToDevice),"upload primes");
+     cuda_ok(cudaMemcpy(dp->p,ps.data()+gpu_start,n_gpu*sizeof(u64),cudaMemcpyHostToDevice),"upload primes");
      cuda_ok(cudaMemset(d_changed->p,0,sizeof(unsigned)),"clear changed");
+     const unsigned gx=unsigned((n_gpu+127)/128);
+     const unsigned target_blocks=std::max<unsigned>(gpu_sm_count*8u,256u);
+     const unsigned want_gy=(gx>=target_blocks)?1u:std::min<unsigned>(65535u,(target_blocks+gx-1u)/gx);
      const u64 min_chunk=std::max<u64>(o.chunk,c.terms*8ULL);
-     u64 chunk=(mods.size()>=1024)?u64(active.size()):std::max<u64>(min_chunk,(u64(active.size())+65534ULL)/65535ULL);
+     u64 chunk=(want_gy<=1u)?u64(active.size()):std::max<u64>(min_chunk,(u64(active.size())+want_gy-1ULL)/want_gy);
      if(chunk==0)chunk=1;
      const unsigned gy=unsigned((u64(active.size())+chunk-1ULL)/chunk);
-     const unsigned gx=unsigned((mods.size()+127)/128);
-     const u64 max_p=mods.back().p;
+     const u64 max_p=ps.back();
      auto launch_gpu=[&](auto tier_tag){
       constexpr int T=decltype(tier_tag)::value;
       const bool use_monoid=(!c.reference && c.terms>=2 && c.terms<=GpuTierOps<T>::kMaxMonoidTerms);
       if(use_monoid){
        const size_t smem_bytes=size_t(c.terms)*128*sizeof(typename GpuTierOps<T>::Val);
-       kernel_tier<T,true><<<dim3(gx,gy),128,smem_bytes>>>(c,dp->p,mods.size(),de->p,active.size(),chunk,df->p,d_changed->p);
+       kernel_tier<T,true><<<dim3(gx,gy),128,smem_bytes>>>(c,dp->p,n_gpu,de->p,active.size(),chunk,df->p,d_changed->p);
       }else{
-       kernel_tier<T,false><<<dim3(gx,gy),128>>>(c,dp->p,mods.size(),de->p,active.size(),chunk,df->p,d_changed->p);
+       kernel_tier<T,false><<<dim3(gx,gy),128>>>(c,dp->p,n_gpu,de->p,active.size(),chunk,df->p,d_changed->p);
       }
      };
      if(max_p<(u64(1)<<32)) launch_gpu(std::integral_constant<int,0>{});
@@ -202,7 +204,7 @@ int run(int argc,char** argv){if(argc==1){help();return 0;}if(argc==3&&std::stri
 #endif
    {
     auto before=s.factors;
-    used=0;for(const auto& m:mods){hd_scan(c,m,active.data(),active.size(),s.factors.data());++used;if(stopped_now())break;}
+    used=0;for(size_t pi=gpu_start;pi<ps.size();++pi){hd_scan(c,make_mod(ps[pi]),active.data(),active.size(),s.factors.data());++used;if(stopped_now())break;}
     if(used<ps.size())generated_frontier=ps[used-1];
     std::unordered_set<u64> verified;
     for(size_t i=0;i<s.factors.size();++i)if(before[i]!=s.factors[i]){

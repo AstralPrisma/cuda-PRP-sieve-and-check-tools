@@ -4451,7 +4451,7 @@ boost::multiprecision::cpp_int gfps_fast_mul_cpu(const boost::multiprecision::cp
     // 15-bit limbs with P0=943718401 (225*2^22+1), P1=998244353 (119*2^23+1): BOTH divisible by 2^22!
     // P0*P1 = 9.4206e17 supports min(na, nb) <= 850,000 limbs (~25.5M bits = 7.6M digits) up to L = 2^22!
     constexpr uint32_t P0 = 943718401u, G0 = 7u, P1 = 998244353u, G1 = 3u, INV_P0_P1 = 844668317u;
-    if (std::min(na, nb) > 850000) return a * b;
+    if (std::min(na, nb) > 4000000) return a * b;
     size_t L = 1;
     while (L < na + nb) L <<= 1;
     if (L > (size_t(1) << 22) || ((P0 - 1ull) % L) != 0 || ((P1 - 1ull) % L) != 0) return a * b;

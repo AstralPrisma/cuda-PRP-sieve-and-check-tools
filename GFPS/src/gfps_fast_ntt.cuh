@@ -813,7 +813,9 @@ struct FastNegacyclicNtt {
         const bool allow_topfuse = !(std::getenv("GFPS_NO_TOPFUSE") && std::atoi(std::getenv("GFPS_NO_TOPFUSE")) != 0);
 
         // tile_log=12 is faster on RTX 4060 for log_m==16 (0.123s vs 0.126s) AND optimal for Linux MPS multi-lane on 4090/5090!
-        tile_log = (log_m == 11 || log_m == 17) ? 11 : 12;
+        // On small-SM GPUs (e.g. RTX 4060, 24 SMs), tile_log=12 is faster for log_m==16.
+        // On high-SM GPUs (RTX 4090/5090, sm_count >= 80), tile_log=11 doubles blocks for log_m <= 16!
+        tile_log = (log_m == 11 || log_m == 17 || (sm_count >= 80 && log_m <= 16)) ? 11 : 12;
         if (const char* ft = std::getenv("GFPS_FORCE_TILE_LOG")) {
             const int v = std::atoi(ft);
             if ((v == 11 || v == 12) && v <= log_m) tile_log = v;

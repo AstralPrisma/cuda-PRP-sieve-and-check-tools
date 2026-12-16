@@ -1,3 +1,10 @@
+# 2026.12.17
+
+- **Full static-audit bug-fix & cross-GPU optimization release across all 13 public components**
+  (100% bit-exact verified on RTX 4060 Laptop `sm_89` with zero 4060 regressions, plus `sm_count >= 80` RTX 4090/5090 saturation):
+- **Critical bug fixes**: `CSSV 1.5` `d_mont32_mul` 64-bit carry overflow fix (`p in [2.654e9, 4.295e9]`); `GFPPS 1.6 / GHCWPS 1.7 / CSPS 1.5` chunked >10.48M-bit carry-resolve fix; `GPRPS 2.9` v2 Montgomery checkpoint isolation + `b=2^m` shape fix + `g>=22` UB fix + `--duty-percent`; `PRPS 2.9` `g>=22` UB fix; `GFPDIVSV 1.4` thread-safe `Ctrl+C` verify + full `MulMode 0/1/2` + Reverse-Horner selftest; `GPRSV_N 1.3` single-sign ABC resume & sci-notation fix; `GPRSV_K 2.6` `max_k - k` underflow fix; `GNCWSV 1.2.2` `primesieve_version()` ABI guard.
+- **High-ROI speedups**: `GFPDIVSV 1.4` 6-IMUL Reverse-Horner 64-bit REDC + exact-multiplicity factorial groups (**1.73x–2.18x GPU / 3.22x wall**); `GPRSV_K 2.6` `b=2` 0-mul halving + `p > max_k` fast path (**2.17x kernel**); `GHCWSV 1.7` `q`-th power residue skip + `stride=2` 2-level gap cache (**1.60x**); `GPRSV_N 1.3` fold-`k` BSGS + canonical dual-sign probe (**1.57x**); `GFNSV 1.4` Jacobi QNR + Shoup `stride4` (**1.50x GPU**); `CSSV 1.5` MSB-first Barrett + dedicated sqr + GPU `make_mod` + SM `gy` (**1.31x**); `GNCWSV 1.2.2` L2-resident warp-indexed cold-gap table + `Fast44` dense (**+6%**, 20x less L2/VRAM); `CSPS/GFPPS/GHCWPS/GPRPS/GFPS` coalesced spectrum + 4M-limb CPU NTT + `sm_count >= 80` saturation.
+
 # 2026.12.15
 
 - **Full-suite optimization & audit-fix release across all 13 public components**:

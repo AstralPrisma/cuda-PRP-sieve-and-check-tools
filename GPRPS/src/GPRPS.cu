@@ -637,6 +637,7 @@ void checkpoint_sha_u64(CheckpointSha256& sha, uint64_t value) {
 }
 
 struct GprpsCheckpoint {
+    uint32_t version = 1u;
     uint64_t k = 0;
     uint64_t b = 0;
     uint64_t n = 0;
@@ -654,6 +655,7 @@ struct GprpsCheckpoint {
 };
 
 constexpr uint32_t kGprpsCheckpointVersion = 1;
+constexpr uint32_t kGprpsCheckpointVersionFastMont = 2;
 constexpr uint8_t kGprpsCheckpointMagic[8] = {'G', 'S', 'R', 'P', 'C', 'K', '1', 0};
 
 uint32_t checkpoint_c_field(int c) {
@@ -674,7 +676,9 @@ void validate_checkpoint_shape(const GprpsCheckpoint& checkpoint) {
         throw std::runtime_error("checkpoint contains invalid expression metadata");
     }
     checkpoint_c_field(checkpoint.c);
-    if (checkpoint.group_size == 0 || checkpoint.group_size > checkpoint.n ||
+    uint64_t eff_n_lim = checkpoint.n;
+    if (checkpoint.b > 2 && (checkpoint.b & (checkpoint.b - 1)) == 0) { uint64_t m = 0, tb = checkpoint.b; while (tb > 1) { tb >>= 1; ++m; } if (eff_n_lim <= UINT64_MAX / m) eff_n_lim *= m; else eff_n_lim = UINT64_MAX; }
+    if (checkpoint.group_size == 0 || checkpoint.group_size > eff_n_lim ||
         checkpoint.log_len == 0 || checkpoint.log_len > 21 ||
         checkpoint.window_bits == 0 || checkpoint.window_bits > 8) {
         throw std::runtime_error("checkpoint contains invalid representation metadata");
@@ -710,7 +714,7 @@ std::array<uint8_t, 32> gprps_checkpoint_digest(const GprpsCheckpoint& checkpoin
     CheckpointSha256 sha;
     sha.update(domain, sizeof(domain));
     sha.update(kGprpsCheckpointMagic, sizeof(kGprpsCheckpointMagic));
-    checkpoint_sha_u32(sha, kGprpsCheckpointVersion);
+    checkpoint_sha_u32(sha, checkpoint.version);
     checkpoint_sha_u32(sha, checkpoint_c_field(checkpoint.c));
     checkpoint_sha_u32(sha, checkpoint.group_size);
     checkpoint_sha_u32(sha, checkpoint.log_len);
@@ -770,7 +774,7 @@ void write_gprps_checkpoint(const std::string& path, const GprpsCheckpoint& chec
         }
         output.write(reinterpret_cast<const char*>(kGprpsCheckpointMagic),
                      sizeof(kGprpsCheckpointMagic));
-        checkpoint_write_u32(output, kGprpsCheckpointVersion);
+        checkpoint_write_u32(output, checkpoint.version);
         checkpoint_write_u32(output, checkpoint_c_field(checkpoint.c));
         checkpoint_write_u32(output, checkpoint.group_size);
         checkpoint_write_u32(output, checkpoint.log_len);
@@ -865,10 +869,11 @@ GprpsCheckpoint read_gprps_checkpoint(const std::string& path) {
         throw std::runtime_error("unsupported GPRPS checkpoint format: " + path);
     }
     const uint32_t version = checkpoint_read_u32(input, path);
-    if (version != kGprpsCheckpointVersion) {
+    if (version != kGprpsCheckpointVersion && version != kGprpsCheckpointVersionFastMont) {
         throw std::runtime_error("unsupported GPRPS checkpoint version: " + path);
     }
     GprpsCheckpoint checkpoint;
+    checkpoint.version = version;
     checkpoint.c = checkpoint_c_value(checkpoint_read_u32(input, path));
     checkpoint.group_size = checkpoint_read_u32(input, path);
     checkpoint.log_len = checkpoint_read_u32(input, path);
@@ -2849,8 +2854,9 @@ static bool run_gprps_fast_driver(uint64_t k, uint64_t b, uint64_t n, int c, int
                 destroy_g();
                 throw std::runtime_error("checkpoint metadata does not match candidate/witness");
             }
-            // If checkpoint was created by legacy engine (different radix/divisor/active/total_bits), fall back cleanly!
-            if (loaded.group_size != static_cast<uint32_t>(plan.g) ||
+            // Strictly verify Montgomery-domain checkpoint version (v2); v1 ordinary-domain checkpoints fall back cleanly to legacy!
+            if (loaded.version != kGprpsCheckpointVersionFastMont ||
+                loaded.group_size != static_cast<uint32_t>(plan.g) ||
                 loaded.radix != plan.radix ||
                 loaded.divisor != plan.D ||
                 loaded.window_bits != 1u ||
@@ -2881,6 +2887,7 @@ static bool run_gprps_fast_driver(uint64_t k, uint64_t b, uint64_t n, int c, int
             if (!ckpt_enabled) return;
             fast_redc::ck(cudaStreamSynchronize(stream), "ck sync");
             GprpsCheckpoint ck;
+            ck.version = kGprpsCheckpointVersionFastMont;
             ck.k = k; ck.b = b; ck.n = n; ck.witness = check_witness; ck.c = c;
             ck.group_size = static_cast<uint32_t>(plan.g);
             ck.log_len = ck_log_len;
@@ -2915,9 +2922,11 @@ static bool run_gprps_fast_driver(uint64_t k, uint64_t b, uint64_t n, int c, int
                 }
                 uint64_t step = std::min<uint64_t>(report_step, total_bits - done);
                 if (ckpt_enabled && done + step > next_ckpt) step = std::max<uint64_t>(1, next_ckpt - done);
+                const auto duty_t0 = std::chrono::steady_clock::now();
                 do_sqs(step);
                 done += step; sq_cnt += step;
                 fast_redc::ck(cudaStreamSynchronize(stream), "psync");
+                throttle_after_gpu_iteration(duty_t0);
                 if (ckpt_enabled && (done >= next_ckpt || done == total_bits)) {
                     save_fast_ckpt(done, mul_cnt);
                     next_ckpt = done + ckpt_every;

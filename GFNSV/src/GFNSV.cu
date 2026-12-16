@@ -185,12 +185,41 @@ __global__ void prepare(u64 kfirst, unsigned count, unsigned n, u64 bstart,
     for(unsigned s:trial_primes) if(p!=s && p%s==0) return;
     Mont m=make_mont(p);
     if(!prime(p,m)) return;
-    u64 h=0;
-    for(u64 a=2;;++a) {
-        h=mpow(mm(a,m.r2,m),(p-1)>>(n+1),m);
-        u64 x=h;
-        for(unsigned j=0;j<n;++j) x=mm(x,x,m);
-        if(x==p-m.one) break;
+    auto d_jacobi_odd = [](u64 a, u64 mod) -> int {
+        a %= mod;
+        int res = 1;
+        while (a) {
+            unsigned tz = __ffsll(static_cast<long long>(a)) - 1u;
+            if (tz) {
+                a >>= tz;
+                if ((tz & 1u) && ((mod & 7ULL) == 3ULL || (mod & 7ULL) == 5ULL)) res = -res;
+            }
+            u64 tmp = a; a = mod; mod = tmp;
+            if ((a & 3ULL) == 3ULL && (mod & 3ULL) == 3ULL) res = -res;
+            a %= mod;
+        }
+        return (mod == 1ULL) ? res : 0;
+    };
+    u64 qnr = 0ULL;
+    if (n == 1u) {
+        qnr = 2ULL; // p == 5 (mod 8) => (2/p) = -1 always!
+    } else {
+        // For n >= 2, p == 1 (mod 8) => (2/p) = +1 always; find smallest odd prime with (a/p) == -1 in ~10 cycles (1 mpow, 0 verify squarings!).
+        const unsigned qnr_cands[] = {3,5,7,11,13,17,19,23,29,31,37,41,43,47,53,59,61,67,71,73,79,83,89,97,101,103,107,109,113,127};
+        for (unsigned c : qnr_cands) {
+            if (c < p && d_jacobi_odd(c, p) == -1) { qnr = c; break; }
+        }
+    }
+    u64 h = 0ULL;
+    if (qnr) {
+        h = mpow(mm(qnr, m.r2, m), (p - 1ULL) >> (n + 1u), m);
+    } else {
+        for (u64 a = 2;; ++a) {
+            h = mpow(mm(a, m.r2, m), (p - 1ULL) >> (n + 1u), m);
+            u64 x = h;
+            for (unsigned j = 0; j < n; ++j) x = mm(x, x, m);
+            if (x == p - m.one) break;
+        }
     }
     u64 mult=mm(h,h,m);
     Prime rec{m,h,mult,mpow(mult,ROOT_THREADS,m),bstart%p};
@@ -266,11 +295,31 @@ __global__ __launch_bounds__(256, 4) void sieve_roots(const Prime* primes, unsig
     // Start in ordinary domain: mm(r_ord, stride_mont) = r_ord * stride mod p stays ordinary!
     u64 r0 = mm(mm(rec.h, mpow(rec.mult, local_tid, m), m), 1ULL, m);
     if (total >= 4U * ROOT_THREADS) {
+        __shared__ u64 sh_s4_ord, sh_s4_shoup;
+        if (threadIdx.x == 0) {
+            const u64 stride2 = mm(stride1, stride1, m);
+            const u64 stride4 = mm(stride2, stride2, m);
+            const u64 s4o = mm(stride4, 1ULL, m);
+            u64 rem = s4o, qsh = 0ULL;
+            #pragma unroll 4
+            for (int bi = 0; bi < 64; ++bi) {
+                rem <<= 1; qsh <<= 1;
+                if (rem >= p) { rem -= p; qsh |= 1ULL; }
+            }
+            sh_s4_ord = s4o;
+            sh_s4_shoup = qsh;
+        }
         u64 r1 = mm(r0, stride1, m);
         u64 r2 = mm(r1, stride1, m);
         u64 r3 = mm(r2, stride1, m);
-        const u64 stride2 = mm(stride1, stride1, m);
-        const u64 stride4 = mm(stride2, stride2, m);
+        __syncthreads();
+        const u64 s4_ord = sh_s4_ord;
+        const u64 s4_shoup = sh_s4_shoup;
+        auto shoup_step = [&](u64 r) -> u64 {
+            const u64 q = __umul64hi(r, s4_shoup);
+            u64 res = r * s4_ord - q * p;
+            return (res >= p) ? (res - p) : res;
+        };
         const unsigned iters = total / (4U * ROOT_THREADS);
         for (unsigned it = 0; it < iters; ++it) {
             check_root_opt<PairRoots, FastRange>(r0, p, sm, span2, n, bstart, slots, first_factor, removed_total);
@@ -278,10 +327,10 @@ __global__ __launch_bounds__(256, 4) void sieve_roots(const Prime* primes, unsig
             check_root_opt<PairRoots, FastRange>(r2, p, sm, span2, n, bstart, slots, first_factor, removed_total);
             check_root_opt<PairRoots, FastRange>(r3, p, sm, span2, n, bstart, slots, first_factor, removed_total);
             if (it + 1U < iters) {
-                const u64 n0 = mm(r0, stride4, m);
-                const u64 n1 = mm(r1, stride4, m);
-                const u64 n2 = mm(r2, stride4, m);
-                const u64 n3 = mm(r3, stride4, m);
+                const u64 n0 = shoup_step(r0);
+                const u64 n1 = shoup_step(r1);
+                const u64 n2 = shoup_step(r2);
+                const u64 n3 = shoup_step(r3);
                 r0 = n0; r1 = n1; r2 = n2; r3 = n3;
             }
         }

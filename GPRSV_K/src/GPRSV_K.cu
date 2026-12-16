@@ -61,11 +61,7 @@
 #endif
 
 namespace twinsieve_cuda {
-#ifdef _WIN32
 static bool bulk_prime_copy = true;
-#else
-static bool bulk_prime_copy = false;
-#endif
 constexpr uint64_t KMAX_MAX = (UINT64_C(1) << 62);
 constexpr uint64_t PMAX_MAX = (UINT64_C(1) << 62) - 1;
 constexpr uint32_t BMAX_MAX = (UINT32_C(1) << 31);
@@ -2271,7 +2267,29 @@ __device__ __forceinline__ void d_mark_residue(
     uint32_t* bits, uint64_t* factors, bool encode_sign,
     unsigned long long* removed_count) {
 
+    // Fast path for 99.99% of deep-sieve primes where p > max_k (ZERO 64-bit divisions!)
+    if (p > max_k) {
+        if (residue < min_k || residue > max_k) return;
+        if (stride == 2 && ((residue ^ min_k) & 1ULL) != 0ULL) return;
+        if (!d_term_equals_prime(p, residue, c, exact_B)) {
+            const uint64_t idx = (stride == 2) ? ((residue - min_k) >> 1) : (residue - min_k);
+            const uint64_t wi = idx >> 5;
+            const uint32_t mask = UINT32_C(1) << (idx & 31);
+            const uint32_t old = atomicAnd(bits + wi, ~mask);
+            if (old & mask) {
+                if (removed_count) atomicAdd(removed_count, 1ULL);
+                if (factors) {
+                    uint64_t enc = p;
+                    if (encode_sign && c > 0) enc |= SIGN_BIT;
+                    factors[idx] = enc;
+                }
+            }
+        }
+        return;
+    }
+
     uint64_t k = d_first_congruent(residue, min_k, p);
+    if (k < min_k || k > max_k) return;
     uint64_t step = p;
     if (stride == 2) {
         if ((k & 1ULL) != (min_k & 1ULL)) {
@@ -2280,7 +2298,6 @@ __device__ __forceinline__ void d_mark_residue(
         }
         step = p << 1;
     }
-    if (k < min_k || k > max_k) return;
 
     for (;;) {
         if (!d_term_equals_prime(p, k, c, exact_B)) {
@@ -2302,7 +2319,90 @@ __device__ __forceinline__ void d_mark_residue(
     }
 }
 
-__global__ void twinsieve_kernel(
+__device__ __forceinline__ uint64_t fast_mont_sqr_fast44_k(uint64_t a, uint64_t mod, uint32_t ni) {
+    const uint32_t a0 = static_cast<uint32_t>(a), a1 = static_cast<uint32_t>(a >> 32);
+    const uint32_t n0 = static_cast<uint32_t>(mod), n1 = static_cast<uint32_t>(mod >> 32);
+    const uint64_t p00 = static_cast<uint64_t>(a0) * a0;
+    const uint64_t p01 = static_cast<uint64_t>(a0) * a1;
+    const uint64_t cross = (p00 >> 32) + (p01 << 1);
+    const uint32_t t0 = static_cast<uint32_t>(p00);
+    uint32_t t1 = static_cast<uint32_t>(cross);
+    uint64_t t2 = (cross >> 32) + static_cast<uint64_t>(a1) * a1;
+    const uint32_t m0 = t0 * ni;
+    const uint64_t u0 = static_cast<uint64_t>(t0) + static_cast<uint64_t>(m0) * n0;
+    const uint64_t u1 = static_cast<uint64_t>(t1) + static_cast<uint64_t>(m0) * n1 + (u0 >> 32);
+    t1 = static_cast<uint32_t>(u1); t2 += (u1 >> 32);
+    const uint32_t m1 = t1 * ni;
+    const uint64_t v0 = static_cast<uint64_t>(t1) + static_cast<uint64_t>(m1) * n0;
+    uint64_t r = t2 + static_cast<uint64_t>(m1) * n1 + (v0 >> 32);
+    if (r >= mod) r -= mod;
+    return r;
+}
+__device__ __forceinline__ uint64_t fast_mont_sqr_2x32_k(uint64_t a, uint64_t mod, uint32_t ni) {
+    const uint32_t a0 = static_cast<uint32_t>(a), a1 = static_cast<uint32_t>(a >> 32);
+    const uint32_t n0 = static_cast<uint32_t>(mod), n1 = static_cast<uint32_t>(mod >> 32);
+    const uint64_t p00 = static_cast<uint64_t>(a0) * a0;
+    const uint64_t p01 = static_cast<uint64_t>(a0) * a1;
+    const uint64_t p11 = static_cast<uint64_t>(a1) * a1;
+    const uint32_t t0 = static_cast<uint32_t>(p00);
+    const uint64_t s1 = (p00 >> 32) + (static_cast<uint64_t>(static_cast<uint32_t>(p01)) << 1);
+    uint32_t t1 = static_cast<uint32_t>(s1);
+    const uint64_t s2 = ((p01 >> 32) << 1) + static_cast<uint32_t>(p11) + (s1 >> 32);
+    uint32_t t2 = static_cast<uint32_t>(s2);
+    const uint64_t s3 = (p11 >> 32) + (s2 >> 32);
+    uint32_t t3 = static_cast<uint32_t>(s3);
+    uint32_t m = t0 * ni;
+    uint64_t u = static_cast<uint64_t>(t0) + static_cast<uint64_t>(m) * n0;
+    uint64_t carry = u >> 32;
+    u = static_cast<uint64_t>(t1) + static_cast<uint64_t>(m) * n1 + carry;
+    t1 = static_cast<uint32_t>(u); carry = u >> 32;
+    u = static_cast<uint64_t>(t2) + carry; t2 = static_cast<uint32_t>(u); carry = u >> 32;
+    u = static_cast<uint64_t>(t3) + carry; t3 = static_cast<uint32_t>(u);
+    m = t1 * ni;
+    u = static_cast<uint64_t>(t1) + static_cast<uint64_t>(m) * n0;
+    carry = u >> 32;
+    u = static_cast<uint64_t>(t2) + static_cast<uint64_t>(m) * n1 + carry;
+    t2 = static_cast<uint32_t>(u); carry = u >> 32;
+    u = static_cast<uint64_t>(t3) + carry; t3 = static_cast<uint32_t>(u);
+    uint64_t r = static_cast<uint64_t>(t2) | (static_cast<uint64_t>(t3) << 32);
+    if (r >= mod) r -= mod;
+    return r;
+}
+// Ultra-fast 2^{-n} mod p (ZERO c.r2, ZERO inverse_base, ZERO 1-bit muls — pure MSB squaring + 0-mul halving!)
+template<int Tier>
+__device__ __forceinline__ uint64_t d_inv_pow2_fast(uint64_t p, uint32_t n) {
+    if (p == 2ULL) return 0ULL;
+    const int top = 31 - __clz(n);
+    if constexpr (Tier == 0) {
+        const uint32_t pp = static_cast<uint32_t>(p);
+        const uint32_t ni = d_mont32_ninv(pp);
+        uint32_t r = (0u - pp) % pp; // 2^32 mod p (Montgomery 1)
+        for (int bit = top; bit >= 0; --bit) {
+            if (bit < top) r = d_mont32_mul(r, r, pp, ni);
+            if ((n >> bit) & 1u) {
+                r = (r & 1u) ? static_cast<uint32_t>((static_cast<uint64_t>(r) + pp) >> 1) : (r >> 1);
+            }
+        }
+        return static_cast<uint64_t>(d_mont32_mul(r, 1u, pp, ni));
+    } else {
+        const uint32_t ni = d_mont32_ninv(static_cast<uint32_t>(p));
+        uint64_t r = (0ULL - p) % p; // 2^64 mod p (Montgomery 1)
+        for (int bit = top; bit >= 0; --bit) {
+            if (bit < top) {
+                if constexpr (Tier == 1) r = fast_mont_sqr_fast44_k(r, p, ni);
+                else                     r = fast_mont_sqr_2x32_k(r, p, ni);
+            }
+            if ((n >> bit) & 1u) {
+                r = (r & 1ULL) ? ((r + p) >> 1) : (r >> 1);
+            }
+        }
+        if constexpr (Tier == 1) return fast_mont_mul_fast44(r, 1ULL, p, ni);
+        else                     return fast_mont_mul_2x32(r, 1ULL, p, ni);
+    }
+}
+
+template<int Tier, bool IsBase2>
+__global__ void twinsieve_kernel_t(
     const uint64_t* primes, uint64_t prime_count,
     int term_type, uint32_t base, uint32_t n,
     const uint64_t* chunks, uint32_t chunk_count,
@@ -2317,7 +2417,12 @@ __global__ void twinsieve_kernel(
     for (uint64_t i = tid; i < prime_count; i += step_threads) {
         uint64_t p = primes[i];
         if (p < 2) continue;
-        uint64_t inv = d_multiplier_inverse(p, term_type, base, n, chunks, chunk_count);
+        uint64_t inv;
+        if constexpr (IsBase2) {
+            inv = d_inv_pow2_fast<Tier>(p, n);
+        } else {
+            inv = d_multiplier_inverse(p, term_type, base, n, chunks, chunk_count);
+        }
         if (inv == 0) continue;
         uint64_t plus_residue = p - inv;
         if (plus_residue == p) plus_residue = 0;
@@ -2569,15 +2674,28 @@ public:
         CUDA_CHECK(cudaMemsetAsync(s.d_removed.ptr, 0, sizeof(unsigned long long), s.stream));
         CUDA_CHECK(cudaEventRecord(s.reset_done, s.stream));
 
-        twinsieve_kernel<<<p_.opt.blocks, p_.opt.threads, 0, s.stream>>>(
-            s.d_primes.ptr, prime_count, static_cast<int>(p_.opt.term_type), p_.opt.base, p_.opt.n,
-            d_chunks_.ptr, static_cast<uint32_t>(p_.product_chunks.size()),
-            p_.opt.min_k, p_.opt.max_k, p_.stride,
-            p_.exact_multiplier_known ? p_.exact_multiplier : 0,
-            p_.opt.only_twins ? 1 : 0,
-            d_twin_.ptr, d_minus_.ptr, d_plus_.ptr,
-            d_twin_factor_.ptr, d_minus_factor_.ptr, d_plus_factor_.ptr,
-            s.d_removed.ptr);
+        const uint64_t max_p_batch = primes[prime_count - 1];
+        const bool is_b2 = (p_.opt.term_type == TermType::BN && p_.opt.base == 2u);
+        auto launch_tw = [&](auto tier_tag, auto b2_tag) {
+            constexpr int T = decltype(tier_tag)::value;
+            constexpr bool B2 = decltype(b2_tag)::value;
+            twinsieve_kernel_t<T, B2><<<p_.opt.blocks, p_.opt.threads, 0, s.stream>>>(
+                s.d_primes.ptr, prime_count, static_cast<int>(p_.opt.term_type), p_.opt.base, p_.opt.n,
+                d_chunks_.ptr, static_cast<uint32_t>(p_.product_chunks.size()),
+                p_.opt.min_k, p_.opt.max_k, p_.stride,
+                p_.exact_multiplier_known ? p_.exact_multiplier : 0,
+                p_.opt.only_twins ? 1 : 0,
+                d_twin_.ptr, d_minus_.ptr, d_plus_.ptr,
+                d_twin_factor_.ptr, d_minus_factor_.ptr, d_plus_factor_.ptr,
+                s.d_removed.ptr);
+        };
+        if (is_b2) {
+            if (max_p_batch <= UINT32_MAX) launch_tw(std::integral_constant<int, 0>{}, std::true_type{});
+            else if (max_p_batch < (1ULL << 44)) launch_tw(std::integral_constant<int, 1>{}, std::true_type{});
+            else launch_tw(std::integral_constant<int, 2>{}, std::true_type{});
+        } else {
+            launch_tw(std::integral_constant<int, 2>{}, std::false_type{});
+        }
         CUDA_CHECK(cudaGetLastError());
         CUDA_CHECK(cudaEventRecord(s.kernel_done, s.stream));
         CUDA_CHECK(cudaMemcpyAsync(s.h_removed.ptr, s.d_removed.ptr,

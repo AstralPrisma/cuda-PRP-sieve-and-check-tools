@@ -304,18 +304,30 @@ static int run_multi_coordinator(Options opt) {
                         for(size_t m=0;m<gpu.size();++m)if(remaining[m]&&!gpu[m]->validated_64k_group())group_cap=32768;
                     }
                     const size_t count=std::min<size_t>(batch.count-at,group_cap);
-                    // Do not honor SIGINT inside this group: all selected modes
-                    // must finish this exact chunk before the common boundary moves.
-                    std::vector<bool> submitted(gpu.size(),false);
-                    for(size_t m=0;m<gpu.size();++m)if(remaining[m]) {
-                        gpu[m]->submit(batch,at,count);submitted[m]=true;
+                    // Keep up to cuda_streams chunks in flight across modes for true H2D/compute overlap!
+                    bool need_rebuild = false;
+                    for(size_t m=0;m<gpu.size();++m)if(remaining[m] && gpu[m] && gpu[m]->should_rebuild_compact(remaining[m])) need_rebuild = true;
+                    auto drain_one = [&]() {
+                        uint64_t done_p = 0;
+                        size_t done_cnt = 0;
+                        for(size_t m=0;m<gpu.size();++m)if(gpu[m] && gpu[m]->in_flight()>0) {
+                            const auto completed=gpu[m]->retire_oldest();
+                            if(completed.removed>remaining[m])fail("Multi-mode completion boundary mismatch");
+                            remaining[m]-=completed.removed;
+                            done_p=completed.last_prime; done_cnt=completed.prime_count;
+                        }
+                        if(done_cnt>0){ boundary=done_p; primes+=done_cnt; tick(false); }
+                    };
+                    if(need_rebuild) {
+                        while(true){ bool any=false; for(size_t m=0;m<gpu.size();++m)if(gpu[m]&&gpu[m]->in_flight()>0)any=true; if(!any)break; drain_one(); }
+                        for(size_t m=0;m<gpu.size();++m)if(remaining[m]&&gpu[m]&&gpu[m]->should_rebuild_compact(remaining[m])){gpu[m]->download();gpu[m].reset();gpu[m]=std::make_unique<GpuSieve>(run.jobs[m]);}
                     }
-                    for(size_t m=0;m<gpu.size();++m)if(submitted[m]) {
-                        const auto completed=gpu[m]->retire_oldest();
-                        if(completed.prime_count!=count || completed.last_prime!=batch.data[at+count-1] || completed.removed>remaining[m])fail("Multi-mode completion boundary mismatch");
-                        remaining[m]-=completed.removed;
+                    for(size_t m=0;m<gpu.size();++m)if(remaining[m]&&gpu[m]&&gpu[m]->in_flight()>=gpu[m]->capacity()){ drain_one(); break; }
+                    for(size_t m=0;m<gpu.size();++m)if(remaining[m]) gpu[m]->submit(batch,at,count);
+                    at+=count;
+                    if(at>=batch.count || g_interrupted || !have_work()) {
+                        while(true){ bool any=false; for(size_t m=0;m<gpu.size();++m)if(gpu[m]&&gpu[m]->in_flight()>0)any=true; if(!any)break; drain_one(); }
                     }
-                    boundary=batch.data[at+count-1];primes+=count;at+=count;tick(false);
                 }
             }
             if(!g_interrupted && have_work())boundary=common.max_prime;
