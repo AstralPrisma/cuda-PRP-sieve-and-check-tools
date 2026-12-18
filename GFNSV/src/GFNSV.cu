@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (C) 2026 AstralPrisma (A.P.)
  */
-// Integer-only GPU interval sieve for N=b^(2^n)+1, version 1.5.
+// Integer-only GPU interval sieve for N=b^(2^n)+1, version 1.6.
 // SHA-256-protected single-file checkpoints support Ctrl+C and continued sieving.
 // Linux build: nvcc -O3 -std=c++17 -arch=sm_89 --default-stream per-thread GFNSV.cu -o GFNSV
 #ifdef _WIN32
@@ -810,15 +810,10 @@ __device__ __noinline__ void verify_lazy1_hit_cold(
     check_root_exact<PairRoots, (RangeMode == 0)>(r, p, sm, slots << 1, n, bstart, slots, first_factor, removed_total);
 }
 
-// 9-IMAD lazy R = 2*r Shoup step for p < 2^61: drops a0*s0 completely, ZERO loop-carried reduction!
-// Uses neg_p = 0ULL - p so (R * s4_ord + q2 * neg_p) has ZERO 64-bit negation.
+// Exact carry-safe lazy R = 2*r Shoup step for p < 2^61 (R < 2.5*p < 4*p, ZERO loop-carried reduction!).
+// Uses __umul64hi to avoid 64-bit mid-product carry drop when s4_shoup is near 2^64 and p > ~2^52.
 __device__ __forceinline__ u64 shoup_lazy2_9imad(u64 R, u64 s4_ord, u64 s4_shoup, u64 neg_p) {
-    const uint32_t a0 = static_cast<uint32_t>(R);
-    const uint32_t a1 = static_cast<uint32_t>(R >> 32);
-    const uint32_t s0 = static_cast<uint32_t>(s4_shoup);
-    const uint32_t s1 = static_cast<uint32_t>(s4_shoup >> 32);
-    const u64 mid = static_cast<u64>(a1) * s0 + static_cast<u64>(a0) * s1;
-    const u64 hi = static_cast<u64>(a1) * s1 + (mid >> 32);
+    const u64 hi = __umul64hi(R, s4_shoup);
     const u64 q2 = hi & ~1ULL;
     return R * s4_ord + q2 * neg_p;
 }
@@ -1730,7 +1725,8 @@ static int run_selftest(unsigned device) {
         {12, 1814570323000000ULL, 1814570323000400ULL, 300000000000ULL, 300003000000ULL, false,"n=12 MidRange full-roots b=1.81e15"},
         {12, 1814570323000000ULL, 1814570323000400ULL, 20000000000000ULL, 20000003000000ULL, true, "n=12 MidRange shift=32 b=1.81e15 (P=2e13)"},
         {12, 1814570323000000ULL, 1814570323000400ULL, 1000000000000000ULL, 1000000010000000ULL, true, "n=12 MidRange k>2^32 (P=1e15) wheel check"},
-        {12, 10000, 10400, (1ULL << 61) + 1000000ULL, (1ULL << 61) + 2500000ULL, true, "n=12 p>2^61 lazy1 path"}
+        {12, 10000, 10400, (1ULL << 61) + 1000000ULL, (1ULL << 61) + 2500000ULL, true, "n=12 p>2^61 lazy1 path"},
+        {17, 278031107098ULL, 278031107098ULL, 31003553014480897ULL, 31003553014480897ULL, true, "n=17 p=3.1e16 shoup64 mid-carry regression"}
     };
     const unsigned max_q = 4096u;
     for (const auto& tc : cases) {
@@ -1810,14 +1806,14 @@ void display_banner() {
     printf("%s\n", "      `Y8bood8P'   Y8P o888o        Y8P o8o        `8  Y8P 8''88888P'  Y8P     `8'     Y8P      ");
     printf("%s\n", "════════════════════════════════════════════════════════════════════════════════════════════════");
     printf("%s\n", "                                Generalized-Fermat-Number-Siever                                ");
-    printf("%s\n", "                               Version 1.5 CUDA by A.P. Dec 2026                                ");
+    printf("%s\n", "                               Version 1.6 CUDA by A.P. Dec 2026                                ");
 }
 
 #include "console_utf8.hpp"
 
 int main(int argc, char** argv) {
     prp_console::initialize_utf8_output();
-    if (argc == 2 && std::string(argv[1]) == "--version") { std::cout << "GFNSV 1.5\n"; return 0; }
+    if (argc == 2 && std::string(argv[1]) == "--version") { std::cout << "GFNSV 1.6\n"; return 0; }
     display_banner();
     std::fflush(stdout);
     std::cout.setf(std::ios::unitbuf);

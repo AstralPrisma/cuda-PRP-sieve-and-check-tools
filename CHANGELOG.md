@@ -1,3 +1,11 @@
+# 2026.12.19
+
+- **P0 hotfix release for `GFNSV 1.6`** (all other 12 components retain their verified `v2026.12.18` builds unchanged):
+- **GFNSV 1.6**:
+  - Fixed a 64-bit intermediate-sum overflow in `shoup_lazy2_9imad` (`a1*s0 + a0*s1 >= 2^64` when `p >= 2^52` and `s4_shoup` approaches `2^64`), which dropped the `2^32` carry bit and could corrupt root chains in deep `P > 1e15` sieves (caught by `--verify` at `p = 31003553014480897, b = 278031107098, n = 17`).
+  - Replaced with exact `__umul64hi(R, s4_shoup)` (tightens lazy bound to `< 2.5*p`, **0 bytes spill across `sm_86/sm_89/sm_100/sm_120`**, **2.29T roots/s** on RTX 5090 at `n=17` with 5M candidates, `--verify` 100% PASS across the entire failing `[3.014e16..3.280e16]` window).
+  - Added the exact `p = 31003553014480897` regression test to `--selftest` (`19/19 PASS` on both Linux & Windows).
+
 # 2026.12.18
 
 - **Deep two-round Roofline/SASS/LOO optimization release for `GFPS 4.11` & `GFNSV 1.5`**

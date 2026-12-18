@@ -14,7 +14,7 @@ The tools have independent component versions:
 | GPRPS | 2.9 |
 | PRPS | 2.9 |
 | GFPPS | 1.6 |
-| GFNSV | 1.5 |
+| GFNSV | 1.6 |
 | GPRSV_K | 2.6 |
 | GPRSV_N | 1.3 |
 | GNCWSV | 1.2.2 |

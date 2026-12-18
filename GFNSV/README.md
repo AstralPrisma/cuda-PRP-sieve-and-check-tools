@@ -1,4 +1,9 @@
-# GFNSV CUDA 1.5
+# GFNSV CUDA 1.6
+
+Version 1.6 is a critical high-`P` correctness hotfix on top of 1.5:
+- **P0 high-`P` (`p >= 2^52`) 64-bit carry-overflow fix in `shoup_lazy2_9imad`**: Replaces manual `a1*s0 + a0*s1` (which could overflow `uint64_t` and drop the `2^32` carry when `s4_shoup` is near `2^64`, corrupting root chains above `~2^52`) with hardware-exact `__umul64hi(R, s4_shoup)`. Tightens the lazy upper bound from `< 3.5*p` to `< 2.5*p`, preserves **0 bytes stack / 0 spills across all 4 targets (`sm_86/sm_89/sm_100/sm_120`)**, achieves **2.29T roots/s** on RTX 5090 (`n=17`, 5M candidates, `--verify` 100% PASS), and adds an explicit `--selftest` regression case for `p = 31003553014480897, b = 278031107098, n = 17` (`19/19 PASS`).
+
+## Earlier notes (v1.5)
 
 Version 1.5 introduces a two-round GPU sieve overhaul with a **P0 `n=1` QNR correctness fix** (`p ≡ 1 mod 8`), **0-spill `sm_100`/`sm_120` launch bounds**, and **1.82x–2.95x** verified GPU speedups (`cmp -s` byte-exact on RTX 4060 `sm_89`, RTX 4090 `sm_89`, and RTX 5090 `sm_120`):
 - **P0 correctness fix**: replaces hardcoded `qnr=2` for `n=1, p ≡ 1 (mod 8)` with `p ≡ 5 (mod 8)` fast-path + constexpr QR-mask odd-prime quadratic reciprocity search.
