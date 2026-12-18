@@ -111,17 +111,27 @@ inline State read_state(const std::string& path,std::string* format_out=nullptr)
     state.factors.assign(static_cast<std::size_t>(slots),1);
     state.historical_removed.assign(static_cast<std::size_t>(slots),1);
     const U64 first=gfnsv_state::first_even(state);
+    const std::string expr_suffix=state.expr ? ("^"+std::to_string(U64(1)<<state.n)+"+1") : std::string();
     U64 previous=0;
     for (U64 i=0;i<alive;++i) {
         if (!sd::line(in,record)) throw std::runtime_error("compact checkpoint truncated before all survivors");
-        const U64 b=detail::parse_candidate(record,state.n,state.expr);
+        U64 b=0;
+        if (!state.expr) {
+            b=sd::number(record);
+        } else {
+            if (record.size()<=expr_suffix.size() ||
+                record.compare(record.size()-expr_suffix.size(),expr_suffix.size(),expr_suffix)!=0)
+                throw std::runtime_error("compact candidate expression has the wrong exponent or suffix");
+            b=sd::number(record.substr(0,record.size()-expr_suffix.size()));
+        }
         if (b<state.bmin || b>state.bmax || (b&1) || b<=previous)
             throw std::runtime_error("compact survivors are out of range, odd, duplicated or unordered");
         const auto index=static_cast<std::size_t>((b-first)/2);
         state.factors[index]=0;
         state.historical_removed[index]=0;
         previous=b;
-        hash.update(record+"\n");
+        hash.update(record.data(),record.size());
+        hash.update("\n",1);
     }
     if (!sd::line(in,record)) throw std::runtime_error("compact checkpoint footer is missing");
     if (record!="#GFNSV_END count="+std::to_string(alive)+" sha256="+hash.final_hex())
@@ -132,20 +142,55 @@ inline State read_state(const std::string& path,std::string* format_out=nullptr)
     return state;
 }
 
-inline void write_state_atomic(const std::string& path,const State& state,const std::string& format,
-                               bool allow_replace) {
+inline U64 write_state_atomic(const std::string& path,const State& state,const std::string& format,
+                              bool allow_replace) {
     detail::check_format(format);
     const U64 alive=sd::validate(state);
     sd::AtomicWriter out(path);
     sd::Sha256 hash;
-    const auto put=[&](const std::string& line) { out.append(line+"\n");hash.update(line+"\n"); };
-    if (detail::view(format)) put(detail::view_header(state,format));
-    put(detail::metadata(state,alive,format));
+    std::vector<char> buf(262144);
+    std::size_t pos=0;
+    auto flush_chunk=[&]() {
+        if (pos) {
+            out.append(buf.data(),pos);
+            hash.update(buf.data(),pos);
+            pos=0;
+        }
+    };
+    auto emit_line=[&](const std::string& s) {
+        if (pos+s.size()+1>buf.size()) flush_chunk();
+        if (s.size()+1>buf.size()) {
+            out.append(s.data(),s.size()); out.append("\n",1);
+            hash.update(s.data(),s.size()); hash.update("\n",1);
+            return;
+        }
+        std::memcpy(buf.data()+pos,s.data(),s.size());
+        pos+=s.size();
+        buf[pos++]='\n';
+    };
+    if (detail::view(format)) emit_line(detail::view_header(state,format));
+    emit_line(detail::metadata(state,alive,format));
     const U64 first=gfnsv_state::first_even(state);
-    for (std::size_t i=0;i<state.factors.size();++i)
-        if (!state.factors[i]) put(detail::candidate(first+2*static_cast<U64>(i),state.n,format));
+    const bool is_expr=(format=="expr");
+    const std::string expr_suffix=is_expr ? ("^"+std::to_string(U64(1)<<state.n)+"+1\n") : std::string("\n");
+    const std::size_t sfx_len=expr_suffix.size();
+    const char* sfx_ptr=expr_suffix.data();
+    const std::size_t need_room=32+sfx_len;
+    const U64* fac=state.factors.data();
+    const std::size_t nslots=state.factors.size();
+    for (std::size_t i=0;i<nslots;++i) {
+        if (!fac[i]) {
+            if (pos+need_room>buf.size()) flush_chunk();
+            auto res=std::to_chars(buf.data()+pos,buf.data()+buf.size(),first+2*static_cast<U64>(i));
+            pos=static_cast<std::size_t>(res.ptr-buf.data());
+            std::memcpy(buf.data()+pos,sfx_ptr,sfx_len);
+            pos+=sfx_len;
+        }
+    }
+    flush_chunk();
     out.append("#GFNSV_END count="+std::to_string(alive)+" sha256="+hash.final_hex()+"\n");
     out.commit(allow_replace);
+    return alive;
 }
 
 // Factor logs are optional supplements. Validate the complete log before

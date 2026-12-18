@@ -17,15 +17,20 @@
 #include <fstream>
 #include <boost/multiprecision/cpp_int.hpp>
 #include "gfps_fast_ntt.cuh"
+#include "gfps_carry_fused.cuh"
+#include <cctype>
 #include <iostream>
 #include <iomanip>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <random>
 #include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 #ifdef _WIN32
@@ -388,6 +393,10 @@ void set_bit_u128(U128& a, int bit) {
 
 U128 divmod_u128_u64(U128 a, uint64_t d, uint64_t& rem) {
     if (d == 0) throw std::runtime_error("division by zero");
+    if (a.hi == 0) {
+        rem = a.lo % d;
+        return U128{a.lo / d, 0};
+    }
     U128 q{};
     rem = 0;
     for (int i = 127; i >= 0; --i) {
@@ -436,9 +445,12 @@ int64_t to_i64_checked(S128 x) {
 }
 
 uint64_t parse_u64(const char* s) {
+    if (s == nullptr || *s == '\0' || *s == '-' || *s == '+')
+        throw std::runtime_error("invalid uint64 argument");
+    errno = 0;
     char* end = nullptr;
     const uint64_t v = std::strtoull(s, &end, 10);
-    if (end == s || *end != '\0') throw std::runtime_error("invalid uint64 argument");
+    if (errno == ERANGE || end == s || *end != '\0') throw std::runtime_error("invalid uint64 argument");
     return v;
 }
 
@@ -586,7 +598,17 @@ std::array<uint8_t, 32> checkpoint_sha256(uint32_t n, uint64_t base, uint64_t to
     sha256_update_u64_le(sha, total_bits);
     sha256_update_u64_le(sha, processed_bits);
     sha256_update_u64_le(sha, static_cast<uint64_t>(digits.size()));
-    for (const int64_t digit : digits) sha256_update_u64_le(sha, static_cast<uint64_t>(digit));
+    std::vector<uint8_t> chunk(65536);
+    size_t off = 0;
+    while (off < digits.size()) {
+        const size_t take = std::min<size_t>(digits.size() - off, chunk.size() / 8);
+        for (size_t k = 0; k < take; ++k) {
+            const uint64_t v = static_cast<uint64_t>(digits[off + k]);
+            for (int b = 0; b < 8; ++b) chunk[k * 8 + b] = static_cast<uint8_t>(v >> (8 * b));
+        }
+        sha.update(chunk.data(), take * 8);
+        off += take;
+    }
     return sha.final();
 }
 
@@ -1149,18 +1171,31 @@ __constant__ uint64_t g_gfps_div_dn = 0;
 __constant__ uint64_t g_gfps_div_v = 0;
 __constant__ int g_gfps_div_s = 0;
 
-static void upload_gfps_fast_div(uint64_t d) {
-    if (d == 0 || d >= (1ull << 63)) return;
+static gfps_fused::FastDivParams make_fast_div_params(uint64_t d) {
+    gfps_fused::FastDivParams dp{};
+    dp.base = d;
+    dp.max_d = static_cast<int64_t>(d >> 1);
+    dp.min_d = (d & 1ull) ? -dp.max_d : (1ll - dp.max_d);
+    if (d == 0 || d >= (1ull << 63)) return dp;
     int s = 0;
     uint64_t t = d;
     while ((t & (1ull << 63)) == 0) { t <<= 1; ++s; }
-    const uint64_t dn = t;
-    const boost::multiprecision::cpp_int num = (boost::multiprecision::cpp_int(1) << 128) - 1;
-    const uint64_t v = ((num / dn) - (boost::multiprecision::cpp_int(1) << 64)).convert_to<uint64_t>();
+    dp.s = s;
+    dp.dn = t;
+    const boost::multiprecision::cpp_int num128 = (boost::multiprecision::cpp_int(1) << 128) - 1;
+    dp.v = ((num128 / dp.dn) - (boost::multiprecision::cpp_int(1) << 64)).convert_to<uint64_t>();
+    const boost::multiprecision::cpp_int num95 = (boost::multiprecision::cpp_int(1) << 95) - 1;
+    dp.m32 = (num95 / dp.dn).convert_to<uint32_t>();
+    return dp;
+}
+
+static void upload_gfps_fast_div(uint64_t d) {
+    if (d == 0 || d >= (1ull << 63)) return;
+    const auto dp = make_fast_div_params(d);
     cudaMemcpyToSymbol(g_gfps_div_d, &d, sizeof(d));
-    cudaMemcpyToSymbol(g_gfps_div_dn, &dn, sizeof(dn));
-    cudaMemcpyToSymbol(g_gfps_div_v, &v, sizeof(v));
-    cudaMemcpyToSymbol(g_gfps_div_s, &s, sizeof(s));
+    cudaMemcpyToSymbol(g_gfps_div_dn, &dp.dn, sizeof(dp.dn));
+    cudaMemcpyToSymbol(g_gfps_div_v, &dp.v, sizeof(dp.v));
+    cudaMemcpyToSymbol(g_gfps_div_s, &dp.s, sizeof(dp.s));
 }
 
 __device__ __forceinline__ void div2x1_gm(uint64_t u1, uint64_t u0, uint64_t dn, uint64_t v,
@@ -1701,27 +1736,21 @@ __global__ void carry_shift_export_kernel(const S128* raw_coeff,
 }
 
 
-struct BlockCarryHead {
-    int64_t c0;       // carry entering next block's t=0
-    int64_t c1;       // carry entering next block's t=1
-    int64_t head[8];  // this block's digits t=0..7 before neighbor boundary patch
-};
+using BlockCarryHead = gfps_fused::BlockCarryHead256;
 
 __device__ __forceinline__ int32_t d_norm_centered_i64(int64_t& v, uint64_t base, int64_t min_d, int64_t max_d) {
-    int32_t c = 0;
     const int64_t sb = static_cast<int64_t>(base);
-    while (v > max_d) { v -= sb; ++c; }
-    while (v < min_d) { v += sb; --c; }
-    return c;
+    if (v > max_d) { v -= sb; return 1; }
+    if (v < min_d) { v += sb; return -1; }
+    return 0;
 }
 
-// Kernel 1 (ONLY full-grid carry kernel): CRT -> in-block 256-thread carry -> exports RNS directly for all m digits!
-// Only writes 80 bytes per 256-digit block (0.31 B/elem) to BlockCarryHead for Kernel 2!
-template<int ModCount, bool Dup>
+// Kernel 1 (standalone fallback when G <= 3 or GFPS_NO_CARRY_FUSE=1): Zero-CALL / Zero-MUFU CRT + block carry!
+template<int ModCount, bool Dup, bool QFits64>
 __global__ __launch_bounds__(256, 4) void crt_block_carry_export_kernel(
     uint32_t* __restrict__ r0, uint32_t* __restrict__ r1,
     uint32_t* __restrict__ r2, uint32_t* __restrict__ r3,
-    int m, uint64_t base, double inv_base,
+    int m, gfps_fused::FastDivParams dp,
     BlockCarryHead* __restrict__ heads) {
     __shared__ int64_t sh_q1[256];
     __shared__ int32_t sh_q2[256];
@@ -1733,45 +1762,33 @@ __global__ __launch_bounds__(256, 4) void crt_block_carry_export_kernel(
 
     int64_t d0 = 0, q1 = 0;
     int32_t q2 = 0;
-    if constexpr (ModCount == 2) {
-        int64_t c = d_crt2_signed_i64(r0[i], r1[i]);
-        if constexpr (Dup) c <<= 1;
-        const int64_t q = d_centered_divrem_i64(c, base, d0);
-        q2 = static_cast<int32_t>(d_centered_divrem_i64(q, base, q1));
-    } else {
-        S128 c = (ModCount == 3)
-            ? d_crt3_signed(r0[i], r1[i], r2[i])
-            : d_crt4_signed(r0[i], r1[i], r2[i], r3[i]);
-        if constexpr (Dup) c = d_shl1_s128(c);
-        const S128 q = d_centered_divrem(c, base, inv_base, d0);
-        const S128 q2_s = d_centered_divrem(q, base, inv_base, q1);
-        q2 = q2_s.neg ? -static_cast<int32_t>(q2_s.mag.lo) : static_cast<int32_t>(q2_s.mag.lo);
-    }
+    gfps_fused::cf_crt_split<ModCount, Dup, QFits64>(
+        r0[i], r1[i],
+        (ModCount >= 3 ? r2[i] : 0u),
+        (ModCount == 4 ? r3[i] : 0u),
+        dp, d0, q1, q2);
 
     sh_q1[t] = q1;
     sh_q2[t] = q2;
     __syncthreads();
 
-    const int64_t max_d = static_cast<int64_t>(base >> 1);
-    const int64_t min_d = (base & 1ull) ? -max_d : (1 - max_d);
-
+    const int64_t sb = static_cast<int64_t>(dp.base);
     int64_t v = d0;
     if (t >= 1) v += sh_q1[t - 1];
     if (t >= 2) v += static_cast<int64_t>(sh_q2[t - 2]);
 
-    int32_t c_loc = d_norm_centered_i64(v, base, min_d, max_d);
+    int32_t c_loc = gfps_fused::cf_norm_step1(v, sb, dp.min_d, dp.max_d);
     int64_t spill_out = 0;
     sh_c[t] = c_loc;
     if (t == 255) spill_out += c_loc;
     __syncthreads();
 
-    // Unrolled pass-1 carry ripple: avoids 2 extra __syncthreads() in 99.9999999% of blocks!
     int32_t c_next = 0;
     if (t >= 1) {
         const int32_t inc = sh_c[t - 1];
         if (inc != 0) {
             v += static_cast<int64_t>(inc);
-            c_next = d_norm_centered_i64(v, base, min_d, max_d);
+            c_next = gfps_fused::cf_norm_step1(v, sb, dp.min_d, dp.max_d);
         }
     }
     if (__syncthreads_or(c_next != 0)) {
@@ -1783,7 +1800,7 @@ __global__ __launch_bounds__(256, 4) void crt_block_carry_export_kernel(
                 const int32_t inc = sh_c[t - 1];
                 if (inc != 0) {
                     v += static_cast<int64_t>(inc);
-                    c_next = d_norm_centered_i64(v, base, min_d, max_d);
+                    c_next = gfps_fused::cf_norm_step1(v, sb, dp.min_d, dp.max_d);
                 }
             }
             __syncthreads();
@@ -1799,20 +1816,19 @@ __global__ __launch_bounds__(256, 4) void crt_block_carry_export_kernel(
         heads[blockIdx.x].c0 = sh_q1[255] + static_cast<int64_t>(sh_q2[254]) + spill_out;
         heads[blockIdx.x].c1 = static_cast<int64_t>(sh_q2[255]);
     }
-    // Export directly for t >= 2 (t = 0, 1 will be written by the tiny head-patch kernel)
     if (t >= 2) {
-        r0[i] = d_i64_to_mod(v, 998244353u);
-        r1[i] = d_i64_to_mod(v, 1004535809u);
-        if constexpr (ModCount >= 3) r2[i] = d_i64_to_mod(v, 975175681u);
-        if constexpr (ModCount == 4) r3[i] = d_i64_to_mod(v, 943718401u);
+        r0[i] = gfps_fused::cf_i64_to_mod<ModCount, 0, false>(v);
+        r1[i] = gfps_fused::cf_i64_to_mod<ModCount, 1, false>(v);
+        if constexpr (ModCount >= 3) r2[i] = gfps_fused::cf_i64_to_mod<ModCount, 2, false>(v);
+        if constexpr (ModCount == 4) r3[i] = gfps_fused::cf_i64_to_mod<ModCount, 3, false>(v);
     }
 }
 
-// Kernel 2 (TINY: 1 thread per 256-digit block!): patches t=0,1 (and ripples into t=2..7 if needed, latch on >7)
+// Kernel 2 (standalone fallback): Zero-CALL / Zero-MUFU head patch!
 template<int ModCount>
 __global__ void patch_block_heads_kernel(
     const BlockCarryHead* __restrict__ heads,
-    int num_blocks, uint64_t base, int* __restrict__ sticky_failed,
+    int num_blocks, gfps_fused::FastDivParams dp, int* __restrict__ sticky_failed,
     uint32_t* __restrict__ r0, uint32_t* __restrict__ r1,
     uint32_t* __restrict__ r2, uint32_t* __restrict__ r3) {
     const int bidx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1821,29 +1837,28 @@ __global__ void patch_block_heads_kernel(
     const int prev = (bidx == 0) ? (num_blocks - 1) : (bidx - 1);
     const int64_t c0 = (bidx == 0) ? -heads[prev].c0 : heads[prev].c0;
     const int64_t c1 = (bidx == 0) ? -heads[prev].c1 : heads[prev].c1;
-    const int64_t max_d = static_cast<int64_t>(base >> 1);
-    const int64_t min_d = (base & 1ull) ? -max_d : (1 - max_d);
+    const int64_t sb = static_cast<int64_t>(dp.base);
     const int base_idx = bidx << 8;
 
     auto write_rns = [&](int pos, int64_t val) {
-        r0[pos] = d_i64_to_mod(val, 998244353u);
-        r1[pos] = d_i64_to_mod(val, 1004535809u);
-        if constexpr (ModCount >= 3) r2[pos] = d_i64_to_mod(val, 975175681u);
-        if constexpr (ModCount == 4) r3[pos] = d_i64_to_mod(val, 943718401u);
+        r0[pos] = gfps_fused::cf_i64_to_mod<ModCount, 0, false>(val);
+        r1[pos] = gfps_fused::cf_i64_to_mod<ModCount, 1, false>(val);
+        if constexpr (ModCount >= 3) r2[pos] = gfps_fused::cf_i64_to_mod<ModCount, 2, false>(val);
+        if constexpr (ModCount == 4) r3[pos] = gfps_fused::cf_i64_to_mod<ModCount, 3, false>(val);
     };
 
     int64_t v0 = heads[bidx].head[0] + c0;
-    int32_t carry = d_norm_centered_i64(v0, base, min_d, max_d);
+    int32_t carry = gfps_fused::cf_norm_step1(v0, sb, dp.min_d, dp.max_d);
     write_rns(base_idx, v0);
 
     int64_t v1 = heads[bidx].head[1] + c1 + static_cast<int64_t>(carry);
-    carry = d_norm_centered_i64(v1, base, min_d, max_d);
+    carry = gfps_fused::cf_norm_step1(v1, sb, dp.min_d, dp.max_d);
     write_rns(base_idx + 1, v1);
 
     int pos = 2;
     while (carry != 0 && pos < 8) {
         int64_t vp = heads[bidx].head[pos] + static_cast<int64_t>(carry);
-        carry = d_norm_centered_i64(vp, base, min_d, max_d);
+        carry = gfps_fused::cf_norm_step1(vp, sb, dp.min_d, dp.max_d);
         write_rns(base_idx + pos, vp);
         ++pos;
     }
@@ -2921,11 +2936,11 @@ SuperBasePlan select_superbase_plan(uint64_t ext_base, int ext_n, bool allow_fol
 
     auto score_plan = [](uint64_t b, int n_cur, int mods) -> double {
         const int m_cur = 1 << n_cur;
-        const bool bc = (m_cur >= 256) && (b > static_cast<uint64_t>(m_cur) * 4ull) && (b < (1ull << 60));
+        const bool bc = (m_cur >= 256) && (b >= static_cast<uint64_t>(m_cur) + 4ull) && (b < (1ull << 60));
         double sc = static_cast<double>(mods) * static_cast<double>(m_cur);
         if (!bc) sc *= 1.45;
-        if (mods == 3) sc *= 1.12;
-        else if (mods == 4) sc *= 1.25;
+        if (mods == 3) sc *= 1.18;
+        else if (mods == 4) sc *= 1.28;
         if (n_cur == 11 || n_cur == 12) sc *= 0.70;
         return sc;
     };
@@ -3017,6 +3032,222 @@ int checked_carry_block_size(int requested, int m) {
     return std::min(requested, m);
 }
 
+// ==================== STARTUP LAYOUT AUTOTUNER & PERSISTENT ATOMIC CACHE ====================
+// Integrates with PrimeSeeker's PRIMESEEKER_LAYOUT_CACHE & PRIMESEEKER_LAYOUT_MODE (serial|mps).
+struct LayoutChoice {
+    int tile_log = 12;
+    bool use_3pass = false;
+    double us_per_bit = 0.0;
+};
+
+std::string detect_layout_mode() {
+    if (const char* env_mode = std::getenv("PRIMESEEKER_LAYOUT_MODE")) {
+        std::string s(env_mode);
+        while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
+        while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
+        for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        if (s == "mps") return "mps";
+        if (s == "serial") return "serial";
+    }
+    const bool mps_env = (std::getenv("CUDA_MPS_PIPE_DIRECTORY") != nullptr) ||
+                         (std::getenv("CUDA_MPS_ACTIVE_THREAD_PERCENTAGE") != nullptr);
+    return mps_env ? "mps" : "serial";
+}
+
+std::string resolve_layout_cache_path() {
+    const char* env_path = std::getenv("PRIMESEEKER_LAYOUT_CACHE");
+    if (!env_path || !*env_path) return std::string();
+    std::string raw(env_path);
+    while (!raw.empty() && std::isspace(static_cast<unsigned char>(raw.front()))) raw.erase(raw.begin());
+    while (!raw.empty() && std::isspace(static_cast<unsigned char>(raw.back()))) raw.pop_back();
+    if (raw.empty()) return std::string();
+    std::error_code ec;
+    const std::filesystem::path p = std::filesystem::u8path(raw);
+    const bool trailing_sep = (raw.back() == '/' || raw.back() == '\\');
+    if (trailing_sep || std::filesystem::is_directory(p, ec)) {
+        return (p / "gfps_layout_cache_v1.txt").u8string();
+    }
+    return raw;
+}
+
+std::string make_layout_cache_key(const cudaDeviceProp& prop, int log_m, int mods, bool q64, const std::string& mode) {
+    std::string gpu;
+    for (const char* p = prop.name; *p; ++p) {
+        const unsigned char c = static_cast<unsigned char>(*p);
+        if (std::isalnum(c) || c == '-' || c == '_') gpu.push_back(static_cast<char>(c));
+        else if (gpu.empty() || gpu.back() != '_') gpu.push_back('_');
+    }
+    while (!gpu.empty() && gpu.back() == '_') gpu.pop_back();
+    if (gpu.empty()) gpu = "GPU";
+    std::ostringstream oss;
+    oss << "gfps_v6|" << gpu
+        << "|cc" << prop.major << prop.minor
+        << "|sm" << prop.multiProcessorCount
+        << "|n" << log_m
+        << "|m" << mods
+        << "|q" << (q64 ? 1 : 0)
+        << "|" << mode;
+    return oss.str();
+}
+
+std::mutex& layout_mem_cache_mutex() {
+    static std::mutex m;
+    return m;
+}
+std::unordered_map<std::string, LayoutChoice>& layout_mem_cache() {
+    static std::unordered_map<std::string, LayoutChoice> mp;
+    return mp;
+}
+
+bool parse_layout_choice_val(const std::string& val, LayoutChoice& out) {
+    const size_t c1 = val.find(',');
+    if (c1 == std::string::npos) return false;
+    const size_t c2 = val.find(',', c1 + 1);
+    try {
+        const int tl = std::stoi(val.substr(0, c1));
+        const std::string fstr = (c2 == std::string::npos) ? val.substr(c1 + 1) : val.substr(c1 + 1, c2 - c1 - 1);
+        if (tl != 11 && tl != 12) return false;
+        bool u3p = false;
+        if (fstr == "3pass" || fstr == "3pass-univ") u3p = true;
+        else if (fstr == "block-carry" || fstr == "none") u3p = false;
+        else return false;
+        double us = 0.0;
+        if (c2 != std::string::npos) us = std::stod(val.substr(c2 + 1));
+        out = LayoutChoice{tl, u3p, us};
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool lookup_layout_cache(const std::string& key, LayoutChoice& out, std::string& source_tag) {
+    {
+        std::lock_guard<std::mutex> lk(layout_mem_cache_mutex());
+        const auto it = layout_mem_cache().find(key);
+        if (it != layout_mem_cache().end()) {
+            out = it->second;
+            source_tag = "mem-hit";
+            return true;
+        }
+    }
+    const std::string path = resolve_layout_cache_path();
+    if (path.empty()) return false;
+    std::ifstream in(std::filesystem::u8path(path));
+    if (!in) return false;
+    std::string line;
+    bool found = false;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty() || line[0] == '#') continue;
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        if (line.compare(0, eq, key) == 0 && eq == key.size()) {
+            LayoutChoice parsed{};
+            if (parse_layout_choice_val(line.substr(eq + 1), parsed)) {
+                out = parsed;
+                found = true;
+            }
+        }
+    }
+    if (found) {
+        std::lock_guard<std::mutex> lk(layout_mem_cache_mutex());
+        layout_mem_cache()[key] = out;
+        source_tag = "disk-hit";
+    }
+    return found;
+}
+
+bool save_layout_cache_atomic(const std::string& key, const LayoutChoice& choice) {
+    {
+        std::lock_guard<std::mutex> lk(layout_mem_cache_mutex());
+        layout_mem_cache()[key] = choice;
+    }
+    const std::string path_str = resolve_layout_cache_path();
+    if (path_str.empty()) return false;
+    try {
+        const std::filesystem::path dst = std::filesystem::u8path(path_str);
+        std::error_code ec;
+        if (dst.has_parent_path()) std::filesystem::create_directories(dst.parent_path(), ec);
+
+        // Preserve all existing entries (including other tools/keys sharing PRIMESEEKER_LAYOUT_CACHE)
+        std::vector<std::string> kept;
+        {
+            std::ifstream in(dst);
+            std::string line;
+            while (std::getline(in, line)) {
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                if (line.empty()) continue;
+                const size_t eq = line.find('=');
+                if (eq != std::string::npos && eq == key.size() && line.compare(0, eq, key) == 0) continue;
+                kept.push_back(std::move(line));
+            }
+        }
+        std::ostringstream entry;
+        entry << key << "=" << choice.tile_log << ","
+              << (choice.use_3pass ? "3pass" : "block-carry") << ","
+              << std::fixed << std::setprecision(3) << choice.us_per_bit;
+        kept.push_back(entry.str());
+
+        const uint64_t stamp = static_cast<uint64_t>(
+            std::chrono::steady_clock::now().time_since_epoch().count());
+#ifdef _WIN32
+        const uint64_t pid = static_cast<uint64_t>(GetCurrentProcessId());
+#else
+        const uint64_t pid = static_cast<uint64_t>(getpid());
+#endif
+        const uint64_t tid_h = static_cast<uint64_t>(std::hash<std::thread::id>{}(std::this_thread::get_id()));
+        const std::filesystem::path tmp = std::filesystem::u8path(
+            path_str + ".tmp." + std::to_string(pid) + "." + std::to_string(tid_h & 0xFFFFu) + "." + std::to_string(stamp));
+        {
+            std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+            if (!out) return false;
+            for (const auto& l : kept) out << l << "\n";
+            out.flush();
+            if (!out) {
+                out.close();
+                std::filesystem::remove(tmp, ec);
+                return false;
+            }
+        }
+#ifdef _WIN32
+        bool ok = false;
+        const std::wstring wtmp = tmp.wstring();
+        const std::wstring wdst = dst.wstring();
+        for (int attempt = 0; attempt < 6; ++attempt) {
+            if (MoveFileExW(wtmp.c_str(), wdst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                ok = true;
+                break;
+            }
+            Sleep(static_cast<DWORD>(2 + ((pid + attempt) % 7)));
+        }
+        if (!ok) std::filesystem::remove(tmp, ec);
+        return ok;
+#else
+        std::filesystem::rename(tmp, dst, ec);
+        if (ec) {
+            std::filesystem::remove(tmp, ec);
+            return false;
+        }
+        return true;
+#endif
+    } catch (...) {
+        return false;
+    }
+}
+
+LayoutChoice fallback_layout_choice(int log_m, int sm_count, bool is_mps) {
+    int tl = (log_m == 11 || (log_m >= 13 && log_m <= 15) || (log_m == 17 && sm_count < 64)) ? 11 : 12;
+    if (is_mps && log_m == 18 && sm_count >= 64) tl = 11; // Avoid G=6 512t/128r SM regfile serialization under MPS
+    const int Gu = log_m - tl;
+    const bool supports_3p = (Gu == 4 || Gu == 5 || Gu == 6);
+    bool u3p = false;
+    if (supports_3p) {
+        if (is_mps) u3p = (Gu == 5 || (Gu == 4 && sm_count < 64));
+        else u3p = (Gu == 5 || Gu == 6 || (Gu == 4 && sm_count < 64));
+    }
+    return LayoutChoice{tl, u3p, 0.0};
+}
+
 class GpuResidue {
 public:
     explicit GpuResidue(uint64_t base, int n, int carry_block_size = 256)
@@ -3090,6 +3321,12 @@ public:
         try {
             cuda_check(cudaStreamCreateWithFlags(&_stream, cudaStreamNonBlocking),
                        "resident create stream");
+            int dev = 0;
+            cudaDeviceProp prop{};
+            cuda_check(cudaGetDevice(&dev), "resident get device");
+            cuda_check(cudaGetDeviceProperties(&prop, dev), "resident get properties");
+            _sm_count = std::max(1, prop.multiProcessorCount);
+
             for (int i = 0; i < _mod_count; ++i) {
                 _inverse_lengths[i] = pow_mod_host(
                     static_cast<uint32_t>(_len), kMods[i].p - 2ull, kMods[i].p);
@@ -3097,85 +3334,379 @@ public:
                     static_cast<uint32_t>(_square_len), kMods[i].p - 2ull, kMods[i].p);
             }
             for (int i = 0; i < _mod_count; ++i) {
-                cuda_check(cudaMalloc(&_d_tmp_r[i], sizeof(uint32_t) * _len), "resident malloc tmp");
-            }
-            cuda_check(cudaMalloc(&_d_rev, sizeof(uint32_t) * _len), "resident malloc bit reverse table");
-            const auto rev = make_bit_reverse_table_host(_log_len);
-            cuda_check(cudaMemcpy(_d_rev, rev.data(), sizeof(uint32_t) * _len, cudaMemcpyHostToDevice),
-                       "resident copy bit reverse table");
-            _square_rev = _d_rev;
-            if (_negacyclic) {
-                cuda_check(cudaMalloc(&_d_neg_rev, sizeof(uint32_t) * _m), "negacyclic malloc reverse table");
-                const auto neg_rev = make_bit_reverse_table_host(_square_log_len);
-                cuda_check(cudaMemcpy(_d_neg_rev, neg_rev.data(), sizeof(uint32_t) * _m,
-                    cudaMemcpyHostToDevice), "negacyclic copy reverse table");
-                _square_rev = _d_neg_rev;
-                std::vector<uint32_t> twist(_m * _mod_count), untwist(_m * _mod_count);
-                for (int j = 0; j < _mod_count; ++j) {
-                    const uint32_t p = kMods[j].p;
-                    const uint32_t psi = pow_mod_host(kMods[j].g, (p-1ull)/(_m*2ull), p);
-                    const uint32_t invpsi = pow_mod_host(psi, p-2ull, p);
-                    if (pow_mod_host(psi, _m, p) != p-1)
-                        throw std::runtime_error("negacyclic twist order mismatch");
-                    uint64_t u = 1, v = 1;
-                    for (int i = 0; i < _m; ++i) {
-                        twist[j*_m+i] = static_cast<uint32_t>(u);
-                        untwist[j*_m+i] = static_cast<uint32_t>(v);
-                        u = u*psi%p; v = v*invpsi%p;
-                    }
-                }
-                cuda_check(cudaMalloc(&_d_twist, sizeof(uint32_t)*twist.size()), "negacyclic malloc twist");
-                cuda_check(cudaMalloc(&_d_untwist, sizeof(uint32_t)*untwist.size()), "negacyclic malloc untwist");
-                cuda_check(cudaMemcpy(_d_twist, twist.data(), sizeof(uint32_t)*twist.size(),
-                    cudaMemcpyHostToDevice), "negacyclic copy twist");
-                cuda_check(cudaMemcpy(_d_untwist, untwist.data(), sizeof(uint32_t)*untwist.size(),
-                    cudaMemcpyHostToDevice), "negacyclic copy untwist");
-            }
-            const int total_roots = _len - 1;
-            for (int i = 0; i < _mod_count; ++i) {
-                cuda_check(cudaMalloc(&_d_twiddle_fwd[i], sizeof(uint32_t) * total_roots), "resident malloc fwd twiddles");
-                cuda_check(cudaMalloc(&_d_twiddle_inv[i], sizeof(uint32_t) * total_roots), "resident malloc inv twiddles");
-                const auto fwd = make_twiddle_table_host(_log_len, kMods[i].p, kMods[i].g, false);
-                const auto inv = make_twiddle_table_host(_log_len, kMods[i].p, kMods[i].g, true);
-                cuda_check(cudaMemcpy(_d_twiddle_fwd[i], fwd.data(), sizeof(uint32_t) * total_roots, cudaMemcpyHostToDevice),
-                           "resident copy fwd twiddles");
-                cuda_check(cudaMemcpy(_d_twiddle_inv[i], inv.data(), sizeof(uint32_t) * total_roots, cudaMemcpyHostToDevice),
-                           "resident copy inv twiddles");
-            }
-            for (int i = 0; i < _mod_count; ++i) {
                 cuda_check(cudaMalloc(&_d_r[i], sizeof(uint32_t) * _len), "resident malloc rns");
+                cuda_check(cudaMemset(_d_r[i] + _m, 0, sizeof(uint32_t) * _m), "resident zero upper rns");
             }
-            cuda_check(cudaMalloc(&_d_mul_rhs, sizeof(uint32_t) * _len), "resident malloc mul rhs");
-            cuda_check(cudaMalloc(&_d_coeff, sizeof(S128) * _m), "resident malloc coeff");
-            cuda_check(cudaMalloc(&_d_digits, sizeof(int64_t) * _m), "resident malloc normalized digits");
-            cuda_check(cudaMalloc(&_d_carry_in, sizeof(S128) * _m), "resident malloc carry_in");
-            cuda_check(cudaMalloc(&_d_carry_out, sizeof(S128) * _m), "resident malloc carry_out");
-            cuda_check(cudaMalloc(&_d_changed, sizeof(int)), "resident malloc carry changed");
             cuda_check(cudaMallocHost(&_h_changed, sizeof(int)),
                        "resident malloc pinned changed flag");
-            cuda_check(cudaMalloc(&_d_out, sizeof(int64_t) * _m), "resident malloc out");
-            cuda_check(cudaMalloc(&_d_status, sizeof(int)), "resident malloc status");
+            upload_gfps_fast_div(_base);
+            _div_params = make_fast_div_params(_base);
+            {
+                const boost::multiprecision::cpp_int max_q =
+                    (boost::multiprecision::cpp_int(_m) * boost::multiprecision::cpp_int(_base)) / 2 + 1;
+                _q_fits_64 = (max_q < (boost::multiprecision::cpp_int(1) << 62));
+            }
+            const std::string layout_mode = detect_layout_mode();
+            const bool is_mps_mode = (layout_mode == "mps");
+            int forced_tile_log = 0;
+            if (const char* ft = std::getenv("GFPS_FORCE_TILE_LOG")) {
+                const int v = std::atoi(ft);
+                if ((v == 11 || v == 12) && v <= _square_log_len) forced_tile_log = v;
+            }
+            const char* fm_env = std::getenv("GFPS_FUSION_MODE");
+            std::string fm = (fm_env && *fm_env) ? std::string(fm_env)
+                           : (std::getenv("GFPS_NO_CARRY_FUSE") != nullptr ? "none" : "auto");
+            if (fm == "block-carry") fm = "none";
+            const bool no_autotune = (std::getenv("GFPS_NO_AUTOTUNE") != nullptr) &&
+                                     (std::atoi(std::getenv("GFPS_NO_AUTOTUNE")) != 0);
+            const bool allow_fast_ntt = _negacyclic && _dif && _fused_tile && _square_log_len >= 11 &&
+                                        std::getenv("GFPS_DISABLE_FAST_NTT") == nullptr;
+            const bool block_carry_eligible = allow_fast_ntt && _fused_carry && (_m >= 256) && ((_m & 255) == 0) &&
+                                              (_base >= static_cast<uint64_t>(_m) + 4ull) && (_base < (1ull << 60)) &&
+                                              (std::getenv("GFPS_DISABLE_BLOCK_CARRY") == nullptr);
+            _use_block_carry = block_carry_eligible;
+
             if (_batch_bits > 0) {
+                const int snap_len = _negacyclic ? _m : _len;
                 for (int i = 0; i < _mod_count; ++i)
-                    cuda_check(cudaMalloc(&_d_batch_snapshot[i], sizeof(uint32_t) * _len),
+                    cuda_check(cudaMalloc(&_d_batch_snapshot[i], sizeof(uint32_t) * snap_len),
                                "batch malloc snapshot");
                 cuda_check(cudaMalloc(&_d_batch_failed, sizeof(int)), "batch malloc sticky flag");
                 _pending_dups.reserve(static_cast<size_t>(_batch_bits));
-                std::cout << "carry-batching: batch_bits=" << _batch_bits
-                          << ", fast_carry_passes=" << _fast_carry_passes
-                          << ", exact adaptive replay on carry failure\n";
             }
-            upload_gfps_fast_div(_base);
-            if (_negacyclic && _dif && _fused_tile && _square_log_len >= 11 &&
-                std::getenv("GFPS_DISABLE_FAST_NTT") == nullptr) {
-                _fast_ntt.init(_square_log_len, _mod_count);
+
+            if (allow_fast_ntt && block_carry_eligible && _batch_bits > 0 && fm != "coop") {
+                // Build candidate space: (tile_log in {11, 12}) x (block-carry vs parallel-plane 3pass)
+                const bool allow_topfuse = !(std::getenv("GFPS_NO_TOPFUSE") && std::atoi(std::getenv("GFPS_NO_TOPFUSE")) != 0);
+                std::vector<int> tl_cands;
+                if (forced_tile_log != 0) {
+                    tl_cands.push_back(forced_tile_log);
+                } else {
+                    if (_square_log_len == 11 || (_square_log_len >= 12 && _square_log_len <= 19)) tl_cands.push_back(11);
+                    if (_square_log_len >= 12) tl_cands.push_back(12);
+                }
+                std::vector<LayoutChoice> cands;
+                for (int tl : tl_cands) {
+                    const int Gu = _square_log_len - tl;
+                    const bool supp_3p = (Gu == 4) || (allow_topfuse && (Gu == 5 || Gu == 6));
+                    if (fm != "3pass") cands.push_back(LayoutChoice{tl, false, 0.0});
+                    if (fm != "none" && supp_3p) cands.push_back(LayoutChoice{tl, true, 0.0});
+                }
+                if (cands.empty()) cands.push_back(LayoutChoice{forced_tile_log ? forced_tile_log : (_square_log_len == 11 ? 11 : 12), false, 0.0});
+
+                const bool fully_auto = (forced_tile_log == 0 && fm == "auto");
+                const std::string cache_key = make_layout_cache_key(prop, _square_log_len, _mod_count, _q_fits_64, layout_mode);
+                LayoutChoice selected = cands[0];
+                std::string cache_tag = "single";
+
+                auto in_cands = [&](const LayoutChoice& lc) -> bool {
+                    for (const auto& c : cands)
+                        if (c.tile_log == lc.tile_log && c.use_3pass == lc.use_3pass) return true;
+                    return false;
+                };
+
+                if (cands.size() == 1) {
+                    selected = cands[0];
+                    cache_tag = fully_auto ? "single" : "forced";
+                } else if (fully_auto && lookup_layout_cache(cache_key, selected, cache_tag) && in_cands(selected)) {
+                    // Cache hit (in-process or PRIMESEEKER_LAYOUT_CACHE file)
+                } else if (no_autotune || GFPS_USE_CUDA_GRAPHS == 0 || std::getenv("GFPS_DISABLE_CUDA_GRAPHS") != nullptr) {
+                    selected = fallback_layout_choice(_square_log_len, _sm_count, is_mps_mode);
+                    if (!in_cands(selected)) selected = cands[0];
+                    cache_tag = "fallback";
+                } else {
+                    // Palindromic startup microbenchmark (20-45ms total, cancels boost ramp & MPS cold-start drift).
+                    // In PRIMESEEKER_LAYOUT_MODE=mps, runs K concurrent streams inside autotune to reproduce true
+                    // multi-client SM/regfile/SMEM/L2 contention even when cold-starting ahead of sibling processes!
+                    const auto tune_t0 = std::chrono::steady_clock::now();
+                    cuda_check(cudaMalloc(&_d_carry_heads32, sizeof(gfps_fused::CarryHead32) * (_m >> 5)),
+                               "autotune malloc carry heads32");
+                    cuda_check(cudaMalloc(&_d_block_heads, sizeof(BlockCarryHead) * (_m >> 8)),
+                               "autotune malloc block heads");
+
+                    int tune_streams = 1;
+                    if (is_mps_mode) {
+                        tune_streams = (_square_log_len <= 16) ? 6 : ((_square_log_len <= 18) ? 4 : 2);
+                        if (const char* pct_env = std::getenv("CUDA_MPS_ACTIVE_THREAD_PERCENTAGE")) {
+                            const int pct = std::atoi(pct_env);
+                            if (pct > 0 && pct < 50) tune_streams = std::min(tune_streams, 2);
+                        }
+                        if (const char* env_ks = std::getenv("GFPS_MPS_TUNE_STREAMS")) {
+                            const int v = std::atoi(env_ks);
+                            if (v >= 1 && v <= 8) tune_streams = v;
+                        }
+                        size_t free_b = 0, total_b = 0;
+                        const size_t per_s_r = sizeof(uint32_t) * static_cast<size_t>(_m) * static_cast<size_t>(_mod_count);
+                        const size_t per_s_h32 = sizeof(gfps_fused::CarryHead32) * static_cast<size_t>(_m >> 5);
+                        const size_t per_s_bh = sizeof(BlockCarryHead) * static_cast<size_t>(_m >> 8);
+                        const size_t per_s_bytes = per_s_r + per_s_h32 + per_s_bh + 256u;
+                        if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+                            while (tune_streams > 1 && static_cast<size_t>(tune_streams - 1) * per_s_bytes > std::min<size_t>(free_b / 16u, 64ull << 20))
+                                --tune_streams;
+                        }
+                    }
+
+                    const int warm_g = (_square_log_len <= 16) ? 3 : ((_square_log_len <= 18) ? 2 : 1);
+                    const int meas_g = is_mps_mode
+                        ? ((_square_log_len <= 16) ? 10 : ((_square_log_len <= 18) ? 6 : 4))
+                        : ((_square_log_len <= 16) ? 24 : ((_square_log_len == 17) ? 16 : ((_square_log_len == 18) ? 12 : 8)));
+                    std::vector<double> sum_ms(cands.size(), 0.0);
+
+                    // Pre-initialize NTT tables (at most 2: t11 & t12)
+                    std::array<gfps_fast::FastNegacyclicNtt, 2> ntt_pool;
+                    std::array<bool, 2> ntt_ready{false, false};
+                    for (const auto& c : cands) {
+                        const int idx = (c.tile_log == 11) ? 0 : 1;
+                        if (!ntt_ready[idx]) {
+                            ntt_pool[idx].init(_square_log_len, _mod_count, c.tile_log, is_mps_mode);
+                            ntt_ready[idx] = true;
+                        }
+                    }
+
+                    // Per-stream scratch workspaces (s=0 reuses member buffers; s>=1 uses one contiguous temp slab)
+                    struct TuneCtx {
+                        cudaStream_t st = nullptr;
+                        uint32_t* r[4] = {nullptr, nullptr, nullptr, nullptr};
+                        gfps_fused::CarryHead32* h32 = nullptr;
+                        BlockCarryHead* bh = nullptr;
+                        int* fail = nullptr;
+                        cudaEvent_t done_ev = nullptr;
+                    };
+                    std::vector<TuneCtx> ctxs(static_cast<size_t>(tune_streams));
+                    uint8_t* extra_slab = nullptr;
+                    std::vector<std::vector<cudaGraph_t>> g_raw(cands.size(), std::vector<cudaGraph_t>(static_cast<size_t>(tune_streams), nullptr));
+                    std::vector<std::vector<cudaGraphExec_t>> g_exec(cands.size(), std::vector<cudaGraphExec_t>(static_cast<size_t>(tune_streams), nullptr));
+                    cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+
+                    auto cleanup_tune = [&]() noexcept {
+                        for (size_t i = 0; i < cands.size(); ++i) {
+                            for (size_t s = 0; s < ctxs.size(); ++s) {
+                                if (g_exec[i][s]) cudaGraphExecDestroy(g_exec[i][s]);
+                                if (g_raw[i][s]) cudaGraphDestroy(g_raw[i][s]);
+                            }
+                        }
+                        for (size_t s = 1; s < ctxs.size(); ++s) {
+                            if (ctxs[s].done_ev) cudaEventDestroy(ctxs[s].done_ev);
+                            if (ctxs[s].st) cudaStreamDestroy(ctxs[s].st);
+                        }
+                        if (extra_slab) cudaFree(extra_slab);
+                        if (ev0) cudaEventDestroy(ev0);
+                        if (ev1) cudaEventDestroy(ev1);
+                    };
+
+                    try {
+                        cuda_check(cudaEventCreate(&ev0), "autotune event0");
+                        cuda_check(cudaEventCreate(&ev1), "autotune event1");
+                        ctxs[0].st = _stream;
+                        for (int p = 0; p < _mod_count; ++p) ctxs[0].r[p] = _d_r[p];
+                        ctxs[0].h32 = _d_carry_heads32;
+                        ctxs[0].bh = _d_block_heads;
+                        ctxs[0].fail = _d_batch_failed;
+
+                        if (tune_streams > 1) {
+                            auto align256 = [](size_t x) { return (x + 255u) & ~size_t(255u); };
+                            const size_t sz_r = align256(sizeof(uint32_t) * static_cast<size_t>(_m));
+                            const size_t sz_h32 = align256(sizeof(gfps_fused::CarryHead32) * static_cast<size_t>(_m >> 5));
+                            const size_t sz_bh = align256(sizeof(BlockCarryHead) * static_cast<size_t>(_m >> 8));
+                            const size_t stride = sz_r * static_cast<size_t>(_mod_count) + sz_h32 + sz_bh + 256u;
+                            cuda_check(cudaMalloc(&extra_slab, stride * static_cast<size_t>(tune_streams - 1)), "autotune mps temp slab");
+                            for (int s = 1; s < tune_streams; ++s) {
+                                cuda_check(cudaStreamCreateWithFlags(&ctxs[s].st, cudaStreamNonBlocking), "autotune mps stream");
+                                cuda_check(cudaEventCreateWithFlags(&ctxs[s].done_ev, cudaEventDisableTiming), "autotune mps ev");
+                                uint8_t* ptr = extra_slab + stride * static_cast<size_t>(s - 1);
+                                for (int p = 0; p < _mod_count; ++p) {
+                                    ctxs[s].r[p] = reinterpret_cast<uint32_t*>(ptr);
+                                    ptr += sz_r;
+                                }
+                                ctxs[s].h32 = reinterpret_cast<gfps_fused::CarryHead32*>(ptr); ptr += sz_h32;
+                                ctxs[s].bh = reinterpret_cast<BlockCarryHead*>(ptr); ptr += sz_bh;
+                                ctxs[s].fail = reinterpret_cast<int*>(ptr);
+                            }
+                        }
+
+                        const auto run_step_for_ctx = [&](const gfps_fast::FastNegacyclicNtt& ntt_ref, const TuneCtx& ctx, bool use_3p, bool dup) {
+                            gfps_fast::PlanePtrs r{{ctx.r[0], ctx.r[1], _mod_count >= 3 ? ctx.r[2] : nullptr, _mod_count == 4 ? ctx.r[3] : nullptr}};
+                            if (use_3p) {
+                                ntt_ref.launch_tile<false>(r, ctx.st);
+                                if (_mod_count == 2) {
+                                    if (dup) { if (_q_fits_64) gfps_fused::launch_3pass_dit_carry_dispatch<2, true, true>(ntt_ref, r, _div_params, ctx.h32, ctx.st); else gfps_fused::launch_3pass_dit_carry_dispatch<2, true, false>(ntt_ref, r, _div_params, ctx.h32, ctx.st); }
+                                    else     { if (_q_fits_64) gfps_fused::launch_3pass_dit_carry_dispatch<2, false, true>(ntt_ref, r, _div_params, ctx.h32, ctx.st); else gfps_fused::launch_3pass_dit_carry_dispatch<2, false, false>(ntt_ref, r, _div_params, ctx.h32, ctx.st); }
+                                    gfps_fused::launch_3pass_patch_dif_dispatch<2>(ntt_ref, r, _div_params, ctx.h32, ctx.fail, ctx.st);
+                                } else if (_mod_count == 3) {
+                                    if (dup) { if (_q_fits_64) gfps_fused::launch_3pass_dit_carry_dispatch<3, true, true>(ntt_ref, r, _div_params, ctx.h32, ctx.st); else gfps_fused::launch_3pass_dit_carry_dispatch<3, true, false>(ntt_ref, r, _div_params, ctx.h32, ctx.st); }
+                                    else     { if (_q_fits_64) gfps_fused::launch_3pass_dit_carry_dispatch<3, false, true>(ntt_ref, r, _div_params, ctx.h32, ctx.st); else gfps_fused::launch_3pass_dit_carry_dispatch<3, false, false>(ntt_ref, r, _div_params, ctx.h32, ctx.st); }
+                                    gfps_fused::launch_3pass_patch_dif_dispatch<3>(ntt_ref, r, _div_params, ctx.h32, ctx.fail, ctx.st);
+                                } else {
+                                    if (dup) { if (_q_fits_64) gfps_fused::launch_3pass_dit_carry_dispatch<4, true, true>(ntt_ref, r, _div_params, ctx.h32, ctx.st); else gfps_fused::launch_3pass_dit_carry_dispatch<4, true, false>(ntt_ref, r, _div_params, ctx.h32, ctx.st); }
+                                    else     { if (_q_fits_64) gfps_fused::launch_3pass_dit_carry_dispatch<4, false, true>(ntt_ref, r, _div_params, ctx.h32, ctx.st); else gfps_fused::launch_3pass_dit_carry_dispatch<4, false, false>(ntt_ref, r, _div_params, ctx.h32, ctx.st); }
+                                    gfps_fused::launch_3pass_patch_dif_dispatch<4>(ntt_ref, r, _div_params, ctx.h32, ctx.fail, ctx.st);
+                                }
+                            } else {
+                                ntt_ref.launch_negacyclic_square(r.r[0], r.r[1], r.r[2], r.r[3], ctx.st);
+                                const int blocks = (_m + 255) / 256;
+                                const int patch_blocks = (blocks + 255) / 256;
+                                const int patch_threads = std::min(blocks, 256);
+                                auto launch_bc_ctx = [&](auto mod_tag) {
+                                    constexpr int MC = decltype(mod_tag)::value;
+                                    if (dup) {
+                                        if (_q_fits_64) crt_block_carry_export_kernel<MC, true, true><<<blocks, 256, 0, ctx.st>>>(r.r[0], r.r[1], r.r[2], r.r[3], _m, _div_params, ctx.bh);
+                                        else            crt_block_carry_export_kernel<MC, true, false><<<blocks, 256, 0, ctx.st>>>(r.r[0], r.r[1], r.r[2], r.r[3], _m, _div_params, ctx.bh);
+                                    } else {
+                                        if (_q_fits_64) crt_block_carry_export_kernel<MC, false, true><<<blocks, 256, 0, ctx.st>>>(r.r[0], r.r[1], r.r[2], r.r[3], _m, _div_params, ctx.bh);
+                                        else            crt_block_carry_export_kernel<MC, false, false><<<blocks, 256, 0, ctx.st>>>(r.r[0], r.r[1], r.r[2], r.r[3], _m, _div_params, ctx.bh);
+                                    }
+                                    patch_block_heads_kernel<MC><<<patch_blocks, patch_threads, 0, ctx.st>>>(
+                                        ctx.bh, blocks, _div_params, ctx.fail, r.r[0], r.r[1], r.r[2], r.r[3]);
+                                };
+                                if (_mod_count == 2) launch_bc_ctx(std::integral_constant<int, 2>{});
+                                else if (_mod_count == 3) launch_bc_ctx(std::integral_constant<int, 3>{});
+                                else launch_bc_ctx(std::integral_constant<int, 4>{});
+                            }
+                        };
+
+                        cuda_check(cudaStreamSynchronize(_stream), "autotune pre-capture sync");
+                        for (size_t ci = 0; ci < cands.size(); ++ci) {
+                            const auto& ntt_ref = ntt_pool[(cands[ci].tile_log == 11) ? 0 : 1];
+                            for (int s = 0; s < tune_streams; ++s) {
+                                cuda_check(cudaStreamBeginCapture(ctxs[s].st, cudaStreamCaptureModeThreadLocal), "autotune begin capture");
+                                run_step_for_ctx(ntt_ref, ctxs[s], cands[ci].use_3pass, true);
+                                run_step_for_ctx(ntt_ref, ctxs[s], cands[ci].use_3pass, false);
+                                run_step_for_ctx(ntt_ref, ctxs[s], cands[ci].use_3pass, true);
+                                run_step_for_ctx(ntt_ref, ctxs[s], cands[ci].use_3pass, false);
+                                cuda_check(cudaStreamEndCapture(ctxs[s].st, &g_raw[ci][s]), "autotune end capture");
+                                cuda_check(cudaGraphInstantiate(&g_exec[ci][s], g_raw[ci][s], nullptr, nullptr, 0), "autotune instantiate");
+                            }
+                        }
+
+                        const uint32_t one_u = 1u;
+                        auto time_one = [&](size_t ci) -> double {
+                            const auto& ntt_ref = ntt_pool[(cands[ci].tile_log == 11) ? 0 : 1];
+                            for (int s = 0; s < tune_streams; ++s) {
+                                for (int p = 0; p < _mod_count; ++p) {
+                                    cuda_check(cudaMemsetAsync(ctxs[s].r[p], 0, sizeof(uint32_t) * _m, ctxs[s].st), "autotune zero r");
+                                    cuda_check(cudaMemcpyAsync(ctxs[s].r[p], &one_u, sizeof(uint32_t), cudaMemcpyHostToDevice, ctxs[s].st), "autotune one");
+                                }
+                                cuda_check(cudaMemsetAsync(ctxs[s].fail, 0, sizeof(int), ctxs[s].st), "autotune clear fail");
+                                if (cands[ci].use_3pass) {
+                                    gfps_fast::PlanePtrs r{{ctxs[s].r[0], ctxs[s].r[1], _mod_count >= 3 ? ctxs[s].r[2] : nullptr, _mod_count == 4 ? ctxs[s].r[3] : nullptr}};
+                                    ntt_ref.launch_dif_only(r, ctxs[s].st);
+                                }
+                            }
+                            for (int w = 0; w < warm_g; ++w)
+                                for (int s = 0; s < tune_streams; ++s)
+                                    cuda_check(cudaGraphLaunch(g_exec[ci][s], ctxs[s].st), "autotune warm");
+                            for (int s = 0; s < tune_streams; ++s)
+                                cuda_check(cudaStreamSynchronize(ctxs[s].st), "autotune pre-meas sync");
+                            cuda_check(cudaEventRecord(ev0, ctxs[0].st), "autotune ev0");
+                            for (int k = 0; k < meas_g; ++k)
+                                for (int s = 0; s < tune_streams; ++s)
+                                    cuda_check(cudaGraphLaunch(g_exec[ci][s], ctxs[s].st), "autotune meas");
+                            for (int s = 1; s < tune_streams; ++s) {
+                                cuda_check(cudaEventRecord(ctxs[s].done_ev, ctxs[s].st), "autotune stream done");
+                                cuda_check(cudaStreamWaitEvent(ctxs[0].st, ctxs[s].done_ev, 0), "autotune join stream");
+                            }
+                            cuda_check(cudaEventRecord(ev1, ctxs[0].st), "autotune ev1");
+                            cuda_check(cudaEventSynchronize(ev1), "autotune sync");
+                            float ms = 0.0f;
+                            cuda_check(cudaEventElapsedTime(&ms, ev0, ev1), "autotune elapsed");
+                            return static_cast<double>(ms);
+                        };
+
+                        // Palindromic sweep: forward 0..K-1, then reverse K-1..0
+                        for (size_t ci = 0; ci < cands.size(); ++ci) sum_ms[ci] += time_one(ci);
+                        for (size_t ci = cands.size(); ci-- > 0; ) sum_ms[ci] += time_one(ci);
+
+                        size_t best_idx = 0;
+                        for (size_t ci = 1; ci < cands.size(); ++ci) {
+                            if (sum_ms[ci] < sum_ms[best_idx]) best_idx = ci;
+                        }
+                        const double total_bits_timed = 2.0 * static_cast<double>(meas_g) * 4.0 * static_cast<double>(tune_streams);
+                        selected = cands[best_idx];
+                        selected.us_per_bit = (sum_ms[best_idx] * 1000.0) / total_bits_timed;
+
+                        // Zero _d_r cleanly after microbenchmark
+                        for (int p = 0; p < _mod_count; ++p)
+                            cuda_check(cudaMemsetAsync(_d_r[p], 0, sizeof(uint32_t) * _len, _stream), "autotune reset r");
+                        cuda_check(cudaMemsetAsync(_d_batch_failed, 0, sizeof(int), _stream), "autotune reset fail");
+                        cuda_check(cudaStreamSynchronize(_stream), "autotune final sync");
+                        cleanup_tune();
+
+                        const double tune_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - tune_t0).count();
+                        bool saved_disk = false;
+                        if (fully_auto) saved_disk = save_layout_cache_atomic(cache_key, selected);
+                        cache_tag = fully_auto ? (saved_disk ? "miss->saved" : "miss->mem") : "forced-tuned";
+                        std::cout << "layout-autotune: mode=" << layout_mode
+                                  << (tune_streams > 1 ? ("(k" + std::to_string(tune_streams) + ")") : "")
+                                  << ", cache=" << cache_tag
+                                  << ", selected=t" << selected.tile_log << "/" << (selected.use_3pass ? "3pass" : "block-carry")
+                                  << " (" << std::fixed << std::setprecision(2) << selected.us_per_bit << " us/bit), tested=[";
+                        for (size_t ci = 0; ci < cands.size(); ++ci) {
+                            if (ci) std::cout << ", ";
+                            std::cout << "t" << cands[ci].tile_log << "/" << (cands[ci].use_3pass ? "3pass" : "block-carry")
+                                      << "=" << std::fixed << std::setprecision(2) << ((sum_ms[ci] * 1000.0) / total_bits_timed);
+                        }
+                        std::cout << "], tune_ms=" << std::fixed << std::setprecision(1) << tune_ms << "\n";
+                    } catch (...) {
+                        cleanup_tune();
+                        throw;
+                    }
+                    // Free whichever temporary head buffer won't be used
+                    if (selected.use_3pass) {
+                        cudaFree(_d_block_heads); _d_block_heads = nullptr;
+                    } else {
+                        cudaFree(_d_carry_heads32); _d_carry_heads32 = nullptr;
+                    }
+                }
+
+                if (cache_tag == "disk-hit" || cache_tag == "mem-hit" || cache_tag == "fallback") {
+                    std::cout << "layout-autotune: mode=" << layout_mode
+                              << ", cache=" << cache_tag
+                              << ", selected=t" << selected.tile_log << "/" << (selected.use_3pass ? "3pass" : "block-carry");
+                    if (selected.us_per_bit > 0.0)
+                        std::cout << " (cached " << std::fixed << std::setprecision(2) << selected.us_per_bit << " us/bit)";
+                    std::cout << "\n";
+                }
+
+                _fast_ntt.init(_square_log_len, _mod_count, selected.tile_log, is_mps_mode);
+                _use_carry_fusion = selected.use_3pass;
+                _use_coop_fusion = false;
+            } else if (allow_fast_ntt) {
+                _fast_ntt.init(_square_log_len, _mod_count, forced_tile_log, is_mps_mode);
+                const bool can_3p = _use_block_carry && (_batch_bits > 0) && _fast_ntt.supports_carry_fusion();
+                int coop_attr = 0;
+                cudaDeviceGetAttribute(&coop_attr, cudaDevAttrCooperativeLaunch, dev);
+                auto check_coop_ok = [&]() -> bool {
+                    if (!can_3p || coop_attr == 0) return false;
+                    if (_mod_count == 2) return _q_fits_64 ? gfps_fused::can_launch_coop_fused<2, true>(_fast_ntt, _sm_count) : gfps_fused::can_launch_coop_fused<2, false>(_fast_ntt, _sm_count);
+                    if (_mod_count == 3) return _q_fits_64 ? gfps_fused::can_launch_coop_fused<3, true>(_fast_ntt, _sm_count) : gfps_fused::can_launch_coop_fused<3, false>(_fast_ntt, _sm_count);
+                    return _q_fits_64 ? gfps_fused::can_launch_coop_fused<4, true>(_fast_ntt, _sm_count) : gfps_fused::can_launch_coop_fused<4, false>(_fast_ntt, _sm_count);
+                };
+                if (fm == "coop" && check_coop_ok()) {
+                    _use_carry_fusion = true;
+                    _use_coop_fusion = true;
+                }
             }
-            _use_block_carry = _fast_ntt.enabled && _fused_carry && (_m >= 256) && ((_m & 255) == 0) &&
-                               (_base > static_cast<uint64_t>(_m) * 4ull) && (_base < (1ull << 60)) &&
-                               (std::getenv("GFPS_DISABLE_BLOCK_CARRY") == nullptr);
-            if (_use_block_carry) {
+
+            if (_use_carry_fusion && _d_carry_heads32 == nullptr) {
+                cuda_check(cudaMalloc(&_d_carry_heads32, sizeof(gfps_fused::CarryHead32) * (_m >> 5)),
+                           "resident malloc carry heads32");
+            } else if (!_use_carry_fusion && _use_block_carry && _d_block_heads == nullptr) {
                 cuda_check(cudaMalloc(&_d_block_heads, sizeof(BlockCarryHead) * (_m >> 8)),
                            "resident malloc block heads");
+            }
+            if (_batch_bits > 0) {
+                const char* cf_name = _use_carry_fusion ? (_use_coop_fusion ? "2pass-coop" : "3pass-univ")
+                                    : (_use_block_carry ? "block-carry" : "legacy");
+                std::cout << "carry-batching: batch_bits=" << _batch_bits
+                          << ", fast_carry_passes=" << _fast_carry_passes
+                          << ", carry_fusion=" << cf_name
+                          << ", tile_log=" << _fast_ntt.tile_log
+                          << ", q64=" << (_q_fits_64 ? "yes" : "no")
+                          << ", exact adaptive replay on carry failure\n";
+            }
+            if (!_fast_ntt.enabled || !_use_block_carry || _batch_bits == 0) {
+                ensure_legacy_buffers();
             }
             _graphs_enabled = GFPS_USE_CUDA_GRAPHS != 0 &&
                               std::getenv("GFPS_DISABLE_CUDA_GRAPHS") == nullptr;
@@ -3229,24 +3760,12 @@ public:
 
     [[maybe_unused]] void set_one() {
         finish_pending();
-        std::vector<int64_t> one(_m, 0);
-        one[0] = 1;
-        int64_t* d_src = nullptr;
-        cuda_check(cudaMalloc(&d_src, sizeof(int64_t) * _m), "resident malloc one");
-        try {
-            cuda_check(cudaMemcpy(d_src, one.data(), sizeof(int64_t) * _m, cudaMemcpyHostToDevice), "resident copy one");
-            const int threads = 256;
-            const int blocks = (_len + threads - 1) / threads;
-            for (int i = 0; i < _mod_count; ++i) {
-                load_mod_kernel<<<blocks, threads>>>(_d_r[i], d_src, _m, _len, kMods[i].p);
-                cuda_check(cudaGetLastError(), "resident load_one launch");
-            }
-            cuda_check(cudaDeviceSynchronize(), "resident load_one synchronize");
-            cudaFree(d_src);
-        } catch (...) {
-            cudaFree(d_src);
-            throw;
+        const uint32_t one = 1u;
+        for (int i = 0; i < _mod_count; ++i) {
+            cuda_check(cudaMemsetAsync(_d_r[i], 0, sizeof(uint32_t) * _len, _stream), "resident zero one");
+            cuda_check(cudaMemcpyAsync(_d_r[i], &one, sizeof(uint32_t), cudaMemcpyHostToDevice, _stream), "resident set one[0]");
         }
+        cuda_check(cudaStreamSynchronize(_stream), "resident load_one synchronize");
     }
 
     [[maybe_unused]] void square_dup(bool dup) {
@@ -3262,10 +3781,25 @@ public:
                            "batch reset sticky flag");
                 _pending_pat4 = 0u;
                 _pending_cnt4 = 0;
+                if (_use_carry_fusion || _use_patch_dif) {
+                    // Enter DIF domain once per batch, and hold bit 0 (1-bit delay) so final bit exits cleanly to time domain!
+                    _fast_ntt.launch_dif_only(make_plane_ptrs(), _stream);
+                    cuda_check(cudaGetLastError(), "carry-fusion batch entry dif");
+                    _pending_dups.push_back(dup ? 1 : 0);
+                    _held_dup = dup ? 1 : 0;
+                    _has_held_dup = true;
+                    if (static_cast<int>(_pending_dups.size()) >= _batch_bits) finish_pending();
+                    return;
+                }
             }
             _pending_dups.push_back(dup ? 1 : 0);
+            int emit_dup = dup ? 1 : 0;
+            if (_use_carry_fusion || _use_patch_dif) {
+                emit_dup = _held_dup;
+                _held_dup = dup ? 1 : 0;
+            }
             if (_graphs_enabled && _have_graphs4) {
-                _pending_pat4 = (_pending_pat4 << 1) | (dup ? 1u : 0u);
+                _pending_pat4 = (_pending_pat4 << 1) | static_cast<uint32_t>(emit_dup);
                 if (++_pending_cnt4 == 4) {
                     cuda_check(cudaGraphLaunch(_square_graph4_exec[_pending_pat4], _stream),
                                "batch launch 4-bit square graph");
@@ -3273,17 +3807,20 @@ public:
                     _pending_cnt4 = 0;
                 }
             } else if (_graphs_enabled) {
-                cuda_check(cudaGraphLaunch(_square_graph_exec[dup ? 1 : 0], _stream),
+                cuda_check(cudaGraphLaunch(_square_graph_exec[emit_dup], _stream),
                            "batch launch complete square graph");
+            } else if (_use_carry_fusion || _use_patch_dif) {
+                launch_fused_step_interior(emit_dup != 0);
             } else {
-                if (_mod_count == 2) launch_square2_prefix(dup ? 2u : 1u, true);
-                else if (_mod_count == 3) launch_square3_prefix(dup ? 2u : 1u, true);
-                else launch_square4_prefix(dup ? 2u : 1u, true);
+                if (_mod_count == 2) launch_square2_prefix(emit_dup ? 2u : 1u, true);
+                else if (_mod_count == 3) launch_square3_prefix(emit_dup ? 2u : 1u, true);
+                else launch_square4_prefix(emit_dup ? 2u : 1u, true);
                 if (!_fused_carry) launch_speculative_tail();
             }
             if (static_cast<int>(_pending_dups.size()) >= _batch_bits) finish_pending();
             return;
         }
+        ensure_legacy_buffers();
         const auto throttle_started = std::chrono::steady_clock::now();
         std::chrono::steady_clock::time_point t_transform0;
         std::chrono::steady_clock::time_point t_norm0;
@@ -3343,12 +3880,15 @@ public:
     [[maybe_unused]] void mul_small(uint32_t scale) {
         finish_pending();
         if (scale == 1) return;
+        ensure_norm_buffers();
         record_carry_iterations(normalize_current_mods(scale, nullptr, "resident scalar"));
     }
 
     [[maybe_unused]] void mul_assign(GpuResidue& rhs) {
         finish_pending();
         rhs.finish_pending();
+        ensure_legacy_buffers();
+        rhs.ensure_legacy_buffers();
         if (_base != rhs._base || _m != rhs._m) throw std::runtime_error("resident multiply shape mismatch");
         if (this == &rhs) {
             square_dup(false);
@@ -3373,6 +3913,7 @@ public:
 
     [[maybe_unused]] std::vector<int64_t> get_digits(bool count_stats = true) {
         finish_pending();
+        ensure_norm_buffers();
         const int iterations = normalize_current_mods(1u, _d_out, "resident get_digits");
         if (count_stats) record_carry_iterations(iterations);
         std::vector<int64_t> out(_m);
@@ -3428,11 +3969,16 @@ public:
             _pending_pat4 = 0u;
             _pending_cnt4 = 0;
         }
+        if ((_use_carry_fusion || _use_patch_dif) && _has_held_dup) {
+            launch_fused_step_exit(_held_dup != 0);
+            _has_held_dup = false;
+        }
         cuda_check(cudaMemcpyAsync(_h_changed, _d_batch_failed, sizeof(int),
                                    cudaMemcpyDeviceToHost, _stream), "batch read sticky flag");
         cuda_check(cudaStreamSynchronize(_stream), "batch completion barrier");
         const bool replay = *_h_changed != 0 || _force_replay;
         if (replay) {
+            ensure_norm_buffers();
             const int snap_len = _negacyclic ? _m : _len;
             for (int i = 0; i < _mod_count; ++i) {
                 cuda_check(cudaMemcpyAsync(_d_r[i], _d_batch_snapshot[i],
@@ -3510,6 +4056,7 @@ private:
             _h_changed = nullptr;
         }
         _fast_ntt.release();
+        cudaFree(_d_carry_heads32); _d_carry_heads32 = nullptr;
         cudaFree(_d_block_heads); _d_block_heads = nullptr;
         cudaFree(_d_status); _d_status = nullptr;
         cudaFree(_d_neg_rev); _d_neg_rev = nullptr;
@@ -3692,9 +4239,132 @@ private:
         cuda_check(cudaGetLastError(), "negacyclic twist launch");
     }
 
+    gfps_fast::PlanePtrs make_plane_ptrs() const {
+        return gfps_fast::PlanePtrs{{_d_r[0], _d_r[1], _d_r[2], _d_r[3]}};
+    }
+
+    void ensure_norm_buffers() {
+        if (_norm_buffers_ready) return;
+        cuda_check(cudaMalloc(&_d_coeff, sizeof(S128) * _m), "resident malloc coeff");
+        cuda_check(cudaMalloc(&_d_digits, sizeof(int64_t) * _m), "resident malloc normalized digits");
+        cuda_check(cudaMalloc(&_d_carry_in, sizeof(S128) * _m), "resident malloc carry_in");
+        cuda_check(cudaMalloc(&_d_carry_out, sizeof(S128) * _m), "resident malloc carry_out");
+        cuda_check(cudaMalloc(&_d_changed, sizeof(int)), "resident malloc carry changed");
+        cuda_check(cudaMalloc(&_d_out, sizeof(int64_t) * _m), "resident malloc out");
+        _norm_buffers_ready = true;
+    }
+
+    void ensure_legacy_buffers() {
+        ensure_norm_buffers();
+        if (_legacy_ntt_ready) return;
+        for (int i = 0; i < _mod_count; ++i) {
+            cuda_check(cudaMalloc(&_d_tmp_r[i], sizeof(uint32_t) * _len), "resident malloc tmp");
+        }
+        cuda_check(cudaMalloc(&_d_rev, sizeof(uint32_t) * _len), "resident malloc bit reverse table");
+        const auto rev = make_bit_reverse_table_host(_log_len);
+        cuda_check(cudaMemcpy(_d_rev, rev.data(), sizeof(uint32_t) * _len, cudaMemcpyHostToDevice),
+                   "resident copy bit reverse table");
+        _square_rev = _d_rev;
+        if (_negacyclic) {
+            cuda_check(cudaMalloc(&_d_neg_rev, sizeof(uint32_t) * _m), "negacyclic malloc reverse table");
+            const auto neg_rev = make_bit_reverse_table_host(_square_log_len);
+            cuda_check(cudaMemcpy(_d_neg_rev, neg_rev.data(), sizeof(uint32_t) * _m,
+                cudaMemcpyHostToDevice), "negacyclic copy reverse table");
+            _square_rev = _d_neg_rev;
+            std::vector<uint32_t> twist(_m * _mod_count), untwist(_m * _mod_count);
+            for (int j = 0; j < _mod_count; ++j) {
+                const uint32_t p = kMods[j].p;
+                const uint32_t psi = pow_mod_host(kMods[j].g, (p - 1ull) / (_m * 2ull), p);
+                const uint32_t invpsi = pow_mod_host(psi, p - 2ull, p);
+                if (pow_mod_host(psi, _m, p) != p - 1)
+                    throw std::runtime_error("negacyclic twist order mismatch");
+                uint64_t u = 1, v = 1;
+                for (int i = 0; i < _m; ++i) {
+                    twist[j * _m + i] = static_cast<uint32_t>(u);
+                    untwist[j * _m + i] = static_cast<uint32_t>(v);
+                    u = u * psi % p; v = v * invpsi % p;
+                }
+            }
+            cuda_check(cudaMalloc(&_d_twist, sizeof(uint32_t) * twist.size()), "negacyclic malloc twist");
+            cuda_check(cudaMalloc(&_d_untwist, sizeof(uint32_t) * untwist.size()), "negacyclic malloc untwist");
+            cuda_check(cudaMemcpy(_d_twist, twist.data(), sizeof(uint32_t) * twist.size(),
+                cudaMemcpyHostToDevice), "negacyclic copy twist");
+            cuda_check(cudaMemcpy(_d_untwist, untwist.data(), sizeof(uint32_t) * untwist.size(),
+                cudaMemcpyHostToDevice), "negacyclic copy untwist");
+        }
+        const int total_roots = _len - 1;
+        for (int i = 0; i < _mod_count; ++i) {
+            cuda_check(cudaMalloc(&_d_twiddle_fwd[i], sizeof(uint32_t) * total_roots), "resident malloc fwd twiddles");
+            cuda_check(cudaMalloc(&_d_twiddle_inv[i], sizeof(uint32_t) * total_roots), "resident malloc inv twiddles");
+            const auto fwd = make_twiddle_table_host(_log_len, kMods[i].p, kMods[i].g, false);
+            const auto inv = make_twiddle_table_host(_log_len, kMods[i].p, kMods[i].g, true);
+            cuda_check(cudaMemcpy(_d_twiddle_fwd[i], fwd.data(), sizeof(uint32_t) * total_roots, cudaMemcpyHostToDevice),
+                       "resident copy fwd twiddles");
+            cuda_check(cudaMemcpy(_d_twiddle_inv[i], inv.data(), sizeof(uint32_t) * total_roots, cudaMemcpyHostToDevice),
+                       "resident copy inv twiddles");
+        }
+        cuda_check(cudaMalloc(&_d_mul_rhs, sizeof(uint32_t) * _len), "resident malloc mul rhs");
+        _legacy_ntt_ready = true;
+    }
+
+    template<int ModCount, bool Dup, bool QFits64>
+    void launch_fused_step_interior_t() {
+        const auto r = make_plane_ptrs();
+        _fast_ntt.launch_tile<false>(r, _stream);
+        if (_use_coop_fusion) {
+            gfps_fused::launch_coop_fused_dispatch<ModCount, Dup, QFits64>(
+                _fast_ntt, r, _div_params, _d_carry_heads32, _d_batch_failed, _stream);
+        } else {
+            gfps_fused::launch_3pass_dit_carry_dispatch<ModCount, Dup, QFits64>(
+                _fast_ntt, r, _div_params, _d_carry_heads32, _stream);
+            gfps_fused::launch_3pass_patch_dif_dispatch<ModCount>(
+                _fast_ntt, r, _div_params, _d_carry_heads32, _d_batch_failed, _stream);
+        }
+    }
+
+    void launch_fused_step_interior(bool dup) {
+        if (_mod_count == 2) {
+            if (dup) { if (_q_fits_64) launch_fused_step_interior_t<2, true, true>(); else launch_fused_step_interior_t<2, true, false>(); }
+            else     { if (_q_fits_64) launch_fused_step_interior_t<2, false, true>(); else launch_fused_step_interior_t<2, false, false>(); }
+        } else if (_mod_count == 3) {
+            if (dup) { if (_q_fits_64) launch_fused_step_interior_t<3, true, true>(); else launch_fused_step_interior_t<3, true, false>(); }
+            else     { if (_q_fits_64) launch_fused_step_interior_t<3, false, true>(); else launch_fused_step_interior_t<3, false, false>(); }
+        } else {
+            if (dup) { if (_q_fits_64) launch_fused_step_interior_t<4, true, true>(); else launch_fused_step_interior_t<4, true, false>(); }
+            else     { if (_q_fits_64) launch_fused_step_interior_t<4, false, true>(); else launch_fused_step_interior_t<4, false, false>(); }
+        }
+    }
+
+    template<int ModCount, bool Dup, bool QFits64>
+    void launch_fused_step_exit_t() {
+        const auto r = make_plane_ptrs();
+        _fast_ntt.launch_tile<false>(r, _stream);
+        gfps_fused::launch_3pass_dit_carry_dispatch<ModCount, Dup, QFits64>(
+            _fast_ntt, r, _div_params, _d_carry_heads32, _stream);
+        gfps_fused::launch_patch_rns_only_dispatch<ModCount>(
+            _fast_ntt, r, _div_params, _d_carry_heads32, _d_batch_failed, _stream);
+    }
+
+    void launch_fused_step_exit(bool dup) {
+        if (_mod_count == 2) {
+            if (dup) { if (_q_fits_64) launch_fused_step_exit_t<2, true, true>(); else launch_fused_step_exit_t<2, true, false>(); }
+            else     { if (_q_fits_64) launch_fused_step_exit_t<2, false, true>(); else launch_fused_step_exit_t<2, false, false>(); }
+        } else if (_mod_count == 3) {
+            if (dup) { if (_q_fits_64) launch_fused_step_exit_t<3, true, true>(); else launch_fused_step_exit_t<3, true, false>(); }
+            else     { if (_q_fits_64) launch_fused_step_exit_t<3, false, true>(); else launch_fused_step_exit_t<3, false, false>(); }
+        } else {
+            if (dup) { if (_q_fits_64) launch_fused_step_exit_t<4, true, true>(); else launch_fused_step_exit_t<4, true, false>(); }
+            else     { if (_q_fits_64) launch_fused_step_exit_t<4, false, true>(); else launch_fused_step_exit_t<4, false, false>(); }
+        }
+    }
+
     void capture_square_graphs() {
         cuda_check(cudaDeviceSynchronize(), "resident before graph capture");
         auto emit_step = [&](int dup) {
+            if (_use_carry_fusion || _use_patch_dif) {
+                launch_fused_step_interior(dup != 0);
+                return;
+            }
             const uint32_t scale = dup ? 2u : 1u;
             if (_mod_count == 2) launch_square2_prefix(scale, _batch_bits > 0);
             else if (_mod_count == 3) launch_square3_prefix(scale, _batch_bits > 0);
@@ -3736,34 +4406,23 @@ private:
             const int patch_blocks = (blocks + 255) / 256;
             const int patch_threads = std::min(blocks, 256);
             const bool dup = (scale != 1u);
-            if (_mod_count == 2) {
-                if (dup) crt_block_carry_export_kernel<2, true><<<blocks, 256, 0, _stream>>>(
-                    _d_r[0], _d_r[1], nullptr, nullptr, _m, _base, _inv_base, _d_block_heads);
-                else crt_block_carry_export_kernel<2, false><<<blocks, 256, 0, _stream>>>(
-                    _d_r[0], _d_r[1], nullptr, nullptr, _m, _base, _inv_base, _d_block_heads);
-                cuda_check(cudaGetLastError(), "block carry CRT2");
-                patch_block_heads_kernel<2><<<patch_blocks, patch_threads, 0, _stream>>>(
-                    _d_block_heads, blocks, _base, _d_batch_failed, _d_r[0], _d_r[1], nullptr, nullptr);
-                cuda_check(cudaGetLastError(), "block carry head patch2");
-            } else if (_mod_count == 3) {
-                if (dup) crt_block_carry_export_kernel<3, true><<<blocks, 256, 0, _stream>>>(
-                    _d_r[0], _d_r[1], _d_r[2], nullptr, _m, _base, _inv_base, _d_block_heads);
-                else crt_block_carry_export_kernel<3, false><<<blocks, 256, 0, _stream>>>(
-                    _d_r[0], _d_r[1], _d_r[2], nullptr, _m, _base, _inv_base, _d_block_heads);
-                cuda_check(cudaGetLastError(), "block carry CRT3");
-                patch_block_heads_kernel<3><<<patch_blocks, patch_threads, 0, _stream>>>(
-                    _d_block_heads, blocks, _base, _d_batch_failed, _d_r[0], _d_r[1], _d_r[2], nullptr);
-                cuda_check(cudaGetLastError(), "block carry head patch3");
-            } else {
-                if (dup) crt_block_carry_export_kernel<4, true><<<blocks, 256, 0, _stream>>>(
-                    _d_r[0], _d_r[1], _d_r[2], _d_r[3], _m, _base, _inv_base, _d_block_heads);
-                else crt_block_carry_export_kernel<4, false><<<blocks, 256, 0, _stream>>>(
-                    _d_r[0], _d_r[1], _d_r[2], _d_r[3], _m, _base, _inv_base, _d_block_heads);
-                cuda_check(cudaGetLastError(), "block carry CRT4");
-                patch_block_heads_kernel<4><<<patch_blocks, patch_threads, 0, _stream>>>(
-                    _d_block_heads, blocks, _base, _d_batch_failed, _d_r[0], _d_r[1], _d_r[2], _d_r[3]);
-                cuda_check(cudaGetLastError(), "block carry head patch4");
-            }
+            auto launch_bc = [&](auto mod_tag) {
+                constexpr int MC = decltype(mod_tag)::value;
+                if (dup) {
+                    if (_q_fits_64) crt_block_carry_export_kernel<MC, true, true><<<blocks, 256, 0, _stream>>>(_d_r[0], _d_r[1], _d_r[2], _d_r[3], _m, _div_params, _d_block_heads);
+                    else            crt_block_carry_export_kernel<MC, true, false><<<blocks, 256, 0, _stream>>>(_d_r[0], _d_r[1], _d_r[2], _d_r[3], _m, _div_params, _d_block_heads);
+                } else {
+                    if (_q_fits_64) crt_block_carry_export_kernel<MC, false, true><<<blocks, 256, 0, _stream>>>(_d_r[0], _d_r[1], _d_r[2], _d_r[3], _m, _div_params, _d_block_heads);
+                    else            crt_block_carry_export_kernel<MC, false, false><<<blocks, 256, 0, _stream>>>(_d_r[0], _d_r[1], _d_r[2], _d_r[3], _m, _div_params, _d_block_heads);
+                }
+                cuda_check(cudaGetLastError(), "block carry CRT");
+                patch_block_heads_kernel<MC><<<patch_blocks, patch_threads, 0, _stream>>>(
+                    _d_block_heads, blocks, _div_params, _d_batch_failed, _d_r[0], _d_r[1], _d_r[2], _d_r[3]);
+                cuda_check(cudaGetLastError(), "block carry head patch");
+            };
+            if (_mod_count == 2) launch_bc(std::integral_constant<int, 2>{});
+            else if (_mod_count == 3) launch_bc(std::integral_constant<int, 3>{});
+            else launch_bc(std::integral_constant<int, 4>{});
             return;
         }
         if (_mod_count == 2) {
@@ -3907,7 +4566,18 @@ private:
     std::vector<unsigned char> _pending_dups;
     cudaStream_t _stream = nullptr;
     gfps_fast::FastNegacyclicNtt _fast_ntt;
+    int _sm_count = 24;
+    gfps_fused::FastDivParams _div_params{};
+    bool _q_fits_64 = false;
     bool _use_block_carry = false;
+    bool _use_carry_fusion = false;
+    bool _use_coop_fusion = false;
+    bool _use_patch_dif = false;
+    bool _norm_buffers_ready = false;
+    bool _legacy_ntt_ready = false;
+    int _held_dup = 0;
+    bool _has_held_dup = false;
+    gfps_fused::CarryHead32* _d_carry_heads32 = nullptr;
     BlockCarryHead* _d_block_heads = nullptr;
     bool _graphs_enabled = false;
     cudaGraph_t _square_graph[2] = {};
@@ -4288,6 +4958,46 @@ void run_selftest() {
         }
     }
     std::cout << "selftest ok: CUDA NTT square, even-base canonical residues, superbase roundtrip, and special fallback\n";
+    // Verify FastNegacyclicNtt + 3-Pass Universal + 2-Pass Cooperative against independent reference-mode!
+    {
+        struct FastCase { uint64_t b; int n; int bits; const char* tag; };
+        const FastCase fcases[] = {
+            {1814570323693366ull, 15, 24, "n=15 4p hero (b=1.81e15)"},
+            {1814570323693366ull, 16, 24, "n=16 4p hero (b=1.81e15)"},
+            {1000000ull,          16, 24, "n=16 2p (b=1e6)"},
+            {30000000000ull,      16, 24, "n=16 3p (b=3e10)"},
+            {100000000000000ull,  17, 16, "n=17 4p (b=1e14)"},
+        };
+        const bool saved_ref = resident_algorithm_config().reference_mode;
+        for (const auto& fc : fcases) {
+            std::vector<uint8_t> bits_seq(static_cast<size_t>(fc.bits));
+            for (int k = 0; k < fc.bits; ++k) bits_seq[static_cast<size_t>(k)] = static_cast<uint8_t>((k * 7 + 3) & 1);
+            // Reference run (padded NTT + adaptive carry)
+            resident_algorithm_config().reference_mode = true;
+            std::vector<int64_t> ref_digits;
+            {
+                GpuResidue r_ref(fc.b, fc.n);
+                r_ref.set_one();
+                for (int k = 0; k < fc.bits; ++k) r_ref.square_dup(bits_seq[static_cast<size_t>(k)] != 0);
+                ref_digits = r_ref.get_digits(false);
+            }
+            // Fast default run (2-Pass Coop or 3-Pass Universal)
+            resident_algorithm_config().reference_mode = false;
+            std::vector<int64_t> fast_digits;
+            {
+                GpuResidue r_fast(fc.b, fc.n);
+                r_fast.set_one();
+                for (int k = 0; k < fc.bits; ++k) r_fast.square_dup(bits_seq[static_cast<size_t>(k)] != 0);
+                fast_digits = r_fast.get_digits(false);
+            }
+            if (fast_digits != ref_digits) {
+                resident_algorithm_config().reference_mode = saved_ref;
+                throw std::runtime_error(std::string("FastNegacyclicNtt/carry-fusion mismatch on ") + fc.tag);
+            }
+        }
+        resident_algorithm_config().reference_mode = saved_ref;
+        std::cout << "selftest ok: FastNegacyclicNtt + carry-fusion bit-exact vs reference-mode (n=15..17, 2p/3p/4p, b=1.81e15)\n";
+    }
 }
 
 void run_square(uint64_t base, int n) {
@@ -4322,7 +5032,7 @@ void run_sparse(uint64_t base, int n, uint64_t seed, int terms) {
     std::vector<int64_t> a(m, 0);
     std::mt19937_64 rng(seed);
     std::uniform_int_distribution<int> pos_dist(0, m - 1);
-    const int64_t amp = static_cast<int64_t>(base / 4);
+    const int64_t amp = std::max<int64_t>(1, static_cast<int64_t>(base / 4));
     std::uniform_int_distribution<int64_t> val_dist(-amp, amp);
     for (int i = 0; i < terms; ++i) {
         int64_t v = 0;
@@ -4356,7 +5066,7 @@ std::vector<int64_t> make_sparse_input(uint64_t base, int n, uint64_t seed, int 
     std::vector<int64_t> a(m, 0);
     std::mt19937_64 rng(seed);
     std::uniform_int_distribution<int> pos_dist(0, m - 1);
-    const int64_t amp = static_cast<int64_t>(base / 4);
+    const int64_t amp = std::max<int64_t>(1, static_cast<int64_t>(base / 4));
     std::uniform_int_distribution<int64_t> val_dist(-amp, amp);
     for (int i = 0; i < terms; ++i) {
         int64_t v = 0;
@@ -4444,14 +5154,15 @@ boost::multiprecision::cpp_int gfps_fast_mul_cpu(const boost::multiprecision::cp
     if (ba < 4096u || bb < 4096u) return a * b;
     const bool neg = (a < 0) ^ (b < 0);
     const bool sq = (&a == &b);
-    std::vector<uint16_t> la, lb;
-    export_bits(a < 0 ? cpp_int(-a) : a, std::back_inserter(la), 15, false);
-    if (!sq) export_bits(b < 0 ? cpp_int(-b) : b, std::back_inserter(lb), 15, false);
+    // 19-bit limbs with P0=943718401 (225*2^22+1), P1=998244353 (119*2^23+1):
+    // P0*P1 = 9.4206e17; max_limb = 2^19-1 = 524287 => max_limb^2 = 2.7488e11 => safe min(na,nb) <= 3,427,187 (> 2^21)!
+    // Supports up to L = 2^22 (~79.7M-bit product -> full b < 2^63 at n = 20 without O(N^2) fallback)!
+    std::vector<uint32_t> la, lb;
+    export_bits(a < 0 ? cpp_int(-a) : a, std::back_inserter(la), 19, false);
+    if (!sq) export_bits(b < 0 ? cpp_int(-b) : b, std::back_inserter(lb), 19, false);
     const size_t na = la.size(), nb = sq ? na : lb.size();
-    // 15-bit limbs with P0=943718401 (225*2^22+1), P1=998244353 (119*2^23+1): BOTH divisible by 2^22!
-    // P0*P1 = 9.4206e17 supports min(na, nb) <= 850,000 limbs (~25.5M bits = 7.6M digits) up to L = 2^22!
     constexpr uint32_t P0 = 943718401u, G0 = 7u, P1 = 998244353u, G1 = 3u, INV_P0_P1 = 844668317u;
-    if (std::min(na, nb) > 4000000) return a * b;
+    if (std::min(na, nb) > 3000000u) return a * b;
     size_t L = 1;
     while (L < na + nb) L <<= 1;
     if (L > (size_t(1) << 22) || ((P0 - 1ull) % L) != 0 || ((P1 - 1ull) % L) != 0) return a * b;
@@ -4463,28 +5174,49 @@ boost::multiprecision::cpp_int gfps_fast_mul_cpu(const boost::multiprecision::cp
             j ^= bit;
             if (i < j) std::swap(v[i], v[j]);
         }
-        std::vector<uint32_t> ws;
+        const uint32_t p2 = 2u * p;
+        std::vector<uint32_t> ws, wss;
         for (size_t len = 2; len <= n; len <<= 1) {
             uint32_t wl = pow_mod_host(g, (p - 1ull) / len, p);
             if (inv) wl = pow_mod_host(wl, p - 2ull, p);
             const size_t half = len >> 1;
             ws.resize(half);
-            uint64_t cur = 1;
-            for (size_t j = 0; j < half; ++j) { ws[j] = static_cast<uint32_t>(cur); cur = (cur * wl) % p; }
+            wss.resize(half);
+            const uint32_t wls = static_cast<uint32_t>((static_cast<uint64_t>(wl) << 32) / p);
+            uint32_t cur = 1u;
+            for (size_t j = 0; j < half; ++j) {
+                ws[j] = cur;
+                wss[j] = static_cast<uint32_t>((static_cast<uint64_t>(cur) << 32) / p);
+                const uint32_t q = static_cast<uint32_t>((static_cast<uint64_t>(cur) * wls) >> 32);
+                cur = cur * wl - q * p;
+                if (cur >= p) cur -= p;
+            }
             for (size_t i = 0; i < n; i += len) {
+                uint32_t* vi = v.data() + i;
                 for (size_t j = 0; j < half; ++j) {
-                    const uint32_t u = v[i + j];
-                    const uint32_t w = static_cast<uint32_t>((static_cast<uint64_t>(v[i + j + half]) * ws[j]) % p);
-                    uint32_t s = u + w; if (s >= p) s -= p;
-                    const uint32_t d = (u >= w) ? (u - w) : (u + p - w);
-                    v[i + j] = s;
-                    v[i + j + half] = d;
+                    const uint32_t u = vi[j];
+                    const uint32_t vj = vi[j + half];
+                    const uint32_t q = static_cast<uint32_t>((static_cast<uint64_t>(vj) * wss[j]) >> 32);
+                    const uint32_t w = vj * ws[j] - q * p; // lazy in [0, 2p)
+                    uint32_t s = u + w; if (s >= p2) s -= p2;
+                    uint32_t d = u + p2 - w; if (d >= p2) d -= p2;
+                    vi[j] = s;
+                    vi[j + half] = d;
                 }
             }
         }
         if (inv) {
             const uint32_t inv_n = pow_mod_host(static_cast<uint32_t>(n), p - 2ull, p);
-            for (auto& x : v) x = static_cast<uint32_t>((static_cast<uint64_t>(x) * inv_n) % p);
+            const uint32_t inv_ns = static_cast<uint32_t>((static_cast<uint64_t>(inv_n) << 32) / p);
+            for (auto& x : v) {
+                const uint32_t q = static_cast<uint32_t>((static_cast<uint64_t>(x) * inv_ns) >> 32);
+                uint32_t r = x * inv_n - q * p;
+                if (r >= p2) r -= p2;
+                if (r >= p) r -= p;
+                x = r;
+            }
+        } else {
+            for (auto& x : v) { if (x >= p) x -= p; }
         }
     };
     std::vector<uint32_t> a0(L, 0), a1(L, 0);
@@ -4509,22 +5241,25 @@ boost::multiprecision::cpp_int gfps_fast_mul_cpu(const boost::multiprecision::cp
     ntt(a0, true, P0, G0);
     ntt(a1, true, P1, G1);
     const size_t out_n = na + nb;
-    std::vector<uint16_t> out(out_n + 6, 0);
+    std::vector<uint32_t> out(out_n + 6, 0);
+    constexpr uint32_t INV_P0_P1_S = static_cast<uint32_t>((static_cast<uint64_t>(INV_P0_P1) << 32) / P1);
     uint64_t carry = 0;
     for (size_t i = 0; i < out_n; ++i) {
         const uint32_t x0 = a0[i], x1 = a1[i];
         const uint32_t diff = (x1 >= x0) ? (x1 - x0) : (x1 + P1 - x0);
-        const uint32_t t = static_cast<uint32_t>((static_cast<uint64_t>(diff) * INV_P0_P1) % P1);
+        const uint32_t qt = static_cast<uint32_t>((static_cast<uint64_t>(diff) * INV_P0_P1_S) >> 32);
+        uint32_t t = diff * INV_P0_P1 - qt * P1;
+        if (t >= P1) t -= P1;
         const uint64_t c = static_cast<uint64_t>(x0) + static_cast<uint64_t>(P0) * t;
-        const uint64_t lo = (c & 0x7FFFull) + (carry & 0x7FFFull);
-        out[i] = static_cast<uint16_t>(lo & 0x7FFFull);
-        carry = (c >> 15) + (carry >> 15) + (lo >> 15);
+        const uint64_t lo = (c & 0x7FFFFull) + (carry & 0x7FFFFull);
+        out[i] = static_cast<uint32_t>(lo & 0x7FFFFull);
+        carry = (c >> 19) + (carry >> 19) + (lo >> 19);
     }
     size_t pos = out_n;
-    while (carry) { out[pos++] = static_cast<uint16_t>(carry & 0x7FFFull); carry >>= 15; }
+    while (carry) { out[pos++] = static_cast<uint32_t>(carry & 0x7FFFFull); carry >>= 19; }
     while (pos > 1 && out[pos - 1] == 0) --pos;
     cpp_int r = 0;
-    import_bits(r, out.begin(), out.begin() + static_cast<std::ptrdiff_t>(pos), 15, false);
+    import_bits(r, out.begin(), out.begin() + static_cast<std::ptrdiff_t>(pos), 19, false);
     return neg ? -r : r;
 }
 
@@ -4769,7 +5504,17 @@ void write_checkpoint_file(const std::string& path, uint64_t base, int n, uint64
         write_u64_le(os, processed_bits);
         write_u64_le(os, static_cast<uint64_t>(digits.size()));
         os.write(reinterpret_cast<const char*>(digest.data()), static_cast<std::streamsize>(digest.size()));
-        for (const int64_t digit : digits) write_u64_le(os, static_cast<uint64_t>(digit));
+        std::vector<uint8_t> buf(65536);
+        size_t off = 0;
+        while (off < digits.size()) {
+            const size_t take = std::min<size_t>(digits.size() - off, buf.size() / 8);
+            for (size_t k = 0; k < take; ++k) {
+                const uint64_t v = static_cast<uint64_t>(digits[off + k]);
+                for (int b = 0; b < 8; ++b) buf[k * 8 + b] = static_cast<uint8_t>(v >> (8 * b));
+            }
+            os.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(take * 8));
+            off += take;
+        }
         os.flush();
         if (!os) throw std::runtime_error("failed while writing checkpoint: " + tmp_path);
     }
@@ -4860,10 +5605,11 @@ CheckpointData read_checkpoint_file(const std::string& path) {
     return c;
 }
 
-void save_resident_checkpoint(const std::string& path, GpuResidue& r, uint64_t base, int n,
-                              uint64_t total_bits, uint64_t processed_bits) {
-    const auto digits = r.get_digits(false);
+std::vector<int64_t> save_resident_checkpoint(const std::string& path, GpuResidue& r, uint64_t base, int n,
+                                              uint64_t total_bits, uint64_t processed_bits) {
+    auto digits = r.get_digits(false);
     write_checkpoint_file(path, base, n, total_bits, processed_bits, digits);
+    return digits;
 }
 
 void print_final_residue_summary(const std::vector<int64_t>& digits, uint64_t processed_bits, uint64_t total_bits) {
@@ -5090,9 +5836,7 @@ void run_prp_resident_run(uint64_t base, int n, uint64_t max_bits, const std::st
 
     const uint64_t run_start = start;
     const uint64_t todo = target > start ? target - start : 0;
-    if (progress_every_bits == 0) {
-        progress_every_bits = std::max<uint64_t>(1, std::min<uint64_t>(1000, std::max<uint64_t>(todo / 100, 1)));
-    }
+    const bool auto_progress = (progress_every_bits == 0);
 
     r.reset_stats();
     const auto t0 = std::chrono::steady_clock::now();
@@ -5107,7 +5851,7 @@ void run_prp_resident_run(uint64_t base, int n, uint64_t max_bits, const std::st
         if (g_gfps_stop_requested != 0) {
             save_resident_checkpoint(checkpoint_path, r, base, n, total_bits, done);
             std::cout << "checkpoint: interrupt saved, processed_bits=" << done
-                      << "/" << total_bits << ", path=" << checkpoint_path << "\n";
+                      << "/" << total_bits << ", path=" << checkpoint_path << "\n" << std::flush;
             throw GfpsInterrupted("interrupted after saving a safe resident checkpoint");
         }
 
@@ -5117,10 +5861,19 @@ void run_prp_resident_run(uint64_t base, int n, uint64_t max_bits, const std::st
         if (anchor_every_bits != 0 && !anchor_prefix.empty() && (done % anchor_every_bits) == 0) {
             const std::string anchor_path = make_anchor_path(anchor_prefix, done);
             save_resident_checkpoint(anchor_path, r, base, n, total_bits, done);
-            std::cout << "anchor: processed_bits=" << done << ", path=" << anchor_path << "\n";
+            std::cout << "anchor: processed_bits=" << done << ", path=" << anchor_path << "\n" << std::flush;
         }
 
-        const bool should_report = (done == target) || ((done - run_start) % progress_every_bits) == 0;
+        bool should_report = (done == target);
+        if (!should_report) {
+            if (!auto_progress) {
+                should_report = ((done - run_start) % progress_every_bits) == 0;
+            } else if (((done - run_start) & 2047ull) == 0ull) {
+                // Time-based auto-progress aligned to natural 2048-bit batch boundary (zero mid-batch GPU drains!)
+                const double since = std::chrono::duration<double>(std::chrono::steady_clock::now() - last_progress).count();
+                if (since >= 2.0) should_report = true;
+            }
+        }
         if (should_report) {
             r.finish_pending();
             const auto now = std::chrono::steady_clock::now();
@@ -5133,30 +5886,30 @@ void run_prp_resident_run(uint64_t base, int n, uint64_t max_bits, const std::st
             const double eta = (avg_ms <= 0.0) ? -1.0 : (static_cast<double>(target - done) * avg_ms / 1000.0);
             const uint64_t carry_iterations = r.carry_iterations();
             const uint64_t normalize_calls = r.normalize_calls();
-            std::cout << "progress: processed_bits=" << done << "/" << total_bits
-                      << ", target=" << target
-                      << ", interval_ms_per_bit=" << std::fixed << std::setprecision(3) << interval_ms
-                      << ", avg_ms_per_bit=" << avg_ms
-                      << ", avg_carry_iters=" << (normalize_calls == 0 ? 0.0 : static_cast<double>(carry_iterations) / static_cast<double>(normalize_calls))
-                      << ", elapsed=" << format_duration(elapsed)
-                      << ", eta_to_target=" << format_duration(eta)
-                      << "\n";
+            std::ostringstream line;
+            line << "progress: processed_bits=" << done << "/" << total_bits
+                 << ", target=" << target
+                 << ", interval_ms_per_bit=" << std::fixed << std::setprecision(3) << interval_ms
+                 << ", avg_ms_per_bit=" << avg_ms
+                 << ", avg_carry_iters=" << (normalize_calls == 0 ? 0.0 : static_cast<double>(carry_iterations) / static_cast<double>(normalize_calls))
+                 << ", elapsed=" << format_duration(elapsed)
+                 << ", eta_to_target=" << format_duration(eta) << "\n";
+            std::cout << line.str() << std::flush;
             last_progress = now;
             last_progress_bit = done;
         }
     }
 
-    save_resident_checkpoint(checkpoint_path, r, base, n, total_bits, target);
+    const auto digits = save_resident_checkpoint(checkpoint_path, r, base, n, total_bits, target);
     if (anchor_every_bits != 0 && !anchor_prefix.empty() && (target % anchor_every_bits) != 0) {
         const std::string anchor_path = make_anchor_path(anchor_prefix, target);
-        save_resident_checkpoint(anchor_path, r, base, n, total_bits, target);
-        std::cout << "anchor: processed_bits=" << target << ", path=" << anchor_path << "\n";
+        write_checkpoint_file(anchor_path, base, n, total_bits, target, digits);
+        std::cout << "anchor: processed_bits=" << target << ", path=" << anchor_path << "\n" << std::flush;
     }
     const auto t1 = std::chrono::steady_clock::now();
     const double seconds = std::chrono::duration<double>(t1 - t0).count();
     const uint64_t carry_iterations = r.carry_iterations();
     const uint64_t normalize_calls = r.normalize_calls();
-    const auto digits = r.get_digits(false);
 
     std::cout << "prp-resident-run: b=" << base << ", n=" << n
               << ", processed_bits=" << target << "/" << total_bits
@@ -5224,14 +5977,55 @@ void run_verify_transition(const std::string& start_path, const std::string& end
 }
 
 void run_verify_chain(const std::string& anchor_prefix, uint64_t start_bits, uint64_t end_bits, uint64_t step_bits) {
+    using boost::multiprecision::cpp_int;
     if (step_bits == 0) throw std::runtime_error("--verify-chain step-bits must be nonzero");
     if (start_bits > end_bits) throw std::runtime_error("--verify-chain start-bits is after end-bits");
     uint64_t segments = 0;
     const auto t0 = std::chrono::steady_clock::now();
-    for (uint64_t a = start_bits; a < end_bits; ) {
-        const uint64_t b = std::min<uint64_t>(a + step_bits, end_bits);
-        run_verify_transition(make_anchor_path(anchor_prefix, a), make_anchor_path(anchor_prefix, b));
-        a = b;
+    std::unique_ptr<GpuResidue> cached_r;
+    uint64_t cached_base = 0;
+    int cached_n = -1;
+    cpp_int cached_exp;
+    int cached_top = 0;
+    uint64_t cached_total_bits = 0;
+    for (uint64_t a_bit = start_bits; a_bit < end_bits; ) {
+        const uint64_t b_bit = std::min<uint64_t>(a_bit + step_bits, end_bits);
+        CheckpointData a = read_checkpoint_file(make_anchor_path(anchor_prefix, a_bit));
+        CheckpointData b = read_checkpoint_file(make_anchor_path(anchor_prefix, b_bit));
+        if (a.base != b.base || a.n != b.n || a.total_bits != b.total_bits)
+            throw std::runtime_error("transition checkpoints do not describe the same GFN");
+        if (a.processed_bits > b.processed_bits)
+            throw std::runtime_error("transition start is after transition end");
+        if (a.n < 1 || a.n > 20) throw std::runtime_error("checkpoint n out of prototype range");
+        if (!cached_r || a.base != cached_base || a.n != cached_n) {
+            cached_base = a.base; cached_n = a.n;
+            cached_exp = pow_cpp(a.base, uint64_t(1) << a.n);
+            cached_top = static_cast<int>(boost::multiprecision::msb(cached_exp));
+            cached_total_bits = static_cast<uint64_t>(cached_top) + 1;
+            cached_r = std::make_unique<GpuResidue>(a.base, a.n);
+        }
+        if (cached_total_bits != a.total_bits)
+            throw std::runtime_error("checkpoint total_bits does not match recomputed exponent");
+        cached_r->set_coeffs(a.digits);
+        cached_r->reset_stats();
+        const auto st0 = std::chrono::steady_clock::now();
+        for (uint64_t k = a.processed_bits; k < b.processed_bits; ++k) {
+            cached_r->square_dup(bit_test(cached_exp, cached_top - static_cast<int>(k)));
+        }
+        cached_r->finish_pending();
+        const auto st1 = std::chrono::steady_clock::now();
+        const auto got = cached_r->get_digits(false);
+        if (got != b.digits) throw std::runtime_error("transition verification failed");
+        const uint64_t advanced = b.processed_bits - a.processed_bits;
+        const double seg_s = std::chrono::duration<double>(st1 - st0).count();
+        std::cout << "verify-transition ok: b=" << a.base << ", n=" << a.n
+                  << ", start_bits=" << a.processed_bits << ", end_bits=" << b.processed_bits
+                  << ", advanced_bits=" << advanced
+                  << ", seconds=" << std::fixed << std::setprecision(3) << seg_s
+                  << ", ms_per_bit=" << (advanced == 0 ? 0.0 : seg_s * 1000.0 / static_cast<double>(advanced));
+        print_final_residue_summary(got, b.processed_bits, b.total_bits);
+        std::cout << "\n";
+        a_bit = b_bit;
         ++segments;
     }
     const auto t1 = std::chrono::steady_clock::now();
@@ -5343,7 +6137,7 @@ void display_banner() {
     printf("%s\n","           `Y8bood8P'   Y8P o888o        Y8P o888o        Y8P 8''88888P'  Y8P           ");
     printf("%s\n","════════════════════════════════════════════════════════════════════════════════════════");
     printf("%s\n","                            Generalized-Fermat-Primes-Seeker                            ");
-    printf("%s\n","                           Version 4.9 CUDA by A.P. Dec 2026                            ");
+    printf("%s\n","                           Version 4.11 CUDA by A.P. Dec 2026                           ");
 }
 
 void usage(const char* argv0) {
@@ -5361,6 +6155,8 @@ void usage(const char* argv0) {
         << "  GFPS_DISABLE_NEGACYCLIC, GFPS_DISABLE_DIF, GFPS_DISABLE_SHARED,\n"
         << "  GFPS_DISABLE_FUSED_TILE, GFPS_DISABLE_CUDA_GRAPHS\n"
         << "  GFPS_BATCH_BITS=0..4096; GFPS_CARRY_PASSES=3..8; GFPS_FORCE_REPLAY=1\n"
+        << "  GFPS_FUSION_MODE=auto|block-carry|3pass|coop; GFPS_FORCE_TILE_LOG=11|12; GFPS_NO_AUTOTUNE=1\n"
+        << "  PRIMESEEKER_LAYOUT_CACHE=<file|dir>; PRIMESEEKER_LAYOUT_MODE=serial|mps\n"
         << "usage:\n"
         << "  " << argv0 << " --selftest\n"
         << "  " << argv0 << " --analyze <b> <n>\n"
@@ -5390,14 +6186,13 @@ void usage(const char* argv0) {
 
 int main(int argc, char** argv) {
     prp_console::initialize_utf8_output();
-    std::cout.setf(std::ios::unitbuf);
     std::cerr.setf(std::ios::unitbuf);
     try {
         std::vector<char*> filtered_argv = consume_gpu_throttle_args(argc, argv);
         argc = static_cast<int>(filtered_argv.size());
         argv = filtered_argv.data();
         print_gpu_throttle_config();
-        if(argc==2 && std::string(argv[1])=="--version") {std::cout<<"GFPS 4.9\n";return 0;}
+        if(argc==2 && std::string(argv[1])=="--version") {std::cout<<"GFPS 4.11\n";return 0;}
         if(argc==2 && (std::string(argv[1])=="--help" || std::string(argv[1])=="-h")) {usage(argv[0]);return 0;}
         if (argc == 2 && std::string(argv[1]) == "--selftest") {
             run_selftest();

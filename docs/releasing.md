@@ -10,19 +10,19 @@ The tools have independent component versions:
 
 | Tool | Current component version |
 | --- | ---: |
-| GFPS | 4.6 |
-| GPRPS | 2.5 |
-| PRPS | 2.5 |
-| GFPPS | 1.2 |
-| GFNSV | 1.1 |
-| GPRSV_K | 2.4 |
-| GPRSV_N | 1.1 |
-| GNCWSV | 1.2.0 |
-| GHCWSV | 1.4 |
-| GHCWPS | 1.3 |
-| CSPS | 1.1 |
-| CSSV | 1.3 |
-| GFPDIVSV | 1.2 |
+| GFPS | 4.11 |
+| GPRPS | 2.9 |
+| PRPS | 2.9 |
+| GFPPS | 1.6 |
+| GFNSV | 1.5 |
+| GPRSV_K | 2.6 |
+| GPRSV_N | 1.3 |
+| GNCWSV | 1.2.2 |
+| GHCWSV | 1.7 |
+| GHCWPS | 1.7 |
+| CSPS | 1.5 |
+| CSSV | 1.5 |
+| GFPDIVSV | 1.4 |
 
 These values must match the `$versions` table in `scripts/package-release.ps1`,
 which is the authority the packager actually uses.

@@ -12,6 +12,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -156,18 +157,28 @@ class Sha256 {
         state_[4]+=e;state_[5]+=f;state_[6]+=g;state_[7]+=h;
     }
 public:
-    void update(const std::string& s) {
-        const auto* p = reinterpret_cast<const unsigned char*>(s.data());
-        std::size_t len = s.size();
+    void update(const char* data, std::size_t len) {
+        const auto* p = reinterpret_cast<const unsigned char*>(data);
         if (len > ((std::numeric_limits<U64>::max)() / 8) - bytes_)
             throw std::runtime_error("SHA-256 input too large");
         bytes_ += len;
-        while (len) {
-            const std::size_t take = (std::min)(len, std::size_t(64) - used_);
-            std::copy(p, p+take, buffer_.begin()+used_);
-            p+=take;len-=take;used_+=take;
-            if (used_==64) { transform(buffer_.data()); used_=0; }
+        if (used_ && len >= std::size_t(64) - used_) {
+            const std::size_t take = std::size_t(64) - used_;
+            std::memcpy(buffer_.data() + used_, p, take);
+            transform(buffer_.data());
+            p += take; len -= take; used_ = 0;
         }
+        while (len >= 64) {
+            transform(p);
+            p += 64; len -= 64;
+        }
+        if (len) {
+            std::memcpy(buffer_.data() + used_, p, len);
+            used_ += len;
+        }
+    }
+    void update(const std::string& s) {
+        update(s.data(), s.size());
     }
     std::string final_hex() {
         const U64 bits=bytes_*8;
@@ -351,9 +362,12 @@ public:
 #endif
         if (!durable_&&!installed_) { std::error_code ignored; std::filesystem::remove(temp_,ignored); }
     }
+    void append(const char* data, std::size_t len) {
+        pending_.append(data, len);
+        if (pending_.size() >= 262144) flush_buffer();
+    }
     void append(const std::string& s) {
-        pending_+=s;
-        if (pending_.size()>=65536) flush_buffer();
+        append(s.data(), s.size());
     }
     void commit(bool allow_replace=true) {
         flush_buffer();
@@ -511,14 +525,41 @@ inline void write_factors_atomic(const std::string& path,const State& s,bool all
     const std::string expected=detail::factor_header(s);
     detail::AtomicWriter out(path);
     detail::Sha256 hash;
-    auto put=[&](const std::string& line) { const auto text=line+"\n";out.append(text);hash.update(text); };
-    put(expected);
+    std::vector<char> buf(262144);
+    std::size_t pos=0;
+    auto flush_chunk=[&]() {
+        if (pos) {
+            out.append(buf.data(),pos);
+            hash.update(buf.data(),pos);
+            pos=0;
+        }
+    };
+    auto emit_bytes=[&](const char* p,std::size_t len) {
+        if (pos+len>buf.size()) flush_chunk();
+        if (len>buf.size()) { out.append(p,len); hash.update(p,len); return; }
+        std::memcpy(buf.data()+pos,p,len);
+        pos+=len;
+    };
+    emit_bytes(expected.data(),expected.size());
+    emit_bytes("\n",1);
+    const std::string suffix="^"+std::to_string(U64(1)<<s.n)+"+1\n";
+    const U64 first=first_even(s);
     U64 count=0;
-    for (U64 i=0;i<s.factors.size();++i) if (s.factors[static_cast<std::size_t>(i)]>1) {
-        put(std::to_string(s.factors[static_cast<std::size_t>(i)])+" | "+
-            std::to_string(first_even(s)+2*i)+"^"+std::to_string(U64(1)<<s.n)+"+1");
-        ++count;
+    for (U64 i=0;i<s.factors.size();++i) {
+        const U64 fac=s.factors[static_cast<std::size_t>(i)];
+        if (fac>1) {
+            if (pos+80+suffix.size()>buf.size()) flush_chunk();
+            auto res1=std::to_chars(buf.data()+pos,buf.data()+buf.size(),fac);
+            pos=static_cast<std::size_t>(res1.ptr-buf.data());
+            buf[pos++]=' '; buf[pos++]='|'; buf[pos++]=' ';
+            auto res2=std::to_chars(buf.data()+pos,buf.data()+buf.size(),first+2*i);
+            pos=static_cast<std::size_t>(res2.ptr-buf.data());
+            std::memcpy(buf.data()+pos,suffix.data(),suffix.size());
+            pos+=suffix.size();
+            ++count;
+        }
     }
+    flush_chunk();
     out.append("#GFNSV_FACTORS_END count="+std::to_string(count)+" sha256="+hash.final_hex()+"\n");
     out.commit(allow_existing);
 }

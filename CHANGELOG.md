@@ -1,3 +1,17 @@
+# 2026.12.18
+
+- **Deep two-round Roofline/SASS/LOO optimization release for `GFPS 4.11` & `GFNSV 1.5`**
+  (100% bit-exact verified on RTX 4060 Laptop `sm_89`, RTX 4090 `sm_89`, and RTX 5090 `sm_120`, zero register spills across all hot kernels; the other 11 tools retain their verified `v2026.12.17` builds unchanged):
+- **GFPS 4.11**:
+  - Eliminated `d_norm_centered_i64` 64-bit software-division `CALL`/`MUFU` traps via single-step `cf_norm_step1` + 4-IMAD secondary division + strict `QFits64` gating (`crt_block_carry_export_kernel<4>`: `1584 -> 544` SASS insns, `CALL=0`, `MUFU=0`, `STACK=0`).
+  - Added Parallel-Plane `3pass` carry-fused NTT (`gfps_carry_fused.cuh`, 4-prime traffic `128 -> 80 B/digit`), 7 LOO-verified arithmetic/memory micro-optimizations (`MONT3`, `SCALE_ABSORB`, `LAZY4P`, `STAGE2_BANK`, `COL_TW`, `IMNMX`, dynamic `Occ3` occupancy gating), and K-way self-concurrent startup layout autotuning with atomic `PRIMESEEKER_LAYOUT_CACHE` / `PRIMESEEKER_LAYOUT_MODE` persistence.
+  - Verified huge-base 1M-digit GFN-16 (`b=1.81457e15, n=16`) speedups: **1.31x–1.37x** on RTX 4060 (`23.78 us/bit` OC / `79.0 s/task`; `1.50x–1.51x` on GFN-18/19), **1.535x** on RTX 4090 `MPS 8x` (`5.04 us/bit` / `16.7 s/task`, `eta=81.3%`), **1.308x** on RTX 5090 `MPS 16x` (`3.09 us/bit` / **`10.26 s/task`**, `350.7 tasks/h`).
+- **GFNSV 1.5**:
+  - Fixed P0 `n=1, p ≡ 1 (mod 8)` QNR bug (`qnr=2` fail/miss) using `p ≡ 5 (mod 8)` fast-path + constexpr QR-mask search.
+  - Added 3-stage compacted `prepare` (`1155`-bit wheel + SMEM presieve → MSB-first Base-2 SPRP → Proth / deterministic `< 2^64` Baillie-PSW + O(1) Newton `s4_shoup`), unified 9-IMAD lazy `R=2r` Shoup + folded coarse filter for `FastRange=false` (`b=1.81e15`), `SH24` funnel-shift for low-`P` bands (`1e12–1e13`), 2-stream async double-buffering, and `std::to_chars` buffered checkpointing.
+  - Fixed `sm_100`/`sm_120` 24–28 B register spill in `sieve_roots_large` (`minBlocks=3` on `__CUDA_ARCH__ >= 1000`, 0 spill): RTX 4060 **1.82x–2.95x**, RTX 4090 **1.82x–2.81x**, RTX 5090 **`2.83x`** on `n=16` (`28.64 ms`, **2.17T roots/s**) and **`2.42x`** on `n=18` (`23.73 ms`, **2.62T roots/s**).
+- **Experimental FP64 Prototype**: Added standalone native IEEE-754 FP64 2-pass IBDWT Riesel (`k*2^n - 1`) prototype under [`PRPS/fp64-proto/`](PRPS/fp64-proto/) verified bit-exact on Tesla P100 (`sm_60`) and Tesla V100 (`sm_70`).
+
 # 2026.12.17
 
 - **Full static-audit bug-fix & cross-GPU optimization release across all 13 public components**

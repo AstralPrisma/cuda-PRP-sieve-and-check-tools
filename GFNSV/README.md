@@ -1,4 +1,12 @@
-# GFNSV CUDA 1.2
+# GFNSV CUDA 1.5
+
+Version 1.5 introduces a two-round GPU sieve overhaul with a **P0 `n=1` QNR correctness fix** (`p ≡ 1 mod 8`), **0-spill `sm_100`/`sm_120` launch bounds**, and **1.82x–2.95x** verified GPU speedups (`cmp -s` byte-exact on RTX 4060 `sm_89`, RTX 4090 `sm_89`, and RTX 5090 `sm_120`):
+- **P0 correctness fix**: replaces hardcoded `qnr=2` for `n=1, p ≡ 1 (mod 8)` with `p ≡ 5 (mod 8)` fast-path + constexpr QR-mask odd-prime quadratic reciprocity search.
+- **3-stage compacted `prepare` pipeline**: `{3,5,7,11}` 1155-bit wheel + SMEM presieve (`presieve_stage0`, 93% composites filtered in 18 us) → MSB-first Base-2 SPRP → Proth / deterministic `< 2^64` Baillie-PSW + O(1) Newton `s4_shoup`.
+- **Unified 9-IMAD lazy `R=2r` Shoup + folded coarse filter**: extends 6-insn `hi32 IMNMX` folded coarse filtering to the huge-base production path (`b=1.81e15`, `FastRange=false`, `RangeMode=1`), adds `SH24` funnel-shift (`R >> 24`) for low-`P` bands (`1e12–1e13`), 2-stream async double-buffering, SM-scaled batch sizes, and zero-allocation `std::to_chars` checkpoint I/O (2x faster checkpoints).
+- **`sm_100`/`sm_120` zero-spill `__launch_bounds__`**: relaxes `sieve_roots_large` `minBlocks` to `3` on `__CUDA_ARCH__ >= 1000` (70 regs, 0 B spill vs 24–28 B spill at `minBlocks=5/6`), boosting RTX 5090 an extra **+53.3%** (`n=16`: `28.64 ms`, **2.83x** vs base, **2.17T roots/s**) and **+82.7%** (`n=18`: `23.73 ms`, **2.42x** vs base, **2.62T roots/s**).
+
+## Earlier notes (v1.2)
 
 GFNSV is an integer-only GPU sieve for generalized Fermat candidates
 `N = b^(2^n) + 1`. The argument `n` is the power-of-two index: `-n16`

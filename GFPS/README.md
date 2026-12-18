@@ -1,4 +1,16 @@
-# GFPS 4.7
+# GFPS 4.11
+
+Version 4.11 delivers a two-round Roofline/SASS/LOO-ablated optimization overhaul (100% `hash64` and `BGFNCK2` checkpoint bit-exact across RTX 4060 Laptop `sm_89`, RTX 4090 `sm_89`, and RTX 5090 `sm_120`, zero register spills across all kernels):
+- **Carry & CRT overhaul**: single-step `cf_norm_step1` + 4-IMAD secondary division + strict `QFits64` gating (eliminating 64-bit software-division `CALL`/`MUFU` traps; `crt_block_carry_export_kernel<4>` reduced from 1584 to 544 SASS insns, `CALL=0`, `MUFU=0`, `STACK=0`).
+- **Parallel-Plane `3pass` carry-fused NTT** (`gfps_carry_fused.cuh`): cuts 4-prime memory traffic from 128 to 80 B/digit (`-37.5%`).
+- **7-way LOO-verified micro-optimizations**: 3-insn `IMAD.WIDE` `mont_lazy`, absorbed `R/L` scaling, `[0, 4P)` lazy Shoup pass-through, zero-conflict `stage2` bank bijection, lazy column twiddle tree, `IADD3+IMNMX` reductions, and dynamic `Occ3` occupancy gating (`((len >> tile_log) * mods > sm_count * 2) || mps_mode`).
+- **K-way self-concurrent startup layout autotuner + atomic cache**: supports `PRIMESEEKER_LAYOUT_CACHE` and `PRIMESEEKER_LAYOUT_MODE=serial|mps` with palindrome micro-benchmarking (15–35 ms) and atomic cross-platform persistence (`rename` / `MoveFileExW`).
+- **Verified huge-base 1M-digit GFN-16 (`b=1.81457e15, n=16`) throughput**:
+  - RTX 4060 Laptop (`sm_89`, 24 SM): **1.31x–1.37x** (`23.78 us/bit` OC / `79.0 s/task` @ `1x`; `1.50x–1.51x` on GFN-18/19)
+  - RTX 4090 (`sm_89`, 128 SM): **1.35x** `1x`, **1.535x** `MPS 8x` (`5.04 us/bit` / `16.7 s/task`, `eta = 81.3%`)
+  - RTX 5090 (`sm_120`, 170 SM): **1.27x** `1x`, **1.308x** `MPS 16x` (`3.09 us/bit` / **`10.26 s/task`**, `350.7 tasks/h`)
+
+## Earlier notes (v4.7)
 
 Version 4.7 introduces four `< 2^30` NTT primes (`998244353`, `1004535809`,
 `975175681`, `943718401`) enabling 100% branchless lazy Montgomery/Shoup

@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string]$SuiteVersion = "v2026.12.17",
+    [string]$SuiteVersion = "v2026.12.18",
     [string]$RawDirectory = (Join-Path $PSScriptRoot "..\release-assets\raw"),
     [string]$OutputDirectory = (Join-Path $PSScriptRoot "..\release-assets\packages"),
     [string]$BuildMetadataPath = "",
@@ -16,11 +16,11 @@ $releaseRoot = [IO.Path]::GetFullPath((Join-Path $repoDirectory "release-assets"
 $stagingPath = Join-Path $releaseRoot "package-staging"
 $architectures = @("sm_86", "sm_89", "sm_100", "sm_120")
 $versions = [ordered]@{
-    GFPS = "4.10"
+    GFPS = "4.11"
     GPRPS = "2.9"
     PRPS = "2.9"
     GFPPS = "1.6"
-    GFNSV = "1.4"
+    GFNSV = "1.5"
     GPRSV_K = "2.6"
     GPRSV_N = "1.3"
     GNCWSV = "1.2.2"
