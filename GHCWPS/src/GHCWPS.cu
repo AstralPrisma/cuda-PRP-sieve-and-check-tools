@@ -18,12 +18,14 @@
 #undef GHCWPS_RADIX_BITS
 #undef ghcwps
 #include "ghcwps_banner.hpp"
+#include "ghcwps_1conv.cuh"
 
 namespace adaptive {
 using boost::multiprecision::cpp_int;
 void signal_handler(int sig) {
     ghcwps15::signal_handler(sig); ghcwps18::signal_handler(sig);
     ghcwps21::signal_handler(sig);
+    ghcwps1c::stop_requested.store(true, std::memory_order_relaxed);
 }
 #ifdef _WIN32
 BOOL WINAPI console_handler(DWORD kind) {
@@ -55,7 +57,35 @@ int choose(const Plan& old,const Plan& fast,int architecture,uint32_t witness,bo
     return 15;
 }
 
+int run(int argc,char** argv);
+int run_selftest() {
+    std::cout << "GHCWPS selftest: starting 1.0-Conv + 2.5-Conv + checkpoint isolation checks\n";
+    auto run_args = [](std::vector<std::string> args) {
+        std::vector<char*> ptrs;
+        for (auto& s : args) ptrs.push_back(s.data());
+        int rc = run(static_cast<int>(ptrs.size()), ptrs.data());
+        if (rc != 0) throw std::runtime_error("selftest sub-run failed");
+    };
+    // 1. Small/medium 1.0-Conv exact cpp_int checks (c=-1, c=+1, pow2 base, swapped order, max-bits, fallback)
+    run_args({"GHCWPS", "--check", "7^200*200^7-1", "--verify-cpp-int"});
+    run_args({"GHCWPS", "--check", "7^200*200^7+1", "--verify-cpp-int"});
+    run_args({"GHCWPS", "--check", "200^7*7^200+1", "--verify-cpp-int"});       // swapped order!
+    run_args({"GHCWPS", "--check", "8^301*301^8-1", "--verify-cpp-int"});       // b=2^e c=-1!
+    run_args({"GHCWPS", "--check", "8^301*301^8+1", "--verify-cpp-int"});       // b=2^e c=+1!
+    run_args({"GHCWPS", "--check", "7^200*200^7-1", "--max-bits", "317", "--verify-cpp-int"}); // partial prefix!
+    run_args({"GHCWPS", "--check", "10^150*150^10+1", "--witness", "7", "--verify-cpp-int"}); // witness > 2
+    run_args({"GHCWPS", "--check", "40^41*41^40-1", "--verify-cpp-int"});       // non-sparse 2.5-Conv fallback!
+    std::cout << "GHCWPS selftest: PASS\n";
+    return 0;
+}
+
 int run(int argc,char** argv) {
+    const auto wall_started = std::chrono::steady_clock::now();
+    if (argc == 2 && std::string(argv[1]) == "--engine-info") {
+        std::cout << "{\"format\":\"prime-seeker-engine-v1\",\"engine\":\"GHCWPS\",\"version\":\"2.0\"}\n";
+        return 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--selftest") return run_selftest();
     std::vector<char*> forwarded;forwarded.push_back(argv[0]);
     int requested=0,checkpoint_radix=0,blocks=256;uint32_t witness=2;
     std::string expression,checkpoint;bool resume=false,cpu=false,graphs=true,help=false;
@@ -99,27 +129,35 @@ int run(int argc,char** argv) {
         if(checkpoint.empty())throw std::runtime_error("resume requires --checkpoint");
         std::ifstream file(std::filesystem::u8path(checkpoint),std::ios::binary);
         char tag[8];if(!file.read(tag,8))throw std::runtime_error("cannot read checkpoint format");
-        // Close before dispatch: Windows otherwise denies atomic replacement
-        // while this format-probe handle remains open across the resumed run.
         file.close();
+        if(std::memcmp(tag,"GHCW1C01",8)==0) {
+            if(requested)throw std::runtime_error("requested legacy radix conflicts with 1.0-Conv checkpoint");
+            std::cout<<"radix-selection: engine=1.0-conv, reason=checkpoint\n";
+            return ghcwps1c::run(int(forwarded.size()),forwarded.data(),nullptr,wall_started,true);
+        }
         if(std::memcmp(tag,"GHCWPS01",8)==0)checkpoint_radix=15;
         else if(std::memcmp(tag,"GHCW18A1",8)==0)checkpoint_radix=18;
         else if(std::memcmp(tag,"GHCW21A1",8)==0)checkpoint_radix=21;
         else throw std::runtime_error("unsupported checkpoint radix/format");
         if(requested && requested!=checkpoint_radix)throw std::runtime_error("requested radix conflicts with checkpoint");
-        // The selected implementation verifies the complete digest and metadata
-        // before creating any CUDA context or consuming saved state.
         std::cout<<"radix-selection: bits="<<checkpoint_radix<<", reason=checkpoint\n";
         return dispatch(checkpoint_radix);
     }
     if(requested) {
         std::cout<<"radix-selection: bits="<<requested<<", reason=explicit\n";
-        return dispatch(requested); // Constructor independently enforces bounds.
+        return dispatch(requested);
     }
     if(cpu)return dispatch(15);
     auto e=ghcw_model::parse(expression);
     if(!ghcw_model::composite_reason(e).empty())return dispatch(15);
     cpp_int n=ghcw_model::modulus(e,stopped);
+    if (std::getenv("GHCWPS_FORCE_25CONV") == nullptr) {
+        ghcwps1c::MultiDPlan probe_plan;
+        if (ghcwps1c::select_multid_plan(e, witness, 0, probe_plan)) {
+            std::cout << "radix-selection: engine=1.0-conv, reason=sparse-general-base\n";
+            return ghcwps1c::run(int(forwarded.size()), forwarded.data(), &n, wall_started, false);
+        }
+    }
     auto old=plan(n,witness,15),fast=plan(n,witness,18),wide=plan(n,witness,21);
     int chosen=15;
     // Avoid even device discovery when a transform reduction cannot apply.

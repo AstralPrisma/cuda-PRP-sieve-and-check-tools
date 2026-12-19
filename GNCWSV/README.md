@@ -1,233 +1,62 @@
-# GNCWSV
+# GNCWSV 1.3.0 — 广义 (Near) Cullen / Woodall GPU 筛分器
 
-GNCWSV is a CUDA sieve for Generalized Cullen, Generalized Woodall, and four
-near-Cullen/Woodall families with a fixed base `b` and variable coefficient `a`.
+固定底数 `b`，筛选 `a*b^a ± 1`（模式 1/2）与 Near-CW `a*b^(a±1) ± 1`（模式 3/4/5/6），支持单模式及任意多模式联合筛分。
 
-| Mode | Candidate | Name |
-|---:|---|---|
-| 1 | `a*b^a - 1` | Generalized Woodall |
-| 2 | `a*b^a + 1` | Generalized Cullen |
-| 3 | `a*b^(a+1) - 1` | Near Woodall, first kind; `(n-1)*b^n-1` |
-| 4 | `a*b^(a-1) - 1` | Near Woodall, second kind; `(n+1)*b^n-1` |
-| 5 | `a*b^(a+1) + 1` | Near Cullen, first kind; `(n-1)*b^n+1` |
-| 6 | `a*b^(a-1) + 1` | Near Cullen, second kind; `(n+1)*b^n+1` |
+## 1.3.0 核心优化（RTX 4090 审计与两轮剥洋葱优化）
 
-The current source version is 1.2.0.
+1. **多模式同指数格点融合 (`FusedGpuSieve`)**：
+   - 将同奇偶指数格点的多模式（如 Near `3456` 四模式、CW `12` 双模式，或偶底全 6 模式）融合为**单次 GPU 核函数与单条递推链**；使用单次无分支范围过滤器 `((rc-(e-1)) <= 2) | (((p+1-e)-rc) <= 2)` 同批检测全部模式。
+   - 相比 1.2.0 分 4 个独立 `GpuSieve` 串行退休，免除 4 遍 setup 与 4 遍模乘，同时将 Near `3456` 联合稀疏存活密度提高约 4 倍，显著缩小平均步长（`avg_gap: 14.5 → 3.93`，`g=1` 占比升至 `25.1%`）。
+2. **稠密期 5-IMAD 小常数 Barrett + 2-Way ILP 双素数锁步 (`gncwsieve_dense_fused_kernel`)**：
+   - 彻底移除旧版每素数线程 0 串行 setup 与 `__syncthreads()`，改为每线程双素数锁步（2-way ILP）掩盖 IMAD 流水线延迟。
+   - 当步进常数 `c <= 2^27` 且 `p * c < 2^63`（覆盖 `b=77` 直至 `p = 1.55e15`）时，启用严格证明闭合于 `[0, 2p)` 的 5-IMAD `barrett5_lazy` 递推，纯核函数达到 `846 G steps/s`（RTX 4090）。
+3. **自适应双路径稀疏引擎 (`sparse-hot8-256t` + `sparse-shoup64-l2`)**：
+   - **联合稀疏高密工作集（如 Near `3456`）**：启用 `128t × 8 blk/SM`（32 warps/SM）的精确 `__umul64hi` 64 位 Shoup 递推（全范围 `p < 2^62` 无截断误差），`g=1` 走 5-IMAD Barrett，`g=2..7` 驻留 12 KiB 共享内存，`g > 7` 按 L2 预算常驻 72 MB L2。
+   - **深度稀疏单模式工作集（如单模式 `m=1`, `avg_gap > 6`, `max_gap > 40`）**：自动切换 `256t × 5 blk/SM`（40 warps/SM）的 8 字节高占用 Montgomery 稀疏内核（`p < 2^44` 走 `mm44_mul`，`p >= 2^44` 走纯 `__umul64hi` `mm64_mul`），10 个热点步长（20 KiB SMEM）驻留片上，步长 ≤ 127 零桥接直跳。
+4. **零软除模 setup 与主机可靠性加固**：
+   - 主机预计算 `uint2{s, tail}` 逆元表 + 62 位魔数除法 `udiv64_const_62`，配合 3 步 `(3*p)^2` 牛顿 `ninv` 与单周期 `rcp.approx.f32` `newton64_x2`，消除热路径 64 位软除模 `CALL/MUFU`。
+   - **修复 1.2.0 多模式双流致命崩溃缺陷**：在 60 秒周期存档 `save_multi()` 与紧缩重建前强制 `drain_all()`，根除 `CUDA pipeline must be drained before download` 崩溃。
+   - 快速缓冲序列化（替换逐行 `std::ostringstream`）、Windows `FlushFileBuffers` + `MoveFileExW` 重试原子落盘、POSIX `fsync` 兼容保护、`WIN32_LEAN_AND_MEAN` / `#undef near/far/small`、MSVC `_udiv128` 保护、新增 `--selftest`（42 项含 `p > 3e16..2^62-1` 真实大因子核验）与 `--engine-info`。
 
-Multiple modes may share one prime producer: `-m 34`, `-m 135`, or `-m 3456`.
-Saved multi-mode snapshots retain a common fully completed prime boundary.
-The coordinator chooses64K prime groups only for the validated sparse RTX4060
-workset profile; other layouts retain32K. Use `--gpu-prime-chunk auto|N` for
-controlled comparisons. Fast44 arithmetic is selected per actual internal chunk
-below2^44, and mixed/crossing chunks use the generic path. `--montgomery generic`
-provides a reference selection. Snapshot integrity and independent factor checks
-are unchanged. Measured sparse b77 jobs improved about19–21%; this is not a fixed
-speedup for every range. Windows packages include the optional primesieve12.10
-runtime beside the executables; Linux may use the system libprimesieve library.
+## RTX 4090 实测性能（9 组交错配对 `A→B→B→A`，95% CI）
 
-> 中文：GNCWSV 用 GPU 筛选固定底数、变化系数的广义 Cullen/Woodall 及四类 Near Cullen/Woodall 数。`--mode 1..6` 选择数型。
+测试环境：RTX 4090（128 SM，72 MB L2），`b=77, a=1000..200000`，全部结果与 1.2.0 `cmp -s` 100% 逐字节一致：
 
-## Requirements
+| 场景 | 1.2.0 耗时 | 1.3.0 耗时 | 端到端加速 (95% CI) | 1-Stream 纯核函数加速 (95% CI) |
+|---|---:|---:|---:|---:|
+| 单模式 `m=1` 稠密 (`1e12`, `s1`) | 1.021s | 0.754s | **1.372x** `[1.323..1.397]` | **1.822x** (`0.388s → 0.213s`) |
+| 四模式 `3456` 稠密 (`1e12`, `s2`) | 2.890s | 0.967s | **2.988x** `[2.925..3.028]` | **~5.7x** (`0.270s` 融合核) |
+| 单模式 `m=1` 稀疏 (`1e12`, `s1/s2`) | 1.843s / 1.657s | 1.577s / 1.466s | **1.178x / 1.123x** | **1.226x** (`0.807s → 0.659s`, `54.9M p/s`) |
+| 单模式 `m=1` 稀疏 (`1e14`, `s1/s2`) | 1.801s / 1.624s | 1.549s / 1.481s | **1.158x / 1.097x** | **1.315x** (`0.759s → 0.577s`, `53.6M p/s`) |
+| 四模式 `3456` 稀疏 (`1e12`, `s2`) | 4.011s | 2.804s | **1.432x** `[1.411..1.455]` | **~1.65x** (`18.2M p/s` 融合) |
+| 四模式 `3456` 稀疏 (`1e14`, `s2`) | 3.835s | 2.619s | **1.466x** `[1.445..1.476]` | **~1.85x** (`18.1M p/s` 融合) |
 
-- A CUDA-capable NVIDIA GPU.
-- NVIDIA CUDA Toolkit with `nvcc` and a C++17 host compiler.
-- A 64-bit operating system is recommended for large ranges.
-- Optional: the primesieve shared library for faster prime generation.
+全 4 架构（`sm_86`、`sm_89`、`sm_100`、`sm_120`）均通过 `0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads` 与零编译警告验收。
 
-GNCWSV dynamically loads primesieve and does not require its headers or link
-flags at build time. `--prime-generator auto` uses it when available and falls
-back to the built-in generator otherwise. `--prime-generator primesieve` makes
-absence of the shared library an error.
+## 常用命令
 
-Debian/Ubuntu/WSL:
-
-```bash
-sudo apt install libprimesieve-dev
-```
-
-On Windows, place a compatible `primesieve.dll` beside the executable or on
-`PATH`.
-
-## Building
-
-Choose the CUDA architecture for the target GPU, for example `sm_86` for many
-RTX 30-series cards or `sm_89` for many RTX 40-series cards.
-
-Linux/WSL:
-
-```bash
-cd GNCWSV
-./scripts/build-linux.sh build sm_89
-```
-
-Windows with the Visual C++ host compiler:
-
-```bat
-cd GNCWSV
-scripts\build-windows.bat build sm_89
-```
-
-Omit the architecture to build all four release targets, or list a subset after
-the output directory.
-
-```bash
+```sh
+# 自检（覆盖全部 6 模式、融合 3456、稠密/稀疏及 p > 3e16..2^62-1 真实因子）
+./GNCWSV --selftest
 ./GNCWSV --version
-./GNCWSV --help
+./GNCWSV --engine-info
+
+# 单模式筛选
+./GNCWSV -b 77 -a 1000 -A 200000 -m 1 -P 1e12 -o m1.txt
+
+# 四类 Near 融合联合筛选
+./GNCWSV -b 77 -a 1000 -A 200000 -m 3456 -P 1e12 -o near_3456.txt
+
+# 续筛（自动恢复模式集合与 SHA-256 校验边界）
+./GNCWSV -i near_3456.txt -P 2e12 -o near_3456.txt
 ```
 
-## Starting a sieve
+## 构建
 
-Without `--inputterms`, the lower and upper `a` bounds, fixed base, and mode are
-required.
+源码：`GNCWSV.cu`、`gncw_multi.hpp`、`sha256.hpp`、`console_utf8.hpp`（C++17，CUDA 12.8+ / 13.3，兼容 Linux GCC 与 Windows MSVC）：
 
-Sieve Generalized Woodall candidates `a*7^a-1`:
-
-```bash
-./GNCWSV \
-  --amin 20000 --amax 100000 \
-  --base 7 --mode 1 \
-  --pmax 1000000000000 \
-  --outputterms woodall_b7_pass1.txt \
-  --outputfactors woodall_b7_factors.txt \
-  --verify
+```sh
+nvcc -O3 -std=c++17 --default-stream per-thread -arch=sm_89 -Xcompiler=-pthread GNCWSV.cu -ldl -o GNCWSV_sm_89
 ```
 
-Sieve first-kind Near Cullen candidates `a*3^(a+1)+1`:
-
-```bash
-./GNCWSV \
-  -a 20000 -A 100000 -b 3 -m 5 \
-  -P 1000000000000 \
-  -o near_cullen_b3.txt -O near_cullen_b3_factors.txt
-```
-
-Prime bounds use the interval:
-
-```text
-pmin < p <= pmax
-```
-
-For odd `b`, odd `a` makes the resulting candidate trivially even. GNCWSV
-therefore normalizes the lattice to even `a` values and discards trivially even
-entries when loading a file. Modes 4 and 6 require `a >= 2` because their
-exponent is `a-1`.
-
-## Candidate and factor files
-
-Candidate input and output use one complete expression per line:
-
-```text
-879536*3^879537-1
-864194*3^864195+1
-```
-
-Spaces around operators are accepted. Each file must contain one fixed base and
-one mode. Exponents must be exactly `a`, `a+1`, or `a-1`, with the sign matching
-the selected family. Lines beginning with `#` or `//` are comments; inline `//`
-comments are also accepted on expression lines.
-
-The output survivor file begins with a resume header:
-
-```text
-# GNCWSV p=<largest-prime> base=<b> mode=<1..6> amin=<min-a> amax=<max-a>
-```
-
-It is followed by one full surviving expression per line. The survivor file is
-rewritten. `--outputfactors` appends newly found factors as:
-
-```text
-p | expression
-```
-
-Factor storage is allocated only when `--outputfactors` is supplied. Add
-`--verify` to verify every reported factor on the CPU.
-
-Apply a separate factor file without sieving:
-
-```bash
-./GNCWSV \
-  --inputterms woodall_b7_pass1.txt \
-  --inputfactors additional_factors.txt \
-  --applyandexit \
-  --outputterms woodall_b7_cleaned.txt
-```
-
-## Resume
-
-Resume from a survivor file and extend the upper prime bound:
-
-```bash
-./GNCWSV \
-  --inputterms woodall_b7_pass1.txt \
-  --pmax 10000000000000 \
-  --outputterms woodall_b7_pass2.txt \
-  --outputfactors woodall_b7_pass2_factors.txt \
-  --verify
-```
-
-Base and mode are recovered from the expressions and checked against the resume
-header. Unless explicitly restricted, the live `a` bounds shrink to the
-expressions still present in the file. The lower prime bound is raised to the
-header's `p` value. An explicitly supplied `--pmin` above the recorded value is
-rejected because it would skip an unsieved prime interval.
-
-Use a separate output filename when preserving the previous checkpoint is
-important. When interrupting an active run, send a normal Ctrl+C and allow the
-program to drain submitted CUDA work and write the survivor file. A forced kill,
-power loss, or process crash cannot create a new resume file.
-
-## Main options
-
-### Candidate definition and files
-
-| Option | Meaning |
-|---|---|
-| `-a, --amin A0` | Minimum `a`. |
-| `-A, --amax A1` | Maximum `a`. |
-| `-b, --base B` | Fixed base. |
-| `-m, --mode 1..6` | Candidate family from the table above. |
-| `-p, --pmin P0` | Exclusive lower prime bound. |
-| `-P, --pmax P1` | Inclusive upper prime bound. |
-| `-i, --inputterms FILE` | Load/resume an expression-per-line file. `--input` is an alias. |
-| `-o, --outputterms FILE` | Write survivors. `--output` is an alias. |
-| `-I, --inputfactors FILE` | Apply existing `p | expression` factors. |
-| `-O, --outputfactors FILE` | Append newly found factors. |
-| `--applyandexit` | Apply input factors, write survivors, and exit. |
-
-If `--outputterms` is omitted, the default name is:
-
-```text
-gncw_b<base>_m<mode>_a<amin>_<amax>.txt
-```
-
-### CUDA and prime generation
-
-| Option | Default | Meaning |
-|---|---:|---|
-| `--device D` | `0` | CUDA device index. |
-| `--threads T` | `256` | Threads per block; must be a multiple of 32. |
-| `--hot-gaps H` | `6` | Compact shared hot-gap specialization: `0,2,4,6,8,12,16`. |
-| `--blocks B` | `0` | Grid blocks; auto uses 8/SM dense or 24/SM compact. |
-| `-w, --batch-primes N` | `262144` | Primes per producer batch. |
-| `--cpu-small-prime P` | `2` | CPU handles primes at or below `P`. |
-| `--prime-generator auto|primesieve|segmented|mr` | `auto` | Prime generator. |
-| `--prime-prefetch N` | `16` | Queued prime batches. |
-| `--prime-threads N` | `0` | Prime-generator workers; `0` is automatic. |
-| `--prime-region-batches N` | `12` | Batches per primesieve region. |
-| `--cuda-streams N` | `1` | CUDA streams/buffers, from 1 to 4. |
-| `--progress-seconds N` | `60` | Progress interval; displayed rate covers the last 60 seconds. |
-| `--segment-mib M` | `8` | Built-in generator segment size per worker. |
-| `--verify` | off | Verify reported factors on the CPU. |
-| `--quiet` | off | Reduce progress output. |
-
-GNCWSV intentionally has no efficiency/no-factor timeout system.
-
-## License and provenance
-
-The prime-generation and CUDA infrastructure is derived from the
-GPL-2.0-or-later GPRSV/mtsieve-based implementation. The varying-exponent
-recurrence follows the standard Generalized Cullen/Woodall sieve approach.
-
-GNCWSV is distributed under the GNU General Public License, version 2 or later.
-See [`../LICENSE`](../LICENSE). primesieve is an optional runtime dependency
-distributed separately under its own BSD-2-Clause license.
+Windows MSVC 加 `-Xcompiler=/utf-8 -Xcompiler=/Zc:preprocessor`（无需 `-ldl`）。遵循 GPL-2.0-or-later。

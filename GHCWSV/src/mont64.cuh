@@ -1,105 +1,50 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Derived from GNCWSV; A.P. 2026.
-struct Mont64 {
-    uint64_t mod;
-    uint64_t ninv;
-    uint64_t r2;
-    uint64_t rmod;
-};
+// GHCWSV v1.7 exact 64-bit modular arithmetic (zero-CALL Newton-Barrett, mm44, mm64, Shoup64, 3-IMAD Shift-Barrett).
+#pragma once
 
-__device__ __forceinline__ uint64_t d_add_mod(uint64_t a, uint64_t b, uint64_t m) {
-    return (a >= m - b) ? (a - (m - b)) : (a + b);
+__device__ __forceinline__ float d_rcp_approx_f32(float x) {
+    float y;
+    asm("rcp.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
 }
 
-__device__ __forceinline__ uint64_t d_mont_ninv(uint64_t n) {
-    uint64_t x = 1;
-#pragma unroll
-    for (int i = 0; i < 6; ++i) x *= 2 - n * x;
-    return 0 - x;
+// 3-step (3*n)^2 Newton-Hensel inverse: exact -n^{-1} mod 2^64 for any odd n.
+__device__ __forceinline__ uint64_t d_mont64_ninv(uint64_t n) {
+    uint32_t x32 = (3u * static_cast<uint32_t>(n)) ^ 2u;
+    x32 *= 2u - static_cast<uint32_t>(n) * x32;
+    x32 *= 2u - static_cast<uint32_t>(n) * x32;
+    x32 *= 2u - static_cast<uint32_t>(n) * x32;
+    uint64_t x = static_cast<uint64_t>(x32);
+    x *= 2ULL - n * x;
+    return 0ULL - x;
 }
 
-__device__ __forceinline__ uint64_t d_mont_mul(uint64_t a, uint64_t b, const Mont64& c) {
-    uint64_t lo = a * b;
-    uint64_t hi = __umul64hi(a, b);
-    uint64_t m = lo * c.ninv;
-    uint64_t mlo = m * c.mod;
-    uint64_t mhi = __umul64hi(m, c.mod);
-    uint64_t sumlo = lo + mlo;
-    uint64_t carry = (sumlo < lo);
-    uint64_t u = hi + mhi + carry;
-    if (u >= c.mod) u -= c.mod;
-    return u;
+// Pure __umul64hi Montgomery multiplication for ALL odd p < 2^62 (a, b < p -> exact in [0, p)).
+__device__ __forceinline__ uint64_t mm64_mul(uint64_t a, uint64_t b, uint64_t p, uint64_t ni64) {
+    const uint64_t lo = a * b;
+    const uint64_t hi = __umul64hi(a, b);
+    const uint64_t t = lo * ni64;
+    const uint64_t th = __umul64hi(t, p);
+    const uint64_t v = hi + th + static_cast<uint64_t>(lo != 0ULL);
+    return (v >= p) ? (v - p) : v;
 }
 
-// Sparse-path Montgomery multiplier specialized for moduli below 2^62.
-// It keeps the same R=2^64 representation as d_mont_mul(), but performs
-// the product and REDC as two 32-bit limbs.  On NVIDIA GPUs this maps the
-// multiplications to mul.wide.u32 instead of the much lower-throughput
-// general 64x64 high-half path.
-__device__ __forceinline__ uint64_t d_mont_mul_2x32(uint64_t a, uint64_t b, const Mont64& c) {
+__device__ __forceinline__ uint64_t mm64_red(uint64_t a, uint64_t p, uint64_t ni64) {
+    const uint64_t t = a * ni64;
+    const uint64_t th = __umul64hi(t, p);
+    const uint64_t v = th + static_cast<uint64_t>(a != 0ULL);
+    return (v >= p) ? (v - p) : v;
+}
+
+// Exact 32-bit-limb Montgomery multiplication for odd p < 2^44 (a, b < p -> exact in [0, p)).
+__device__ __forceinline__ uint64_t mm44_mul(uint64_t a, uint64_t b, uint64_t p, uint32_t ni32) {
     const uint32_t a0 = static_cast<uint32_t>(a);
     const uint32_t a1 = static_cast<uint32_t>(a >> 32);
     const uint32_t b0 = static_cast<uint32_t>(b);
     const uint32_t b1 = static_cast<uint32_t>(b >> 32);
-    const uint32_t n0 = static_cast<uint32_t>(c.mod);
-    const uint32_t n1 = static_cast<uint32_t>(c.mod >> 32);
-    const uint32_t ni = static_cast<uint32_t>(c.ninv);
+    const uint32_t n0 = static_cast<uint32_t>(p);
+    const uint32_t n1 = static_cast<uint32_t>(p >> 32);
 
-    const uint64_t p00 = static_cast<uint64_t>(a0) * b0;
-    const uint64_t p01 = static_cast<uint64_t>(a0) * b1;
-    const uint64_t p10 = static_cast<uint64_t>(a1) * b0;
-    const uint64_t p11 = static_cast<uint64_t>(a1) * b1;
-
-    uint32_t t0 = static_cast<uint32_t>(p00);
-    const uint64_t s1 = (p00 >> 32) + static_cast<uint32_t>(p01) + static_cast<uint32_t>(p10);
-    uint32_t t1 = static_cast<uint32_t>(s1);
-    const uint64_t s2 = (p01 >> 32) + (p10 >> 32) + static_cast<uint32_t>(p11) + (s1 >> 32);
-    uint32_t t2 = static_cast<uint32_t>(s2);
-    const uint64_t s3 = (p11 >> 32) + (s2 >> 32);
-    uint32_t t3 = static_cast<uint32_t>(s3);
-    uint32_t t4 = static_cast<uint32_t>(s3 >> 32);
-
-    uint32_t m = static_cast<uint32_t>(static_cast<uint64_t>(t0) * ni);
-    uint64_t u = static_cast<uint64_t>(t0) + static_cast<uint64_t>(m) * n0;
-    uint64_t carry = u >> 32;
-    u = static_cast<uint64_t>(t1) + static_cast<uint64_t>(m) * n1 + carry;
-    t1 = static_cast<uint32_t>(u); carry = u >> 32;
-    u = static_cast<uint64_t>(t2) + carry; t2 = static_cast<uint32_t>(u); carry = u >> 32;
-    u = static_cast<uint64_t>(t3) + carry; t3 = static_cast<uint32_t>(u); carry = u >> 32;
-    u = static_cast<uint64_t>(t4) + carry; t4 = static_cast<uint32_t>(u);
-
-    m = static_cast<uint32_t>(static_cast<uint64_t>(t1) * ni);
-    u = static_cast<uint64_t>(t1) + static_cast<uint64_t>(m) * n0;
-    carry = u >> 32;
-    u = static_cast<uint64_t>(t2) + static_cast<uint64_t>(m) * n1 + carry;
-    t2 = static_cast<uint32_t>(u); carry = u >> 32;
-    u = static_cast<uint64_t>(t3) + carry; t3 = static_cast<uint32_t>(u); carry = u >> 32;
-    u = static_cast<uint64_t>(t4) + carry; t4 = static_cast<uint32_t>(u);
-
-    // For this program c.mod < 2^62 and a,b < c.mod, so REDC(a*b) < 2*c.mod
-    // and therefore the quotient after the two 32-bit reductions fits in 64 bits.
-    uint64_t r = static_cast<uint64_t>(t2) | (static_cast<uint64_t>(t3) << 32);
-    if (r >= c.mod) r -= c.mod;
-    return r;
-}
-
-// Sparse fast path for p < 2^44.  In this range every Montgomery residue is
-// also below 2^44, so a*b < 2^88.  The generic 2x32 routine above carries
-// five 32-bit limbs to remain valid up to p < 2^62; here the product has only
-// three live limbs.  Two radix-2^32 REDC steps can therefore be collapsed to
-// short 64-bit accumulators without t3/t4 bookkeeping.  All multiplies are
-// 32x32 (or narrower) promoted to uint64_t, so nvcc maps them to the native
-// wide-u32 integer path.
-__device__ __forceinline__ uint64_t d_mont_mul_fast44(uint64_t a, uint64_t b, const Mont64& c) {
-    const uint32_t a0 = static_cast<uint32_t>(a);
-    const uint32_t a1 = static_cast<uint32_t>(a >> 32);  // <= 12 bits
-    const uint32_t b0 = static_cast<uint32_t>(b);
-    const uint32_t b1 = static_cast<uint32_t>(b >> 32);  // <= 12 bits
-    const uint32_t n0 = static_cast<uint32_t>(c.mod);
-    const uint32_t n1 = static_cast<uint32_t>(c.mod >> 32); // <= 12 bits
-    const uint32_t ni = static_cast<uint32_t>(c.ninv);
-
-    // T = a*b = t0 + t1*B + t2*B^2, B=2^32.  Since a,b<2^44, t3=0.
     const uint64_t p00 = static_cast<uint64_t>(a0) * b0;
     const uint64_t cross = (p00 >> 32)
                          + static_cast<uint64_t>(a0) * b1
@@ -108,8 +53,7 @@ __device__ __forceinline__ uint64_t d_mont_mul_fast44(uint64_t a, uint64_t b, co
     uint32_t t1 = static_cast<uint32_t>(cross);
     uint64_t t2 = (cross >> 32) + static_cast<uint64_t>(a1) * b1;
 
-    // First REDC limb: t0 + m0*n0 == 0 (mod B).
-    const uint32_t m0 = static_cast<uint32_t>(static_cast<uint64_t>(t0) * ni);
+    const uint32_t m0 = t0 * ni32;
     const uint64_t u0 = static_cast<uint64_t>(t0) + static_cast<uint64_t>(m0) * n0;
     const uint64_t u1 = static_cast<uint64_t>(t1)
                       + static_cast<uint64_t>(m0) * n1
@@ -117,94 +61,115 @@ __device__ __forceinline__ uint64_t d_mont_mul_fast44(uint64_t a, uint64_t b, co
     t1 = static_cast<uint32_t>(u1);
     t2 += (u1 >> 32);
 
-    // Second REDC limb.  After this division by B the result fits in <2*p.
-    const uint32_t m1 = static_cast<uint32_t>(static_cast<uint64_t>(t1) * ni);
+    const uint32_t m1 = t1 * ni32;
     const uint64_t v0 = static_cast<uint64_t>(t1) + static_cast<uint64_t>(m1) * n0;
     uint64_t r = t2 + static_cast<uint64_t>(m1) * n1 + (v0 >> 32);
-    if (r >= c.mod) r -= c.mod;
+    if (r >= p) r -= p;
     return r;
 }
 
-template <bool FAST44>
-__device__ __forceinline__ uint64_t d_sparse_mont_mul(uint64_t a, uint64_t b, const Mont64& c) {
-    if constexpr (FAST44) return d_mont_mul_fast44(a, b, c);
-    else return d_mont_mul_2x32(a, b, c);
+template <bool Fast44>
+__device__ __forceinline__ uint64_t gh_mm(uint64_t a, uint64_t b, uint64_t p, uint64_t ni64) {
+    if constexpr (Fast44) return mm44_mul(a, b, p, static_cast<uint32_t>(ni64));
+    else return mm64_mul(a, b, p, ni64);
 }
 
-template <bool FAST44>
-__device__ __forceinline__ uint64_t d_sparse_mont_pow_rep(uint64_t x, uint64_t e, const Mont64& c) {
-    uint64_t r = c.rmod;
+template <bool Fast44>
+__device__ __forceinline__ uint64_t gh_pow_mont(uint64_t x, uint64_t e, uint64_t rmod, uint64_t p, uint64_t ni64) {
+    uint64_t r = rmod;
     while (e) {
-        if (e & 1ULL) r = d_sparse_mont_mul<FAST44>(r, x, c);
+        if (e & 1ULL) r = gh_mm<Fast44>(r, x, p, ni64);
         e >>= 1;
-        if (e) x = d_sparse_mont_mul<FAST44>(x, x, c);
+        if (e) x = gh_mm<Fast44>(x, x, p, ni64);
     }
     return r;
 }
 
-__device__ __forceinline__ uint64_t d_mont_pow_rep_2x32(uint64_t x, uint64_t e, const Mont64& c) {
-    uint64_t r = c.rmod;
-    while (e) {
-        if (e & 1ULL) r = d_mont_mul_2x32(r, x, c);
-        e >>= 1;
-        if (e) x = d_mont_mul_2x32(x, x, c);
+// Carry-safe 64-bit Shoup lazy multiplication (exact for ALL p < 2^62, r < 2p -> [0, 2p)).
+__device__ __forceinline__ uint64_t shoup64_lazy1(uint64_t r, uint64_t c, uint64_t w, uint64_t neg_p) {
+    const uint64_t q = __umul64hi(r, w);
+    return r * c + q * neg_p;
+}
+
+// Zero-CALL Newton reciprocal x2 ≈ 2^(63+S)/p (in [2^63, 2^64)) using 1-cycle rcp.approx.f32.
+__device__ __forceinline__ uint64_t newton64_x2(uint64_t p, int& out_s) {
+    const int s = __clzll(p);
+    out_s = s;
+    const uint64_t dn = p << s;
+    const uint32_t d_hi = static_cast<uint32_t>(dn >> 32);
+    const uint32_t d_lo = static_cast<uint32_t>(dn);
+    const uint32_t x0 = static_cast<uint32_t>(d_rcp_approx_f32(static_cast<float>(d_hi)) * 4611686018427387904.0f);
+    const uint64_t p1 = static_cast<uint64_t>(d_hi) * x0 + ((static_cast<uint64_t>(d_lo) * x0) >> 32);
+    const int64_t e1 = static_cast<int64_t>((UINT64_C(1) << 62) - p1);
+    const int64_t corr1 = (static_cast<int64_t>(x0) * (e1 >> 10)) >> 19;
+    const uint64_t x1 = (static_cast<uint64_t>(x0) << 33) + static_cast<uint64_t>(corr1);
+    const uint64_t p2 = __umul64hi(dn, x1);
+    const int64_t e2 = static_cast<int64_t>((UINT64_C(1) << 63) - p2);
+    const bool neg2 = (e2 < 0);
+    const uint64_t ae2 = neg2 ? static_cast<uint64_t>(-e2) : static_cast<uint64_t>(e2);
+    const uint64_t delta2 = __umul64hi(x1, ae2 << 1);
+    return neg2 ? (x1 - delta2) : (x1 + delta2);
+}
+
+// Exact a * 2^64 mod p (0 <= a < p < 2^62) using shared newton64_x2 (0 divisions, 0 r2 needed!).
+__device__ __forceinline__ uint64_t newton64_to_mont(uint64_t a, uint64_t p, uint64_t x2, int s) {
+    if (a == 0ULL) return 0ULL;
+    const uint64_t u = a << s;
+    const uint64_t u_lo = u * x2;
+    const uint64_t q = (__umul64hi(u, x2) << 1) | (u_lo >> 63);
+    int64_t rem_s = static_cast<int64_t>(UINT64_C(0) - q * p);
+    if (rem_s < 0) {
+        do { rem_s += static_cast<int64_t>(p); } while (rem_s < 0);
+    } else if (rem_s >= static_cast<int64_t>(p)) {
+        do { rem_s -= static_cast<int64_t>(p); } while (rem_s >= static_cast<int64_t>(p));
     }
+    return static_cast<uint64_t>(rem_s);
+}
+
+// Exact floor(a * 2^64 / p) for Shoup64 (0 <= a < p < 2^62).
+__device__ __forceinline__ uint64_t newton64_shoup_q(uint64_t a, uint64_t p, uint64_t x2, int s) {
+    if (a == 0ULL) return 0ULL;
+    const uint64_t u = a << s;
+    const uint64_t u_lo = u * x2;
+    uint64_t q = (__umul64hi(u, x2) << 1) | (u_lo >> 63);
+    int64_t rem_s = static_cast<int64_t>(UINT64_C(0) - q * p);
+    if (rem_s < 0) {
+        do { --q; rem_s += static_cast<int64_t>(p); } while (rem_s < 0);
+    } else if (rem_s >= static_cast<int64_t>(p)) {
+        do { ++q; rem_s -= static_cast<int64_t>(p); } while (rem_s >= static_cast<int64_t>(p));
+    }
+    return q;
+}
+
+// Exact R31 = floor(2^(S+31) / p) in [2^31, 2^32-1] where S = 64 - clzll(p) (0 divisions!).
+__device__ __forceinline__ uint32_t newton_r31_exact(uint64_t p, uint64_t x2, int s) {
+    const uint64_t dn = p << s;
+    uint32_t r31 = static_cast<uint32_t>(x2 >> 32);
+    while (__umul64hi(dn, static_cast<uint64_t>(r31)) >= (UINT64_C(1) << 31)) --r31;
+    while (r31 < 0xFFFFFFFFu && __umul64hi(dn, static_cast<uint64_t>(r31) + 1ULL) < (UINT64_C(1) << 31)) ++r31;
+    return r31;
+}
+
+// Exact 3-IMAD Shift-Barrett: (val << g) mod p for ALL odd p in [3, 2^62-1], val in [0, p-1], 1 <= g <= min(31, S-1).
+// Proven: 0 <= (val * 2^g) - q * p < 3 * p < 2^64, so 64-bit unsigned subtraction is bit-exact!
+__device__ __forceinline__ uint64_t shift_barrett_step(
+    uint64_t val, uint32_t g, uint32_t S, uint32_t r31, uint64_t p) {
+    const uint32_t h = static_cast<uint32_t>(val >> (S - 1u - g));
+    const uint32_t q = __umulhi(h, r31);
+    uint64_t r = (val << g) - static_cast<uint64_t>(q) * p;
+    if (r >= p) r -= p;
+    if (r >= p) r -= p;
     return r;
 }
 
-__device__ __forceinline__ Mont64 d_make_mont(uint64_t p) {
-    Mont64 c;
-    c.mod = p;
-    c.ninv = d_mont_ninv(p);
-    c.rmod = (uint64_t(0) - p) % p; // 2^64 mod p
-    // 4 doublings (2^68 mod p) + 4 Montgomery squarings (2^128 mod p) instead of 64 serial doublings!
-    uint64_t x = c.rmod;
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) x = d_add_mod(x, x, p);
-    if (p < (1ULL << 44)) {
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) x = d_mont_mul_fast44(x, x, c);
-    } else {
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) x = d_mont_mul_2x32(x, x, c);
+// Exact multi-chunk wrapper for arbitrary gap g >= 1 (single 3-IMAD step whenever g <= min(31, S-1)).
+__device__ __forceinline__ uint64_t shift_barrett_any(
+    uint64_t val, uint32_t g, uint32_t S, uint32_t r31, uint64_t p) {
+    const uint32_t max_g = (S > 32u) ? 31u : (S - 1u);
+    if (g <= max_g) return shift_barrett_step(val, g, S, r31, p);
+    while (g > max_g) {
+        val = shift_barrett_step(val, max_g, S, r31, p);
+        g -= max_g;
     }
-    c.r2 = x; // 2^128 mod p
-    return c;
+    return shift_barrett_step(val, g, S, r31, p);
 }
-
-// Input/output are Montgomery representations.
-__device__ __forceinline__ uint64_t d_mont_pow_rep(uint64_t x, uint64_t e, const Mont64& c) {
-    uint64_t r = c.rmod;
-    while (e) {
-        if (e & 1ULL) r = d_mont_mul(r, x, c);
-        e >>= 1;
-        if (e) x = d_mont_mul(x, x, c);
-    }
-    return r;
-}
-
-__device__ __forceinline__ uint32_t d_inverse_u32(uint32_t a, uint32_t m) {
-    int64_t t = 0, nt = 1;
-    int64_t r = m, nr = a;
-    while (nr != 0) {
-        int64_t q = r / nr;
-        int64_t tmp = t - q * nt; t = nt; nt = tmp;
-        tmp = r - q * nr; r = nr; nr = tmp;
-    }
-    if (r != 1) return 0;
-    if (t < 0) t += m;
-    return static_cast<uint32_t>(t);
-}
-
-// Exact inverse of a small uint32 base modulo p, avoiding a p-sized exponentiation.
-__device__ __forceinline__ uint64_t d_inverse_base(uint32_t base, uint64_t p) {
-    uint32_t r = static_cast<uint32_t>(p % base);
-    if (r == 0) return 0;
-    uint32_t inv_r = d_inverse_u32(r, base);
-    if (inv_r == 0) return 0;
-    uint64_t s = static_cast<uint64_t>(base - inv_r); // s*p == -1 (mod base)
-    uint64_t q = p / base;
-    uint64_t tail = (UINT64_C(1) + s * r) / base;
-    return s * q + tail; // (1+s*p)/base
-}
-

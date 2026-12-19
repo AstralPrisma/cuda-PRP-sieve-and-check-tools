@@ -1,3 +1,15 @@
+# 2026.12.19.2
+
+- **KBN Family Full Two-Round Optimization Release (`GPRPS 2.10`, `GHCWPS 2.0`, `GPRSV_K 2.7`, `GPRSV_N 1.4`, `GNCWSV 1.3.0`, `GHCWSV 1.8`) + Unified `GFPPSV 1.0`**
+  (100% bit-exact & byte-exact verified on both RTX 4090 `sm_89` 128 SM and RTX 4060 Laptop `sm_89` 24 SM, Windows MSVC 14.51 CUDA 13.3 + Ubuntu 22.04 Docker CUDA 12.8 `max GLIBC 2.34`, zero hot-kernel register spills across `sm_86/sm_89/sm_100/sm_120`):
+- **GPRPS 2.10** (powers `GPRPS`, `KBBPS`, `GNCWPS`): Balanced signed digit (`KBBPS` 1.0-Conv up to `b <= 1,225,514`, **7.605x** on 4090 / **3.649x** on 4060 for `1000000^1000000+1`), hybrid 3-pass NTT (`G=9,R=1,C=16` + `smallG`), K-way `PRIMESEEKER_LAYOUT_CACHE` / `MODE` autotuner; RTX 4090 **1.21x-1.98x** 1x / **1.19x-1.62x** MPS, RTX 4060 **1.15x-1.89x**.
+- **GHCWPS 2.0**: New 1.0-Conv multi-limb `D = n^b * b^r` engine (`ghcwps_1conv.cuh`) with isolated `GHCW1C01` atomic checkpoints, `b=2^e` shift norm, and K-way layout autotuner; RTX 4090 **1.66x-2.62x** 1x / **2.07x-2.88x** MPS (fallback **1.19x**), RTX 4060 **1.47x-2.46x** (fallback **1.22x**).
+- **GPRSV_K 2.7**: Purified pure `k*b^n +/- 1` siever (factorial/primorial moved to `GFPPSV 1.0` with migration guards), GPU 3-stage deterministic BPSW (`D=5` Lucas ladder, zero H2D), `__umul64hi` `mm64` + 3-bit window + `uint2` LUT + Newton `to_mont` + `b=2` shifted exponent; RTX 4090 **3.95x-4.61x** wall (`17.5-29.4B p/s`), RTX 4060 **1.81x-1.88x** wall.
+- **GPRSV_N 1.4**: Separate 4-SM binaries, 32p/warp setup, 2-slot 16b fingerprint SMEM table, carry-safe `__umul64hi` `shoup64_lazy1` (`p < 2^62`), Mode 0 `Mont32+Shoup32`; RTX 4090 **1.66x-2.33x** kernel (**1.16x-1.34x** wall), RTX 4060 **1.10x-1.22x** wall.
+- **GNCWSV 1.3.0**: Multi-mode Near `3456` lattice fusion, 5-IMAD Barrett + 2-way ILP (`846 G steps/s`), adaptive dual sparse (`shoup64` / `hot8`), v1.2.0 dual-stream crash fix; RTX 4090 **1.10x-2.99x** wall (`~5.7x` fused), RTX 4060 **1.13x-6.17x** wall.
+- **GHCWSV 1.8**: GPU warp-ballot stream compaction, maximal order `b = u'v` + `R^{-(v-1)}`, `b=2` Mod-8 QR + 3-IMAD Shift-Barrett (`1.456 Tp/s`), 16-slot SMEM gap table, dynamic GPU hit buffer (fixes low-`P` large-`N` hit-overflow CPU stalls), zero Boost; RTX 4090 **1.94x-4.01x** wall (**3.18x-8.93x** GPU), RTX 4060 **2.19x-2.59x** wall.
+- **GFPPSV 1.0**: Unified factorial/primorial GPU siever consolidating `GFPDIVSV` and `GPRSV_K` `!`/`#` modes (`sm_86/89/100/120`, `GLIBC <= 2.34`).
+
 # 2026.12.19
 
 - **P0 hotfix release for `GFNSV 1.6`** (all other 12 components retain their verified `v2026.12.18` builds unchanged):

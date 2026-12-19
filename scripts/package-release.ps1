@@ -1,11 +1,11 @@
 [CmdletBinding()]
 param(
-    [string]$SuiteVersion = "v2026.12.19",
+    [string]$SuiteVersion = "v2026.12.19.2",
     [string]$RawDirectory = (Join-Path $PSScriptRoot "..\release-assets\raw"),
     [string]$OutputDirectory = (Join-Path $PSScriptRoot "..\release-assets\packages"),
     [string]$BuildMetadataPath = "",
-    [ValidateSet('GFPS','GPRPS','PRPS','GFPPS','GFNSV','GPRSV_K','GPRSV_N','GNCWSV','GHCWSV','GHCWPS','CSPS','CSSV','GFPDIVSV')]
-    [string[]]$Tools = @('GFPS','GPRPS','PRPS','GFPPS','GFNSV','GPRSV_K','GPRSV_N','GNCWSV','GHCWSV','GHCWPS','CSPS','CSSV','GFPDIVSV')
+    [ValidateSet('GFPS','GPRPS','PRPS','GFPPS','GFNSV','GPRSV_K','GPRSV_N','GNCWSV','GHCWSV','GHCWPS','CSPS','CSSV','GFPDIVSV','GFPPSV')]
+    [string[]]$Tools = @('GFPS','GPRPS','PRPS','GFPPS','GFNSV','GPRSV_K','GPRSV_N','GNCWSV','GHCWSV','GHCWPS','CSPS','CSSV','GFPDIVSV','GFPPSV')
 )
 
 $ErrorActionPreference = "Stop"
@@ -17,18 +17,19 @@ $stagingPath = Join-Path $releaseRoot "package-staging"
 $architectures = @("sm_86", "sm_89", "sm_100", "sm_120")
 $versions = [ordered]@{
     GFPS = "4.11"
-    GPRPS = "2.9"
+    GPRPS = "2.10"
     PRPS = "2.9"
     GFPPS = "1.6"
     GFNSV = "1.6"
-    GPRSV_K = "2.6"
-    GPRSV_N = "1.3"
-    GNCWSV = "1.2.2"
-    GHCWSV = "1.7"
-    GHCWPS = "1.7"
+    GPRSV_K = "2.7"
+    GPRSV_N = "1.4"
+    GNCWSV = "1.3.0"
+    GHCWSV = "1.8"
+    GHCWPS = "2.0"
     CSPS = "1.5"
     CSSV = "1.5"
     GFPDIVSV = "1.4"
+    GFPPSV = "1.0"
 }
 $selected = [ordered]@{}
 foreach ($tool in $Tools) { $selected[$tool] = $versions[$tool] }
@@ -95,6 +96,11 @@ function Get-SupportingFiles([string]$Tool) {
     }
     if ($Tool -eq "CSSV") {
         foreach ($name in @('scripts/cssv_to_tasks.py','scripts/catena.py','scripts/csps_tasks.py')) {
+            $records[$name] = Get-Sha256 (Join-Path (Join-Path $repoDirectory $Tool) $name)
+        }
+    }
+    if ($Tool -eq 'GFPPSV') {
+        foreach ($name in @('scripts/candidates.py','scripts/gfpdivsv_to_tasks.py','scripts/gfppsv_mul_to_tasks.py')) {
             $records[$name] = Get-Sha256 (Join-Path (Join-Path $repoDirectory $Tool) $name)
         }
     }
@@ -212,10 +218,10 @@ try {
                 }
             }
 
-            if ($tool -in @('GPRSV_K','GPRSV_N','GHCWSV','CSSV','GFPDIVSV')) {
+            if ($tool -in @('GPRSV_K','GPRSV_N','GHCWSV','CSSV','GFPDIVSV','GFPPSV')) {
                 # GPRSV_K/GPRSV_N/GHCWSV on Windows use the executable-directory loader;
                 # CSSV and all Linux variants explicitly search bin/lib.
-                $runtimeStage = if ($platform -eq 'windows' -and $tool -in @('GPRSV_K','GPRSV_N','GHCWSV')) { $binStage } else { Join-Path $binStage 'lib' }
+                $runtimeStage = if ($platform -eq 'windows' -and $tool -in @('GPRSV_K','GPRSV_N','GHCWSV','GFPPSV')) { $binStage } else { Join-Path $binStage 'lib' }
                 [IO.Directory]::CreateDirectory($runtimeStage) | Out-Null
                 $runtimeName = if ($platform -eq 'windows') { 'primesieve.dll' } else { 'libprimesieve.so.12' }
                 foreach ($name in @($runtimeName,'COPYING.primesieve')) {

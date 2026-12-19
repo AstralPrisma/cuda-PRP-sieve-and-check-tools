@@ -198,25 +198,56 @@ static void save_multi(const MultiRun& run,uint64_t boundary) {
     try {
         std::ofstream out(temporary,std::ios::binary|std::ios::trunc);if(!out)fail("Cannot create temporary checkpoint");
         CheckpointSha256 digest;
-        auto line=[&](const std::string& s){const auto value=s+'\n';out.write(value.data(),value.size());digest.update(reinterpret_cast<const uint8_t*>(value.data()),value.size());};
-        line("# GNCWSV-MULTI v=1 p="+std::to_string(boundary)+" base="+std::to_string(run.opt.base)+" modes="+mode_selection_text(run.opt.mode_mask)+" amin="+std::to_string(run.opt.min_a)+" amax="+std::to_string(run.opt.max_a)+" count="+std::to_string(multi_active(run)));
+        std::string buf;
+        buf.reserve(static_cast<size_t>(std::min<uint64_t>(multi_active(run), 2000000ULL)) * 22u + 256u);
+        auto flush_buf=[&](){
+            if(buf.empty())return;
+            out.write(buf.data(),static_cast<std::streamsize>(buf.size()));
+            digest.update(reinterpret_cast<const uint8_t*>(buf.data()),buf.size());
+            buf.clear();
+        };
+        buf += "# GNCWSV-MULTI v=1 p="; append_u64_dec(buf, boundary);
+        buf += " base="; append_u64_dec(buf, run.opt.base);
+        buf += " modes=" + mode_selection_text(run.opt.mode_mask);
+        buf += " amin="; append_u64_dec(buf, run.opt.min_a);
+        buf += " amax="; append_u64_dec(buf, run.opt.max_a);
+        buf += " count="; append_u64_dec(buf, multi_active(run));
+        buf.push_back('\n');
         for(const auto& p:run.jobs) {
-            for(const auto& x:run.tiny)if(x.mode==p.opt.mode)line("1*3^1-1");
-            for(uint64_t i=0;i<p.candidate_count;++i)if(bit_test(p.term_bits,i))line(term_text(p,index_to_a(p,i)));
+            for(const auto& x:run.tiny)if(x.mode==p.opt.mode)buf += "1*3^1-1\n";
+            const uint32_t base=p.opt.base;
+            const int off=mode_offset(p.opt.mode);
+            const int sgn=mode_sign(p.opt.mode);
+            for(uint64_t i=0;i<p.candidate_count;++i){
+                if(bit_test(p.term_bits,i)){
+                    const uint64_t a=index_to_a(p,i);
+                    const uint64_t e=static_cast<uint64_t>(static_cast<int64_t>(a)+static_cast<int64_t>(off));
+                    append_term_line(buf,a,base,e,sgn);
+                    if(buf.size()>=4u*1024u*1024u)flush_buf();
+                }
+            }
         }
+        flush_buf();
         std::ostringstream hex;for(uint8_t byte:digest.final())hex<<std::hex<<std::setw(2)<<std::setfill('0')<<unsigned(byte);
         out<<"#SHA256 "<<hex.str()<<'\n';out.flush();if(!out)fail("Checkpoint write failed");out.close();if(!out)fail("Checkpoint close failed");
 #if defined(_WIN32)
         HANDLE file=CreateFileW(temporary.c_str(),GENERIC_WRITE,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
         if(file==INVALID_HANDLE_VALUE)fail("Cannot flush checkpoint file");
         const bool flushed=FlushFileBuffers(file)!=0;CloseHandle(file);if(!flushed)fail("Checkpoint flush failed");
-        if(!MoveFileExW(temporary.c_str(),target.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))fail("Atomic checkpoint replacement failed");
+        bool moved=false;
+        for(int att=0;att<20;++att){
+            if(MoveFileExW(temporary.c_str(),target.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)){moved=true;break;}
+            DWORD err=GetLastError();
+            if(err!=ERROR_ACCESS_DENIED && err!=ERROR_SHARING_VIOLATION) break;
+            Sleep(25u*static_cast<DWORD>(att+1));
+        }
+        if(!moved)fail("Atomic checkpoint replacement failed");
 #else
         const int fd=::open(temporary.c_str(),O_RDONLY);if(fd<0)fail("Cannot flush checkpoint file");
         const int synced=::fsync(fd);::close(fd);if(synced!=0)fail("Checkpoint flush failed");
         std::filesystem::rename(temporary,target);
         const int directory=::open(target.parent_path().c_str(),O_RDONLY|O_DIRECTORY);
-        if(directory>=0){const int result=::fsync(directory);::close(directory);if(result!=0)fail("Checkpoint directory flush failed");}
+        if(directory>=0){const int result=::fsync(directory);const int err=errno;::close(directory);if(result!=0 && err!=EINVAL && err!=EROFS)fail("Checkpoint directory flush failed");}
 #endif
     } catch(...) {std::error_code ignored;std::filesystem::remove(temporary,ignored);throw;}
 }
@@ -227,11 +258,77 @@ static int run_multi_coordinator(Options opt) {
     const auto started=std::chrono::steady_clock::now();auto checkpoint=started,reported=started;
     std::cout<<"GNCWSV v"<<APP_VERSION<<" multi-mode "<<mode_selection_text(common.mode_mask)<<", base="<<common.base<<", candidates="<<initial<<", shared prime range=("<<boundary<<','<<common.max_prime<<"]\n";
     for(const auto& p:run.jobs)std::cout<<"mode "<<static_cast<int>(p.opt.mode)<<": "<<active_terms(p)<<" candidates\n";
-    save_multi(run,boundary); // A device/producer error cannot destroy the last safe input.
-    std::vector<std::unique_ptr<GpuSieve>> gpu(run.jobs.size());
+    save_multi(run,boundary);
+
+    struct FusedGroup {
+        std::vector<size_t> job_indices;
+        std::unique_ptr<FusedGpuSieve> gpu;
+    };
+    std::vector<FusedGroup> groups;
+    auto build_groups = [&]() {
+        groups.clear();
+#if GNCWSV_OPT_FUSE_MULTI
+        if ((common.base & 1u) != 0u) {
+            FusedGroup g_near, g_cw;
+            for (size_t i = 0; i < run.jobs.size(); ++i) {
+                if (active_terms(run.jobs[i]) == 0) continue;
+                if (mode_offset(run.jobs[i].opt.mode) != 0) g_near.job_indices.push_back(i);
+                else g_cw.job_indices.push_back(i);
+            }
+            if (!g_near.job_indices.empty()) groups.push_back(std::move(g_near));
+            if (!g_cw.job_indices.empty()) groups.push_back(std::move(g_cw));
+        } else {
+            FusedGroup g_all;
+            for (size_t i = 0; i < run.jobs.size(); ++i) {
+                if (active_terms(run.jobs[i]) != 0) g_all.job_indices.push_back(i);
+            }
+            if (!g_all.job_indices.empty()) groups.push_back(std::move(g_all));
+        }
+#else
+        for (size_t i = 0; i < run.jobs.size(); ++i) {
+            if (active_terms(run.jobs[i]) != 0) {
+                FusedGroup g; g.job_indices.push_back(i);
+                groups.push_back(std::move(g));
+            }
+        }
+#endif
+    };
+
     std::vector<uint64_t> remaining;for(const auto& p:run.jobs)remaining.push_back(active_terms(p));
     auto have_work=[&](){return std::any_of(remaining.begin(),remaining.end(),[](uint64_t n){return n!=0;});};
-    auto download=[&](){for(size_t m=0;m<gpu.size();++m)if(gpu[m])gpu[m]->download();};
+    auto group_remaining = [&](const FusedGroup& g) {
+        uint64_t sum = 0; for (size_t ji : g.job_indices) sum += remaining[ji]; return sum;
+    };
+    auto download_all = [&]() {
+        for (auto& g : groups) if (g.gpu) g.gpu->download();
+    };
+    double gpu_kernel_ms = 0.0, gpu_h2d_ms = 0.0;
+    uint64_t gpu_batches = 0;
+    auto retire_one_all = [&]() {
+        uint64_t done_p = 0; size_t done_cnt = 0;
+        for (auto& g : groups) {
+            if (g.gpu && g.gpu->in_flight() > 0) {
+                const auto c = g.gpu->retire_oldest();
+                for (size_t s = 0; s < g.job_indices.size(); ++s) {
+                    const size_t ji = g.job_indices[s];
+                    if (c.removed_per_mode[s] > remaining[ji]) fail("Multi-mode completion boundary mismatch");
+                    remaining[ji] -= c.removed_per_mode[s];
+                }
+                done_p = c.last_prime; done_cnt = c.prime_count;
+                gpu_kernel_ms += c.kernel_ms; gpu_h2d_ms += c.h2d_ms;
+            }
+        }
+        if (done_cnt > 0) { boundary = done_p; primes += done_cnt; ++gpu_batches; }
+    };
+    auto drain_all = [&]() {
+        for (;;) {
+            bool any = false;
+            for (auto& g : groups) if (g.gpu && g.gpu->in_flight() > 0) any = true;
+            if (!any) break;
+            retire_one_all();
+        }
+    };
+
     struct ProgressSample {
         std::chrono::steady_clock::time_point wall;
         uint64_t primes, boundary;
@@ -240,7 +337,12 @@ static int run_multi_coordinator(Options opt) {
     auto tick=[&](bool force) {
         const auto now=std::chrono::steady_clock::now();
         rates.push_back({now,primes,boundary});while(rates.size()>2 && rates[1].wall<now-std::chrono::seconds(60))rates.pop_front();
-        if(force || now-checkpoint>=std::chrono::seconds(common.checkpoint_seconds)) {download();save_multi(run,boundary);checkpoint=now;}
+        if(force || now-checkpoint>=std::chrono::seconds(common.checkpoint_seconds)) {
+            drain_all(); // CRITICAL FIX: always drain all streams before download() & save_multi()!
+            download_all();
+            save_multi(run,boundary);
+            checkpoint=now;
+        }
         if(!common.quiet && (force || now-reported>=std::chrono::seconds(common.progress_seconds))) {
             auto rate_start=rates.front().wall;long double base_primes=rates.front().primes;
             long double base_boundary=rates.front().boundary;
@@ -255,8 +357,6 @@ static int run_multi_coordinator(Options opt) {
             uint64_t live=run.tiny.size();for(auto n:remaining)live+=n;
             std::cout<<"p="<<boundary<<", "<<format_prime_rate(seconds>0?double(primes-base_primes)/seconds:0)<<", unique primes="<<primes<<", removed="<<initial-live<<", remaining="<<live;
             for(size_t m=0;m<run.jobs.size();++m)std::cout<<", m"<<static_cast<int>(run.jobs[m].opt.mode)<<'='<<remaining[m];
-            // ETA uses prime-value distance, not the count of tested primes.
-            // A resumed run starts at its saved common boundary.
             const double elapsed=std::chrono::duration<double>(now-started).count();
             const double range_rate=seconds>0?double(boundary-base_boundary)/seconds:0;
             const double eta=estimate_eta_seconds(boundary,common.max_prime,range_rate);
@@ -265,13 +365,11 @@ static int run_multi_coordinator(Options opt) {
                   <<percent_done(common.min_prime,common.max_prime,boundary)<<"% done";
             if(!have_work())timing<<", no pending sieve candidates, ETA 0s";
             else {
-                // Guard the integer conversion inside format_eta_duration.
                 timing<<", ETA "<<(std::isfinite(eta) && eta>=0 && eta<9.0e18?format_eta_duration(eta):"n/a");
                 const auto finish=format_eta_finish_time(eta);
                 if(!finish.empty())timing<<" (finish "<<finish<<')';
             }
-            std::cout<<timing.str();
-            std::cout<<'\n'<<std::flush;reported=now;
+            std::cout<<timing.str()<<'\n'<<std::flush;reported=now;
         }
     };
     if(!common.apply_and_exit && have_work() && boundary<common.max_prime) {
@@ -284,58 +382,69 @@ static int run_multi_coordinator(Options opt) {
             if(!g_interrupted && have_work())boundary=common.max_prime;
         } else {
             CUDA_CHECK(cudaSetDevice(common.device));
-            PrimeStream stream(boundary,common.max_prime,common.batch_primes,common.prime_mode,common.mr_switch_sqrt,common.segment_mib,common.prime_threads,common.prime_region_batches,common.prime_prefetch,common.cuda_streams,common.quiet);
-            if(!common.quiet)std::cout<<"Shared prime generator: "<<stream.description()<<"; one producer, per-mode CUDA worksets\n";
+            build_groups();
+            PrimeStream stream(boundary,common.max_prime,common.batch_primes,common.prime_mode,common.mr_switch_sqrt,common.segment_mib,common.prime_threads,common.prime_region_batches,common.prime_prefetch,common.cuda_streams,common.quiet,common.device);
+            if(!common.quiet)std::cout<<"Shared prime generator: "<<stream.description()<<"; fused GPU lattice groups="<<groups.size()<<"\n";
             PrimeBatchPipeline pipeline(stream,common.prime_prefetch);PrimeBatch batch;double producer_wait=0;
             while(!g_interrupted && have_work() && pipeline.next(batch,producer_wait)) {
-                for(size_t at=0;at<batch.count && !g_interrupted && have_work();) {
-                    if(batch.data[at]<=common.cpu_small_prime) {
-                        const uint64_t q=batch.data[at++];
-                        for(size_t m=0;m<run.jobs.size();++m)if(remaining[m])remaining[m]-=sieve_prime_host(run.jobs[m],q);
-                        boundary=q;++primes;tick(false);continue;
+                size_t at = 0;
+                while (at < batch.count && batch.data[at] <= common.cpu_small_prime && !g_interrupted && have_work()) {
+                    drain_all();
+                    const uint64_t q = batch.data[at++];
+                    for (size_t m = 0; m < run.jobs.size(); ++m) if (remaining[m]) remaining[m] -= sieve_prime_host(run.jobs[m], q);
+                    boundary = q; ++primes; tick(false);
+                }
+                if (at >= batch.count || g_interrupted || !have_work()) continue;
+
+                const size_t group_cap = common.gpu_prime_chunk ? static_cast<size_t>(common.gpu_prime_chunk) : (batch.count - at);
+                while (at < batch.count && !g_interrupted && have_work()) {
+                    bool need_init_or_rebuild = false;
+                    for (auto& g : groups) {
+                        const uint64_t gr = group_remaining(g);
+                        if (gr == 0) continue;
+                        if (!g.gpu || g.gpu->should_rebuild(gr)) need_init_or_rebuild = true;
                     }
-                    for(size_t m=0;m<gpu.size();++m)if(remaining[m]) {
-                        if(gpu[m]&&gpu[m]->should_rebuild_compact(remaining[m])) {gpu[m]->download();gpu[m].reset();}
-                        if(!gpu[m])gpu[m]=std::make_unique<GpuSieve>(run.jobs[m]);
-                    }
-                    size_t group_cap=common.gpu_prime_chunk;
-                    if(!group_cap) {
-                        group_cap=65536;
-                        for(size_t m=0;m<gpu.size();++m)if(remaining[m]&&!gpu[m]->validated_64k_group())group_cap=32768;
-                    }
-                    const size_t count=std::min<size_t>(batch.count-at,group_cap);
-                    // Keep up to cuda_streams chunks in flight across modes for true H2D/compute overlap!
-                    bool need_rebuild = false;
-                    for(size_t m=0;m<gpu.size();++m)if(remaining[m] && gpu[m] && gpu[m]->should_rebuild_compact(remaining[m])) need_rebuild = true;
-                    auto drain_one = [&]() {
-                        uint64_t done_p = 0;
-                        size_t done_cnt = 0;
-                        for(size_t m=0;m<gpu.size();++m)if(gpu[m] && gpu[m]->in_flight()>0) {
-                            const auto completed=gpu[m]->retire_oldest();
-                            if(completed.removed>remaining[m])fail("Multi-mode completion boundary mismatch");
-                            remaining[m]-=completed.removed;
-                            done_p=completed.last_prime; done_cnt=completed.prime_count;
+                    if (need_init_or_rebuild) {
+                        drain_all();
+                        for (auto& g : groups) {
+                            const uint64_t gr = group_remaining(g);
+                            if (gr == 0) { if (g.gpu) { g.gpu->download(); g.gpu.reset(); } continue; }
+                            if (g.gpu && g.gpu->should_rebuild(gr)) { g.gpu->download(); g.gpu.reset(); }
+                            if (!g.gpu) {
+                                std::vector<Problem*> ptrs;
+                                for (size_t ji : g.job_indices) if (remaining[ji]) ptrs.push_back(&run.jobs[ji]);
+                                if (!ptrs.empty()) {
+                                    g.job_indices.clear();
+                                    for (Problem* ptr : ptrs) g.job_indices.push_back(static_cast<size_t>(ptr - run.jobs.data()));
+                                    g.gpu = std::make_unique<FusedGpuSieve>(ptrs);
+                                }
+                            }
                         }
-                        if(done_cnt>0){ boundary=done_p; primes+=done_cnt; tick(false); }
-                    };
-                    if(need_rebuild) {
-                        while(true){ bool any=false; for(size_t m=0;m<gpu.size();++m)if(gpu[m]&&gpu[m]->in_flight()>0)any=true; if(!any)break; drain_one(); }
-                        for(size_t m=0;m<gpu.size();++m)if(remaining[m]&&gpu[m]&&gpu[m]->should_rebuild_compact(remaining[m])){gpu[m]->download();gpu[m].reset();gpu[m]=std::make_unique<GpuSieve>(run.jobs[m]);}
                     }
-                    for(size_t m=0;m<gpu.size();++m)if(remaining[m]&&gpu[m]&&gpu[m]->in_flight()>=gpu[m]->capacity()){ drain_one(); break; }
-                    for(size_t m=0;m<gpu.size();++m)if(remaining[m]) gpu[m]->submit(batch,at,count);
-                    at+=count;
-                    if(at>=batch.count || g_interrupted || !have_work()) {
-                        while(true){ bool any=false; for(size_t m=0;m<gpu.size();++m)if(gpu[m]&&gpu[m]->in_flight()>0)any=true; if(!any)break; drain_one(); }
-                    }
+
+                    bool full = false;
+                    for (auto& g : groups) if (g.gpu && g.gpu->in_flight() >= g.gpu->capacity()) full = true;
+                    if (full) { retire_one_all(); tick(false); }
+
+                    const size_t count = std::min<size_t>(batch.count - at, group_cap);
+                    for (auto& g : groups) if (g.gpu && group_remaining(g) > 0) g.gpu->submit(batch, at, count);
+                    at += count;
                 }
             }
+            drain_all();
             if(!g_interrupted && have_work())boundary=common.max_prime;
         }
     }
-    download();tick(true);
+    drain_all();
+    download_all();
+    tick(true);
     uint64_t factors=0;for(const auto& p:run.jobs)factors+=write_factors(p);
-    std::cout<<(g_interrupted?"Interrupted":"Finished")<<"; common p="<<boundary<<", unique primes="<<primes<<", remaining="<<multi_active(run)<<", seconds="<<std::chrono::duration<double>(std::chrono::steady_clock::now()-started).count()<<"\n";
+    std::cout<<(g_interrupted?"Interrupted":"Finished")<<"; common p="<<boundary<<", unique primes="<<primes<<", remaining="<<multi_active(run)<<", seconds="<<std::fixed<<std::setprecision(3)<<std::chrono::duration<double>(std::chrono::steady_clock::now()-started).count();
+    if (gpu_batches > 0 && gpu_kernel_ms > 0.0) {
+        std::cout << ", kernel=" << std::setprecision(3) << (gpu_kernel_ms / 1000.0) << "s ("
+                  << std::setprecision(2) << (static_cast<double>(primes) / (gpu_kernel_ms / 1000.0) / 1.0e6) << "M p/s)";
+    }
+    std::cout << "\n";
     std::cout<<"Saved all modes to "<<common.output_terms<<"; factors written="<<factors<<"\n";
     return 0;
 }

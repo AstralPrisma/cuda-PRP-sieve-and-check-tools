@@ -56,11 +56,47 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
+#include <io.h>
+#ifdef near
+#undef near
+#endif
+#ifdef far
+#undef far
+#endif
+#ifdef small
+#undef small
+#endif
 #elif defined(__unix__) || defined(__APPLE__)
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <unistd.h>
+#endif
+
+// Round 1/2 micro-optimization feature toggles (for bundling + Leave-One-Out ablation)
+#ifndef GNCWSV_OPT_FUSE_MULTI
+#define GNCWSV_OPT_FUSE_MULTI 1
+#endif
+#ifndef GNCWSV_OPT_BARRETT5
+#define GNCWSV_OPT_BARRETT5 1
+#endif
+#ifndef GNCWSV_OPT_SHOUP
+#define GNCWSV_OPT_SHOUP 1
+#endif
+#ifndef GNCWSV_OPT_HOT_SLOTS
+#define GNCWSV_OPT_HOT_SLOTS 6
+#endif
+#ifndef GNCWSV_OPT_BRIDGE_ONLY
+#define GNCWSV_OPT_BRIDGE_ONLY 0
+#endif
+#ifndef GNCWSV_OPT_DENSE_ILP2
+#define GNCWSV_OPT_DENSE_ILP2 1
+#endif
+#ifndef GNCWSV_OPT_LUT2
+#define GNCWSV_OPT_LUT2 1
 #endif
 #if defined(_MSC_VER) && defined(_M_X64)
 #include <intrin.h>
@@ -70,8 +106,8 @@ namespace gncw_cuda {
 constexpr uint64_t PMAX_MAX = (UINT64_C(1) << 62) - 1;
 constexpr uint32_t BMAX_MAX = (UINT32_C(1) << 31);
 constexpr uint64_t AMAX_MAX = UINT64_C(0xfffffffe); // keeps a+1 in uint32 range
-constexpr const char* APP_VERSION = "1.2.0";
-constexpr const char* BUILD_ID = "20260920-local-fast44-groups";
+constexpr const char* APP_VERSION = "1.3.0";
+constexpr const char* BUILD_ID = "20261219-fused-barrett5-shoup64";
 enum class PrimeMode : int { Auto = 0, PrimeSieve, Segmented, MillerRabin };
 enum class GncwMode : int {
     Unknown = 0,
@@ -120,7 +156,7 @@ struct Options {
     uint64_t mr_switch_sqrt = 100000000;
     uint32_t prime_prefetch = 16;
     uint32_t prime_threads = 0;
-    uint32_t prime_region_batches = 12;
+    uint32_t prime_region_batches = 4;
     uint32_t cuda_streams = 2;
     uint32_t progress_seconds = 60;
     bool verify_factors = false;
@@ -128,6 +164,8 @@ struct Options {
 
     bool help = false;
     bool version = false;
+    bool engine_info = false;
+    bool selftest = false;
 };
 
 struct Problem {
@@ -142,8 +180,36 @@ struct Problem {
 
 static volatile std::sig_atomic_t g_interrupted = 0;
 
-static void handle_interrupt(int) {
+static void handle_interrupt(int sig) {
     g_interrupted = 1;
+#if defined(_WIN32)
+    std::signal(sig, handle_interrupt);
+#else
+    (void)sig;
+#endif
+}
+
+#if defined(_WIN32)
+static BOOL WINAPI win_console_ctrl_handler(DWORD ctrl_type) {
+    if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT || ctrl_type == CTRL_CLOSE_EVENT) {
+        g_interrupted = 1;
+        return TRUE;
+    }
+    return FALSE;
+}
+#endif
+
+static void install_signal_handlers() {
+    std::signal(SIGINT, handle_interrupt);
+#ifdef SIGTERM
+    std::signal(SIGTERM, handle_interrupt);
+#endif
+#ifdef SIGBREAK
+    std::signal(SIGBREAK, handle_interrupt);
+#endif
+#if defined(_WIN32)
+    SetConsoleCtrlHandler(win_console_ctrl_handler, TRUE);
+#endif
 }
 
 [[noreturn]] void fail(const std::string& msg) {
@@ -294,6 +360,8 @@ static void parse_options(int argc, char** argv, Options& o) {
         std::string arg = argv[i];
         if (arg == "-h" || arg == "--help") { o.help = true; continue; }
         if (arg == "--version") { o.version = true; continue; }
+        if (arg == "--engine-info") { o.engine_info = true; continue; }
+        if (arg == "--selftest") { o.selftest = true; continue; }
         if (arg == "--applyandexit") { o.apply_and_exit = true; continue; }
         if (arg == "--verify") { o.verify_factors = true; continue; }
         if (arg == "--quiet") { o.quiet = true; continue; }
@@ -511,30 +579,6 @@ static uint64_t active_terms(const Problem& p) {
     return count_bits(p.term_bits);
 }
 
-static std::vector<uint32_t> collect_active_indices(const Problem& p) {
-    if (p.candidate_count > static_cast<uint64_t>(UINT32_MAX))
-        fail("Internal candidate lattice exceeds compact-index range");
-    std::vector<uint32_t> out;
-    out.reserve(static_cast<size_t>(active_terms(p)));
-    for (size_t wi = 0; wi < p.term_bits.size(); ++wi) {
-        uint32_t word = p.term_bits[wi];
-        while (word) {
-            uint32_t bit = 0;
-#if defined(_MSC_VER)
-            unsigned long b = 0;
-            _BitScanForward(&b, word);
-            bit = static_cast<uint32_t>(b);
-#else
-            bit = static_cast<uint32_t>(__builtin_ctz(word));
-#endif
-            const uint64_t idx = static_cast<uint64_t>(wi) * 32ULL + bit;
-            if (idx < p.candidate_count) out.push_back(static_cast<uint32_t>(idx));
-            word &= word - 1U;
-        }
-    }
-    return out;
-}
-
 static bool a_to_index(const Problem& p, uint64_t a, uint64_t& idx) {
     if (a < p.opt.min_a || a > p.opt.max_a) return false;
     uint64_t d = a - p.opt.min_a;
@@ -591,11 +635,35 @@ static uint64_t exponent_for_a(const Problem& p, uint64_t a) {
     return a - 1;
 }
 
+static void append_u64_dec(std::string& dst, uint64_t v) {
+    char buf[24];
+    int n = 0;
+    do { buf[n++] = static_cast<char>('0' + (v % 10ULL)); v /= 10ULL; } while (v != 0ULL);
+    while (n > 0) dst.push_back(buf[--n]);
+}
+
+static void append_term_line(std::string& dst, uint64_t a, uint32_t base, uint64_t exp_val, int sign) {
+    append_u64_dec(dst, a);
+    dst.push_back('*');
+    append_u64_dec(dst, base);
+    dst.push_back('^');
+    append_u64_dec(dst, exp_val);
+    dst.push_back(sign > 0 ? '+' : '-');
+    dst.push_back('1');
+    dst.push_back('\n');
+}
+
 static std::string term_text(const Problem& p, uint64_t a) {
-    std::ostringstream oss;
-    oss << a << '*' << p.opt.base << '^' << exponent_for_a(p, a)
-        << (mode_sign(p.opt.mode) > 0 ? "+1" : "-1");
-    return oss.str();
+    std::string s;
+    s.reserve(40);
+    append_u64_dec(s, a);
+    s.push_back('*');
+    append_u64_dec(s, p.opt.base);
+    s.push_back('^');
+    append_u64_dec(s, exponent_for_a(p, a));
+    s.push_back(mode_sign(p.opt.mode) > 0 ? '+' : '-');
+    s.push_back('1');
+    return s;
 }
 
 // ------------------------- exact host modular arithmetic -------------------------
@@ -608,6 +676,7 @@ static uint64_t mul_mod_host(uint64_t a, uint64_t b, uint64_t m) {
 #if defined(_MSC_VER) && defined(_M_X64)
     uint64_t hi = 0;
     uint64_t lo = _umul128(a, b, &hi);
+    if (hi >= m) hi %= m;
     uint64_t rem = 0;
     (void)_udiv128(hi, lo, m, &rem);
     return rem;
@@ -1036,7 +1105,7 @@ public:
         uint64_t* replacement = nullptr;
         CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&replacement),
                                  grown * sizeof(uint64_t),
-                                 cudaHostAllocDefault));
+                                 cudaHostAllocPortable));
         std::memcpy(replacement, region.ptr, region.count * sizeof(uint64_t));
         CUDA_CHECK(cudaFreeHost(region.ptr));
         size_t old_capacity = region.capacity;
@@ -1079,7 +1148,7 @@ private:
             fail("Pinned prime-region allocation overflow");
         CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&region.ptr),
                                  initial_capacity_ * sizeof(uint64_t),
-                                 cudaHostAllocDefault));
+                                 cudaHostAllocPortable));
         region.capacity = initial_capacity_;
         {
             std::lock_guard<std::mutex> lock(mu_);
@@ -1117,13 +1186,13 @@ public:
                 PrimeMode requested, uint64_t mr_switch_sqrt, uint32_t segment_mib,
                 uint32_t requested_prime_threads, uint32_t prime_region_batches,
                 uint32_t prime_prefetch, uint32_t cuda_streams,
-                bool quiet)
+                bool quiet, int cuda_device = 0)
         : pmin_(pmin), pmax_(pmax), batch_size_(batch_size),
           segment_mib_(segment_mib),
           ps_region_batches_(std::max<uint32_t>(1, prime_region_batches)),
           prime_prefetch_(std::max<uint32_t>(1, prime_prefetch)),
           cuda_streams_(std::max<uint32_t>(1, cuda_streams)),
-          quiet_(quiet) {
+          quiet_(quiet), cuda_device_(cuda_device) {
         uint64_t root = isqrt_u64(pmax_);
         unsigned hardware_threads = std::thread::hardware_concurrency();
         if (hardware_threads == 0) hardware_threads = 1;
@@ -1148,7 +1217,7 @@ public:
                 // staging memcpy.  Additional pool entries cover batches
                 // already queued for the consumer and CUDA streams whose H2D
                 // copies are still in flight.
-                ps_max_outstanding_regions_ = std::max<size_t>(1, prime_threads_);
+                ps_max_outstanding_regions_ = std::max<size_t>(2, prime_threads_) + 2;
                 size_t queued_regions =
                     (static_cast<size_t>(prime_prefetch_) + ps_region_batches_ - 1) /
                     ps_region_batches_;
@@ -1326,6 +1395,7 @@ private:
     }
 
     void primesieve_worker() {
+        (void)cudaSetDevice(cuda_device_);
         PrimeSieveIteratorAbi it{};
         bool initialized = false;
         try {
@@ -1364,15 +1434,13 @@ private:
                     result->ptr[result->count++] = q;
                 }
 
+                bool wake = false;
                 {
                     std::lock_guard<std::mutex> lock(ps_mu_);
                     ps_completed_regions_.emplace(region.id, std::move(result));
+                    wake = (region.id == ps_next_consume_id_);
                 }
-                ps_cv_ready_.notify_all();
-                // A completed region still counts as outstanding until every
-                // batch in that region has been handed to the consumer.  This
-                // bounds memory while keeping one region of look-ahead.
-                ps_cv_work_.notify_all();
+                if (wake) ps_cv_ready_.notify_one();
             }
         } catch (...) {
             std::lock_guard<std::mutex> lock(ps_mu_);
@@ -1394,7 +1462,7 @@ private:
         }
         ps_current_region_.reset();
         ps_current_region_offset_ = 0;
-        ps_cv_work_.notify_all();
+        ps_cv_work_.notify_one();
     }
 
     bool next_primesieve_batch(PrimeBatch& batch) {
@@ -1426,6 +1494,7 @@ private:
                        (ps_assign_low_ > pmax_ && ps_outstanding_regions_ == 0);
             });
             if (ps_error_) std::rethrow_exception(ps_error_);
+            if (ps_stop_ || g_interrupted) return false;
 
             auto it = ps_completed_regions_.find(ps_next_consume_id_);
             if (it == ps_completed_regions_.end()) {
@@ -1556,6 +1625,7 @@ private:
     uint32_t prime_prefetch_ = 32;
     uint32_t cuda_streams_ = 2;
     bool quiet_;
+    int cuda_device_ = 0;
     PrimeMode mode_ = PrimeMode::Auto;
 
     std::unique_ptr<PrimeSieveRuntime> ps_;
@@ -1685,28 +1755,65 @@ static GncwMode mode_from_offset_sign(int offset, int sign) {
     fail("Internal invalid offset/sign pair");
 }
 
-static ParsedExpression parse_expression_line(const std::string& raw, uint64_t line_number = 0) {
-    std::string line = raw;
-    size_t comment = line.find("//");
-    if (comment != std::string::npos) line.resize(comment);
-    line = trim(line);
+static bool scan_u64_dec(const char*& p, const char* end, uint64_t& out) {
+    while (p < end && (*p == ' ' || *p == '\t')) ++p;
+    if (p >= end || *p < '0' || *p > '9') return false;
+    uint64_t v = 0;
+    while (p < end && *p >= '0' && *p <= '9') {
+        uint32_t d = static_cast<uint32_t>(*p - '0');
+        if (v > (std::numeric_limits<uint64_t>::max() - d) / 10) return false;
+        v = v * 10 + d;
+        ++p;
+    }
+    out = v;
+    return true;
+}
 
-    std::smatch m;
-    static const std::regex re(
-        R"(^\s*(\d+)\s*\*\s*(\d+)\s*\^\s*(\d+)\s*([+-])\s*1\s*$)",
-        std::regex::icase);
-    if (!std::regex_match(line, m, re)) {
+static ParsedExpression parse_expression_line(const std::string& raw, uint64_t line_number = 0) {
+    const char* p = raw.data();
+    const char* end = p + raw.size();
+    for (const char* q = p; q + 1 < end; ++q) {
+        if (q[0] == '/' && q[1] == '/') { end = q; break; }
+    }
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) ++p;
+    while (end > p && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r' || end[-1] == '\n')) --end;
+
+    auto bad = [&]() {
         std::ostringstream oss;
         if (line_number) oss << "line " << line_number << ": ";
         oss << "expected full expression like 879536*3^879537-1, got '" << raw << "'";
         fail(oss.str());
-    }
+    };
+
+    uint64_t a_val = 0, b_val = 0, e_val = 0;
+    if (!scan_u64_dec(p, end, a_val)) bad();
+    while (p < end && (*p == ' ' || *p == '\t')) ++p;
+    if (p >= end || *p != '*') bad();
+    ++p;
+    if (!scan_u64_dec(p, end, b_val)) bad();
+    while (p < end && (*p == ' ' || *p == '\t')) ++p;
+    if (p >= end || *p != '^') bad();
+    ++p;
+    if (!scan_u64_dec(p, end, e_val)) bad();
+    while (p < end && (*p == ' ' || *p == '\t')) ++p;
+    if (p >= end || (*p != '+' && *p != '-')) bad();
+    const int sign = (*p == '+') ? +1 : -1;
+    ++p;
+    while (p < end && (*p == ' ' || *p == '\t')) ++p;
+    if (p >= end || *p != '1') bad();
+    ++p;
+    while (p < end && (*p == ' ' || *p == '\t')) ++p;
+    if (p != end) bad();
+
+    if (a_val < 1 || a_val > AMAX_MAX) fail("a out of range");
+    if (b_val < 2 || b_val > BMAX_MAX) fail("base out of range");
+    if (e_val > UINT64_C(0xffffffff)) fail("exponent out of range");
 
     ParsedExpression x;
-    x.a = parse_u64(m[1].str(), 1, AMAX_MAX, "a");
-    x.base = static_cast<uint32_t>(parse_u64(m[2].str(), 2, BMAX_MAX, "base"));
-    x.exponent = parse_u64(m[3].str(), 0, UINT64_C(0xffffffff), "exponent");
-    x.sign = (m[4].str() == "+") ? +1 : -1;
+    x.a = a_val;
+    x.base = static_cast<uint32_t>(b_val);
+    x.exponent = e_val;
+    x.sign = sign;
 
     int offset = 0;
     if (x.exponent == x.a) offset = 0;
@@ -1715,13 +1822,13 @@ static ParsedExpression parse_expression_line(const std::string& raw, uint64_t l
     else {
         std::ostringstream oss;
         if (line_number) oss << "line " << line_number << ": ";
-        oss << "exponent must be a, a+1, or a-1: " << line;
+        oss << "exponent must be a, a+1, or a-1: " << raw;
         fail(oss.str());
     }
     if (offset == -1 && x.a < 2) {
         std::ostringstream oss;
         if (line_number) oss << "line " << line_number << ": ";
-        oss << "2nd-kind Near Cullen/Woodall requires a>=2 (positive exponent): " << line;
+        oss << "2nd-kind Near Cullen/Woodall requires a>=2 (positive exponent): " << raw;
         fail(oss.str());
     }
     x.mode = mode_from_offset_sign(offset, x.sign);
@@ -1957,106 +2064,96 @@ static void apply_factor_file(Problem& p) {
 
 // ------------------------- CUDA exact modular arithmetic -------------------------
 
-struct Mont64 {
-    uint64_t mod;
-    uint64_t ninv;
-    uint64_t r2;
-    uint64_t rmod;
+struct BaseDivMagic {
+    uint64_t magic = 0;
+    uint32_t shift = 0;
 };
 
-__device__ __forceinline__ uint64_t d_add_mod(uint64_t a, uint64_t b, uint64_t m) {
-    return (a >= m - b) ? (a - (m - b)) : (a + b);
+static BaseDivMagic make_base_div_magic(uint32_t d) {
+    BaseDivMagic out{};
+    if (d < 2u) return out;
+    if ((d & (d - 1u)) == 0u) {
+        uint32_t l = 0;
+        while ((UINT32_C(1) << l) < d) ++l;
+        out.magic = UINT64_C(1) << 63;
+        out.shift = l - 1u;
+        return out;
+    }
+    uint32_t l = 0;
+    while ((UINT64_C(1) << (l + 1u)) < d) ++l;
+    uint64_t q = 0;
+    uint64_t rem = UINT64_C(1) << l;
+    const uint64_t lo = static_cast<uint64_t>(d - 1u);
+    for (int bit = 63; bit >= 0; --bit) {
+        rem = (rem << 1) | ((lo >> bit) & 1ULL);
+        if (rem >= d) {
+            rem -= d;
+            q |= (UINT64_C(1) << bit);
+        }
+    }
+    out.magic = q;
+    out.shift = l;
+    return out;
 }
 
-__device__ __forceinline__ uint64_t d_mont_ninv(uint64_t n) {
-    uint64_t x = 1;
-#pragma unroll
-    for (int i = 0; i < 6; ++i) x *= 2 - n * x;
-    return 0 - x;
+static uint32_t host_inv_u32(uint32_t a, uint32_t m) {
+    if (a == 0u || m <= 1u) return 0u;
+    uint32_t r = m, nr = a;
+    uint32_t t = 0u, nt = 1u;
+    bool odd = false;
+    while (nr != 0u) {
+        const uint32_t q = r / nr;
+        const uint32_t rem = r - q * nr;
+        r = nr; nr = rem;
+        const uint32_t next_t = t + q * nt;
+        t = nt; nt = next_t;
+        odd = !odd;
+    }
+    if (r != 1u) return 0u;
+    return odd ? t : (m - t);
 }
 
-__device__ __forceinline__ uint64_t d_mont_mul(uint64_t a, uint64_t b, const Mont64& c) {
-    uint64_t lo = a * b;
-    uint64_t hi = __umul64hi(a, b);
-    uint64_t m = lo * c.ninv;
-    uint64_t mlo = m * c.mod;
-    uint64_t mhi = __umul64hi(m, c.mod);
-    uint64_t sumlo = lo + mlo;
-    uint64_t carry = (sumlo < lo);
-    uint64_t u = hi + mhi + carry;
-    if (u >= c.mod) u -= c.mod;
-    return u;
+__device__ __forceinline__ float d_rcp_approx(float x) {
+    float y;
+    asm("rcp.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
 }
 
-// Sparse-path Montgomery multiplier specialized for moduli below 2^62.
-// It keeps the same R=2^64 representation as d_mont_mul(), but performs
-// the product and REDC as two 32-bit limbs.  On NVIDIA GPUs this maps the
-// multiplications to mul.wide.u32 instead of the much lower-throughput
-// general 64x64 high-half path.
-__device__ __forceinline__ uint64_t d_mont_mul_2x32(uint64_t a, uint64_t b, const Mont64& c) {
+__device__ __forceinline__ uint64_t d_mont64_ninv(uint64_t n) {
+    uint32_t x32 = (3u * static_cast<uint32_t>(n)) ^ 2u;
+    x32 *= 2u - static_cast<uint32_t>(n) * x32;
+    x32 *= 2u - static_cast<uint32_t>(n) * x32;
+    x32 *= 2u - static_cast<uint32_t>(n) * x32;
+    uint64_t x = static_cast<uint64_t>(x32);
+    x *= 2ULL - n * x;
+    return 0ULL - x;
+}
+
+__device__ __forceinline__ uint64_t mm64_mul(uint64_t a, uint64_t b, uint64_t p, uint64_t ni64) {
+    const uint64_t lo = a * b;
+    const uint64_t hi = __umul64hi(a, b);
+    const uint64_t t = lo * ni64;
+    const uint64_t th = __umul64hi(t, p);
+    const uint64_t v = hi + th + static_cast<uint64_t>(lo != 0ULL);
+    return (v >= p) ? (v - p) : v;
+}
+
+__device__ __forceinline__ uint64_t mm64_red(uint64_t a, uint64_t p, uint64_t ni64) {
+    const uint64_t t = a * ni64;
+    const uint64_t th = __umul64hi(t, p);
+    const uint64_t v = th + static_cast<uint64_t>(a != 0ULL);
+    return (v >= p) ? (v - p) : v;
+}
+
+// Exact 8-byte Montgomery multiply for p < 2^44 (a, b < p -> exact result in [0, p))
+__device__ __forceinline__ uint64_t mm44_mul(uint64_t a, uint64_t b, uint64_t p, uint32_t ni32) {
     const uint32_t a0 = static_cast<uint32_t>(a);
     const uint32_t a1 = static_cast<uint32_t>(a >> 32);
     const uint32_t b0 = static_cast<uint32_t>(b);
     const uint32_t b1 = static_cast<uint32_t>(b >> 32);
-    const uint32_t n0 = static_cast<uint32_t>(c.mod);
-    const uint32_t n1 = static_cast<uint32_t>(c.mod >> 32);
-    const uint32_t ni = static_cast<uint32_t>(c.ninv);
+    const uint32_t n0 = static_cast<uint32_t>(p);
+    const uint32_t n1 = static_cast<uint32_t>(p >> 32);
 
-    const uint64_t p00 = static_cast<uint64_t>(a0) * b0;
-    const uint64_t p01 = static_cast<uint64_t>(a0) * b1;
-    const uint64_t p10 = static_cast<uint64_t>(a1) * b0;
-    const uint64_t p11 = static_cast<uint64_t>(a1) * b1;
-
-    uint32_t t0 = static_cast<uint32_t>(p00);
-    const uint64_t s1 = (p00 >> 32) + static_cast<uint32_t>(p01) + static_cast<uint32_t>(p10);
-    uint32_t t1 = static_cast<uint32_t>(s1);
-    const uint64_t s2 = (p01 >> 32) + (p10 >> 32) + static_cast<uint32_t>(p11) + (s1 >> 32);
-    uint32_t t2 = static_cast<uint32_t>(s2);
-    const uint64_t s3 = (p11 >> 32) + (s2 >> 32);
-    uint32_t t3 = static_cast<uint32_t>(s3);
-    uint32_t t4 = static_cast<uint32_t>(s3 >> 32);
-
-    uint32_t m = static_cast<uint32_t>(static_cast<uint64_t>(t0) * ni);
-    uint64_t u = static_cast<uint64_t>(t0) + static_cast<uint64_t>(m) * n0;
-    uint64_t carry = u >> 32;
-    u = static_cast<uint64_t>(t1) + static_cast<uint64_t>(m) * n1 + carry;
-    t1 = static_cast<uint32_t>(u); carry = u >> 32;
-    u = static_cast<uint64_t>(t2) + carry; t2 = static_cast<uint32_t>(u); carry = u >> 32;
-    u = static_cast<uint64_t>(t3) + carry; t3 = static_cast<uint32_t>(u); carry = u >> 32;
-    u = static_cast<uint64_t>(t4) + carry; t4 = static_cast<uint32_t>(u);
-
-    m = static_cast<uint32_t>(static_cast<uint64_t>(t1) * ni);
-    u = static_cast<uint64_t>(t1) + static_cast<uint64_t>(m) * n0;
-    carry = u >> 32;
-    u = static_cast<uint64_t>(t2) + static_cast<uint64_t>(m) * n1 + carry;
-    t2 = static_cast<uint32_t>(u); carry = u >> 32;
-    u = static_cast<uint64_t>(t3) + carry; t3 = static_cast<uint32_t>(u); carry = u >> 32;
-    u = static_cast<uint64_t>(t4) + carry; t4 = static_cast<uint32_t>(u);
-
-    // For this program c.mod < 2^62 and a,b < c.mod, so REDC(a*b) < 2*c.mod
-    // and therefore the quotient after the two 32-bit reductions fits in 64 bits.
-    uint64_t r = static_cast<uint64_t>(t2) | (static_cast<uint64_t>(t3) << 32);
-    if (r >= c.mod) r -= c.mod;
-    return r;
-}
-
-// Sparse fast path for p < 2^44.  In this range every Montgomery residue is
-// also below 2^44, so a*b < 2^88.  The generic 2x32 routine above carries
-// five 32-bit limbs to remain valid up to p < 2^62; here the product has only
-// three live limbs.  Two radix-2^32 REDC steps can therefore be collapsed to
-// short 64-bit accumulators without t3/t4 bookkeeping.  All multiplies are
-// 32x32 (or narrower) promoted to uint64_t, so nvcc maps them to the native
-// wide-u32 integer path.
-__device__ __forceinline__ uint64_t d_mont_mul_fast44(uint64_t a, uint64_t b, const Mont64& c) {
-    const uint32_t a0 = static_cast<uint32_t>(a);
-    const uint32_t a1 = static_cast<uint32_t>(a >> 32);  // <= 12 bits
-    const uint32_t b0 = static_cast<uint32_t>(b);
-    const uint32_t b1 = static_cast<uint32_t>(b >> 32);  // <= 12 bits
-    const uint32_t n0 = static_cast<uint32_t>(c.mod);
-    const uint32_t n1 = static_cast<uint32_t>(c.mod >> 32); // <= 12 bits
-    const uint32_t ni = static_cast<uint32_t>(c.ninv);
-
-    // T = a*b = t0 + t1*B + t2*B^2, B=2^32.  Since a,b<2^44, t3=0.
     const uint64_t p00 = static_cast<uint64_t>(a0) * b0;
     const uint64_t cross = (p00 >> 32)
                          + static_cast<uint64_t>(a0) * b1
@@ -2065,8 +2162,7 @@ __device__ __forceinline__ uint64_t d_mont_mul_fast44(uint64_t a, uint64_t b, co
     uint32_t t1 = static_cast<uint32_t>(cross);
     uint64_t t2 = (cross >> 32) + static_cast<uint64_t>(a1) * b1;
 
-    // First REDC limb: t0 + m0*n0 == 0 (mod B).
-    const uint32_t m0 = static_cast<uint32_t>(static_cast<uint64_t>(t0) * ni);
+    const uint32_t m0 = t0 * ni32;
     const uint64_t u0 = static_cast<uint64_t>(t0) + static_cast<uint64_t>(m0) * n0;
     const uint64_t u1 = static_cast<uint64_t>(t1)
                       + static_cast<uint64_t>(m0) * n1
@@ -2074,531 +2170,846 @@ __device__ __forceinline__ uint64_t d_mont_mul_fast44(uint64_t a, uint64_t b, co
     t1 = static_cast<uint32_t>(u1);
     t2 += (u1 >> 32);
 
-    // Second REDC limb.  After this division by B the result fits in <2*p.
-    const uint32_t m1 = static_cast<uint32_t>(static_cast<uint64_t>(t1) * ni);
+    const uint32_t m1 = t1 * ni32;
     const uint64_t v0 = static_cast<uint64_t>(t1) + static_cast<uint64_t>(m1) * n0;
     uint64_t r = t2 + static_cast<uint64_t>(m1) * n1 + (v0 >> 32);
-    if (r >= c.mod) r -= c.mod;
+    if (r >= p) r -= p;
     return r;
 }
 
-template <bool FAST44>
-__device__ __forceinline__ uint64_t d_sparse_mont_mul(uint64_t a, uint64_t b, const Mont64& c) {
-    if constexpr (FAST44) return d_mont_mul_fast44(a, b, c);
-    else return d_mont_mul_2x32(a, b, c);
-}
-
-template <bool FAST44>
-__device__ __forceinline__ uint64_t d_sparse_mont_pow_rep(uint64_t x, uint64_t e, const Mont64& c) {
-    uint64_t r = c.rmod;
+__device__ __forceinline__ uint64_t d_pow_mont44(uint64_t x, uint64_t e, uint64_t rmod, uint64_t p, uint32_t ni32) {
+    uint64_t r = rmod;
     while (e) {
-        if (e & 1ULL) r = d_sparse_mont_mul<FAST44>(r, x, c);
+        if (e & 1ULL) r = mm44_mul(r, x, p, ni32);
         e >>= 1;
-        if (e) x = d_sparse_mont_mul<FAST44>(x, x, c);
+        if (e) x = mm44_mul(x, x, p, ni32);
     }
     return r;
 }
 
-__device__ __forceinline__ uint64_t d_mont_pow_rep_2x32(uint64_t x, uint64_t e, const Mont64& c) {
-    uint64_t r = c.rmod;
-    while (e) {
-        if (e & 1ULL) r = d_mont_mul_2x32(r, x, c);
-        e >>= 1;
-        if (e) x = d_mont_mul_2x32(x, x, c);
-    }
-    return r;
+// Carry-safe 64-bit Shoup lazy mul (GFNSV 1.6 exact __umul64hi, exact for ALL p < 2^62!)
+__device__ __forceinline__ uint64_t shoup64_lazy1(uint64_t r, uint64_t c, uint64_t w, uint64_t neg_p) {
+    const uint64_t q = __umul64hi(r, w);
+    return r * c + q * neg_p;
 }
 
-__device__ __forceinline__ Mont64 d_make_mont(uint64_t p) {
-    Mont64 c;
-    c.mod = p;
-    c.ninv = d_mont_ninv(p);
-    c.rmod = (uint64_t(0) - p) % p; // 2^64 mod p
-    // 4 doublings (2^68 mod p) + 4 Montgomery squarings (2^128 mod p) instead of 64 serial doublings!
-    uint64_t x = c.rmod;
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) x = d_add_mod(x, x, p);
-    if (p < (UINT64_C(1) << 44)) {
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) x = d_mont_mul_fast44(x, x, c);
+// 5-mul-IMAD Small-c Barrett lazy step (proven closed on [0, 2*p) for c <= 2^27 and p * c < 2^63!)
+__device__ __forceinline__ uint64_t barrett5_lazy(
+    uint64_t r, uint32_t c32, uint32_t sh_b, uint32_t inv32, uint64_t neg_p) {
+    const uint64_t v = r * static_cast<uint64_t>(c32);
+    const uint32_t vh = static_cast<uint32_t>(v >> sh_b);
+    const uint32_t q = __umulhi(vh, inv32);
+    return v + static_cast<uint64_t>(q) * neg_p;
+}
+
+__device__ __forceinline__ uint64_t barrett5_exact(
+    uint64_t r, uint32_t c32, uint32_t sh_b, uint32_t inv32, uint64_t p, uint64_t neg_p) {
+    uint64_t res = barrett5_lazy(r, c32, sh_b, inv32, neg_p);
+    if (res >= p) res -= p;
+    return res;
+}
+
+__device__ __forceinline__ uint64_t newton64_x2(uint64_t p, int& out_s) {
+    const int s = __clzll(p);
+    out_s = s;
+    const uint64_t dn = p << s;
+    const uint32_t d_hi = static_cast<uint32_t>(dn >> 32);
+    const uint32_t d_lo = static_cast<uint32_t>(dn);
+    const uint32_t x0 = static_cast<uint32_t>(d_rcp_approx(static_cast<float>(d_hi)) * 4611686018427387904.0f);
+    const uint64_t p1 = static_cast<uint64_t>(d_hi) * x0 + ((static_cast<uint64_t>(d_lo) * x0) >> 32);
+    const int64_t e1 = static_cast<int64_t>((UINT64_C(1) << 62) - p1);
+    const int64_t corr1 = (static_cast<int64_t>(x0) * (e1 >> 10)) >> 19;
+    const uint64_t x1 = (static_cast<uint64_t>(x0) << 33) + static_cast<uint64_t>(corr1);
+    const uint64_t p2 = __umul64hi(dn, x1);
+    const int64_t e2 = static_cast<int64_t>((UINT64_C(1) << 63) - p2);
+    const bool neg2 = (e2 < 0);
+    const uint64_t ae2 = neg2 ? static_cast<uint64_t>(-e2) : static_cast<uint64_t>(e2);
+    const uint64_t delta2 = __umul64hi(x1, ae2 << 1);
+    return neg2 ? (x1 - delta2) : (x1 + delta2);
+}
+
+__device__ __forceinline__ uint64_t newton64_to_mont(uint64_t a, uint64_t p, uint64_t x2, int s) {
+    if (a == 0ULL) return 0ULL;
+    const uint64_t u = a << s;
+    const uint64_t u_lo = u * x2;
+    const uint64_t q = (__umul64hi(u, x2) << 1) | (u_lo >> 63);
+    int64_t rem_s = static_cast<int64_t>(UINT64_C(0) - q * p);
+    if (rem_s < 0) {
+        do { rem_s += static_cast<int64_t>(p); } while (rem_s < 0);
+    } else if (rem_s >= static_cast<int64_t>(p)) {
+        do { rem_s -= static_cast<int64_t>(p); } while (rem_s >= static_cast<int64_t>(p));
+    }
+    return static_cast<uint64_t>(rem_s);
+}
+
+__device__ __forceinline__ uint64_t newton64_shoup_q(uint64_t a, uint64_t p, uint64_t x2, int s) {
+    if (a == 0ULL) return 0ULL;
+    const uint64_t u = a << s;
+    const uint64_t u_lo = u * x2;
+    uint64_t q = (__umul64hi(u, x2) << 1) | (u_lo >> 63);
+    int64_t rem_s = static_cast<int64_t>(UINT64_C(0) - q * p);
+    if (rem_s < 0) {
+        do { --q; rem_s += static_cast<int64_t>(p); } while (rem_s < 0);
+    } else if (rem_s >= static_cast<int64_t>(p)) {
+        do { ++q; rem_s -= static_cast<int64_t>(p); } while (rem_s >= static_cast<int64_t>(p));
+    }
+    return q;
+}
+
+__device__ __forceinline__ uint64_t udiv64_const_62(uint64_t x, uint64_t magic, uint32_t shift) {
+    return __umul64hi(x, magic) >> shift;
+}
+
+__device__ __forceinline__ uint32_t d_inv_u32_fast(uint32_t a, uint32_t m) {
+    if (a == 0u) return 0u;
+    uint32_t r = m, nr = a;
+    uint32_t t = 0u, nt = 1u;
+    bool odd = false;
+    while (nr != 0u) {
+        const uint32_t q = r / nr;
+        const uint32_t rem = r - q * nr;
+        r = nr; nr = rem;
+        const uint32_t next_t = t + q * nt;
+        t = nt; nt = next_t;
+        odd = !odd;
+    }
+    if (r != 1u) return 0u;
+    return odd ? t : (m - t);
+}
+
+__device__ __noinline__ uint64_t d_inv_base_slow(
+    uint32_t base, uint64_t p, uint64_t magic, uint32_t shift, bool fast_p) {
+    if (fast_p || static_cast<uint64_t>(base) < p) {
+        const uint64_t q_p = udiv64_const_62(p, magic, shift);
+        const uint32_t r = static_cast<uint32_t>(p - q_p * base);
+        if (r == 0u) return 0ULL;
+        const uint32_t inv_r = d_inv_u32_fast(r, base);
+        if (inv_r == 0u) return 0ULL;
+        const uint64_t s = static_cast<uint64_t>(base - inv_r);
+        const uint64_t tail = udiv64_const_62(UINT64_C(1) + s * r, magic, shift);
+        return s * q_p + tail;
+    }
+    const uint32_t b_mod = base % static_cast<uint32_t>(p);
+    return static_cast<uint64_t>(d_inv_u32_fast(b_mod, static_cast<uint32_t>(p)));
+}
+
+template <bool FastP>
+__device__ __forceinline__ uint64_t d_inv_base_62(
+    uint32_t base, uint64_t p, BaseDivMagic bdiv, const uint2* __restrict__ inv_lut2) {
+    if (base == 2u) return (p + 1ULL) >> 1;
+    if constexpr (FastP) {
+#if GNCWSV_OPT_LUT2
+        if (inv_lut2 != nullptr) {
+            const uint64_t q_p = udiv64_const_62(p, bdiv.magic, bdiv.shift);
+            const uint32_t r = static_cast<uint32_t>(p - q_p * base);
+            if (r == 0u) return 0ULL;
+            const uint2 st = __ldg(inv_lut2 + r);
+            if (st.x == 0u) return 0ULL;
+            return static_cast<uint64_t>(st.x) * q_p + static_cast<uint64_t>(st.y);
+        }
+#endif
+        return d_inv_base_slow(base, p, bdiv.magic, bdiv.shift, true);
     } else {
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) x = d_mont_mul_2x32(x, x, c);
+        if (static_cast<uint64_t>(base) < p) {
+#if GNCWSV_OPT_LUT2
+            if (inv_lut2 != nullptr) {
+                const uint64_t q_p = udiv64_const_62(p, bdiv.magic, bdiv.shift);
+                const uint32_t r = static_cast<uint32_t>(p - q_p * base);
+                if (r == 0u) return 0ULL;
+                const uint2 st = __ldg(inv_lut2 + r);
+                if (st.x == 0u) return 0ULL;
+                return static_cast<uint64_t>(st.x) * q_p + static_cast<uint64_t>(st.y);
+            }
+#endif
+        }
+        return d_inv_base_slow(base, p, bdiv.magic, bdiv.shift, false);
     }
-    c.r2 = x; // 2^128 mod p
-    return c;
 }
 
-// Input/output are Montgomery representations.
-__device__ __forceinline__ uint64_t d_mont_pow_rep(uint64_t x, uint64_t e, const Mont64& c) {
-    uint64_t r = c.rmod;
+__device__ __forceinline__ uint64_t d_pow_mont64(uint64_t x, uint64_t e, uint64_t rmod, uint64_t p, uint64_t ni64) {
+    uint64_t r = rmod;
     while (e) {
-        if (e & 1ULL) r = d_mont_mul(r, x, c);
+        if (e & 1ULL) r = mm64_mul(r, x, p, ni64);
         e >>= 1;
-        if (e) x = d_mont_mul(x, x, c);
+        if (e) x = mm64_mul(x, x, p, ni64);
     }
     return r;
 }
 
-__device__ __forceinline__ uint32_t d_inverse_u32(uint32_t a, uint32_t m) {
-    int64_t t = 0, nt = 1;
-    int64_t r = m, nr = a;
-    while (nr != 0) {
-        int64_t q = r / nr;
-        int64_t tmp = t - q * nt; t = nt; nt = tmp;
-        tmp = r - q * nr; r = nr; nr = tmp;
-    }
-    if (r != 1) return 0;
-    if (t < 0) t += m;
-    return static_cast<uint32_t>(t);
-}
-
-// Exact inverse of a small uint32 base modulo p, avoiding a p-sized exponentiation.
-__device__ __forceinline__ uint64_t d_inverse_base(uint32_t base, uint64_t p) {
-    uint32_t r = static_cast<uint32_t>(p % base);
-    if (r == 0) return 0;
-    uint32_t inv_r = d_inverse_u32(r, base);
-    if (inv_r == 0) return 0;
-    uint64_t s = static_cast<uint64_t>(base - inv_r); // s*p == -1 (mod base)
-    uint64_t q = p / base;
-    uint64_t tail = (UINT64_C(1) + s * r) / base;
-    return s * q + tail; // (1+s*p)/base
-}
-
-__device__ __forceinline__ bool d_quotient_is_exact_power(
-    uint64_t q, uint32_t base, uint64_t exponent) {
-    if (exponent == 0) return q == 1;
-    uint64_t used = 0;
-    while (q > 1 && used < exponent) {
-        if (q % base != 0) return false;
-        q /= base;
-        ++used;
-    }
-    return q == 1 && used == exponent;
-}
-
-__device__ __forceinline__ bool d_term_equals_prime_gncw(
+__device__ __noinline__ bool d_term_equals_prime_gncw(
     uint64_t p, uint64_t a, uint32_t base, uint64_t exponent, int sign) {
-    uint64_t product = sign > 0 ? (p - 1) : (p + 1);
-    if (a == 0 || product % a != 0) return false;
-    return d_quotient_is_exact_power(product / a, base, exponent);
+    if (exponent >= 62ULL) return false;
+    const uint64_t target = (sign > 0) ? (p - 1ULL) : (p + 1ULL);
+    if (target < a) return false;
+    uint64_t v = a;
+    for (uint64_t i = 0; i < exponent; ++i) {
+        if (__umul64hi(v, static_cast<uint64_t>(base)) != 0ULL) return false;
+        v *= static_cast<uint64_t>(base);
+        if (v > target) return false;
+    }
+    return v == target;
 }
 
-// One CUDA block cooperates on one prime at a time.  For
-//   N(a) = a*b^(a+offset) + sign, where offset is -1, 0, or +1,
-// p divides N(a) iff
-//   a == (-sign)*b^(-(a+offset)) (mod p).
-// While scanning a downward by stride, the right hand side is updated by
-// multiplication by b^stride.  Threads in a block scan interleaved a values.
-//
-// Dense-lattice path: unlike the original implementation, x_starts[] is not
-// built serially by thread 0.  Every lane derives step^lane in parallel, which
-// removes O(blockDim) serialized Montgomery multiplies from every prime.
-template <bool FAST44>
-__global__ void gncwsieve_dense_kernel(
-    const uint64_t* primes, uint64_t prime_count,
-    uint32_t base, int exponent_offset, int sign,
-    uint64_t min_a, uint64_t max_a, uint64_t stride, uint64_t candidate_count,
-    uint32_t* term_bits, uint64_t* factors,
-    unsigned long long* removed_count) {
+struct FusedModeDesc {
+    uint32_t num_modes;
+    uint32_t base;
+    uint32_t stride_shift;
+    uint32_t step_c32;
+    BaseDivMagic bdiv;
+    const uint2* inv_lut2;
+    uint64_t min_e;
+    uint64_t max_e;
+    uint64_t e_count;
+    int8_t exp_off[6];
+    int8_t sign[6];
+    uint64_t min_a[6];
+    uint64_t max_a[6];
+    uint32_t* term_bits[6];
+    uint64_t* factors[6];
+    unsigned long long* removed_counts;
+};
 
-    __shared__ Mont64 mc;
-    __shared__ uint64_t x0_m;
-    __shared__ uint64_t step_m;
-    __shared__ uint64_t jump_m;
-    __shared__ uint64_t delta_a_m;
-    __shared__ int valid_prime;
-
-    for (uint64_t pi = blockIdx.x; pi < prime_count; pi += gridDim.x) {
-        const uint64_t p = primes[pi];
-
-        if (threadIdx.x == 0) {
-            valid_prime = 0;
-            const uint64_t base_mod = static_cast<uint64_t>(base) < p
-                ? static_cast<uint64_t>(base)
-                : static_cast<uint64_t>(base) % p;
-            if (p > 2 && (p & 1ULL) && base_mod != 0 && candidate_count != 0) {
-                mc = d_make_mont(p);
-                const uint64_t inv_base = d_inverse_base(base, p);
-                if (inv_base != 0) {
-                    const uint64_t y_m = d_sparse_mont_mul<FAST44>(inv_base, mc.r2, mc);
-                    const uint64_t max_exp = exponent_offset > 0 ? max_a + 1
-                                           : exponent_offset < 0 ? max_a - 1
-                                                                 : max_a;
-                    x0_m = d_sparse_mont_pow_rep<FAST44>(y_m, max_exp, mc);
-                    if (sign > 0 && x0_m != 0) x0_m = p - x0_m; // multiply by -1
-
-                    uint64_t b_m = d_sparse_mont_mul<FAST44>(base_mod, mc.r2, mc);
-                    step_m = b_m;
-                    if (stride == 2) step_m = d_sparse_mont_mul<FAST44>(step_m, step_m, mc);
-                    jump_m = d_sparse_mont_pow_rep<FAST44>(step_m, static_cast<uint64_t>(blockDim.x), mc);
-
-                    const uint64_t delta_raw = stride * static_cast<uint64_t>(blockDim.x);
-                    const uint64_t delta = delta_raw < p ? delta_raw : delta_raw % p;
-                    delta_a_m = d_sparse_mont_mul<FAST44>(delta, mc.r2, mc);
-                    valid_prime = 1;
-                }
-            }
+__device__ __forceinline__ void d_record_fused_hit(
+    const FusedModeDesc& md, uint64_t p, uint64_t e, uint64_t rc, bool fast_p) {
+    const uint64_t p_minus_rc = (rc == 0ULL) ? 0ULL : (p - rc);
+    for (uint32_t s = 0u; s < md.num_modes; ++s) {
+        const int64_t a_signed = static_cast<int64_t>(e) - static_cast<int64_t>(md.exp_off[s]);
+        if (a_signed < static_cast<int64_t>(md.min_a[s]) || a_signed > static_cast<int64_t>(md.max_a[s])) continue;
+        const uint64_t a = static_cast<uint64_t>(a_signed);
+        const uint64_t target = (md.sign[s] < 0) ? rc : p_minus_rc;
+        const uint64_t a_cmp = fast_p ? a : (a < p ? a : (a % p));
+        if (target != a_cmp) continue;
+        const uint64_t idx = (a - md.min_a[s]) >> md.stride_shift;
+        const uint64_t wi = idx >> 5;
+        const uint32_t bit = UINT32_C(1) << (idx & 31u);
+        if ((__ldg(md.term_bits[s] + wi) & bit) == 0u) continue;
+        if (d_term_equals_prime_gncw(p, a, md.base, e, md.sign[s])) continue;
+        const uint32_t old = atomicAnd(md.term_bits[s] + wi, ~bit);
+        if (old & bit) {
+            atomicAdd(md.removed_counts + s, 1ULL);
+            if (md.factors[s]) md.factors[s][idx] = p;
         }
-        __syncthreads();
-
-        const uint64_t t = static_cast<uint64_t>(threadIdx.x);
-        if (valid_prime && t < candidate_count) {
-            uint64_t idx = candidate_count - 1 - t;
-            uint64_t a = max_a - t * stride;
-
-            uint64_t lane_step = d_sparse_mont_pow_rep<FAST44>(step_m, t, mc);
-            uint64_t x_m = d_sparse_mont_mul<FAST44>(x0_m, lane_step, mc);
-            const uint64_t a_mod = a < p ? a : a % p;
-            uint64_t a_m = d_sparse_mont_mul<FAST44>(a_mod, mc.r2, mc);
-
-            for (;;) {
-                const uint64_t wi = idx >> 5;
-                const uint32_t mask = UINT32_C(1) << (idx & 31);
-                if (x_m == a_m && (term_bits[wi] & mask)) {
-                    const uint64_t exponent = exponent_offset > 0 ? a + 1
-                                              : exponent_offset < 0 ? a - 1
-                                                                    : a;
-                    if (!d_term_equals_prime_gncw(p, a, base, exponent, sign)) {
-                        const uint32_t old = atomicAnd(term_bits + wi, ~mask);
-                        if (old & mask) {
-                            if (removed_count) atomicAdd(removed_count, 1ULL);
-                            if (factors) factors[idx] = p;
-                        }
-                    }
-                }
-
-                if (idx < static_cast<uint64_t>(blockDim.x)) break;
-                idx -= static_cast<uint64_t>(blockDim.x);
-                a -= stride * static_cast<uint64_t>(blockDim.x);
-                x_m = d_sparse_mont_mul<FAST44>(x_m, jump_m, mc);
-                a_m = (a_m >= delta_a_m) ? (a_m - delta_a_m)
-                                         : (a_m + (p - delta_a_m));
-            }
-        }
-        __syncthreads();
     }
 }
 
-// Compact-list path, second generation.
-//
-// One CUDA thread owns one prime.  Threads in a warp therefore walk the same
-// candidate/gap stream for 32 independent primes.  Each prime gets a small
-// on-device table of the distinct gaps occurring in the current compact list:
-//
-//   Xmul[g] = (b^stride)^gap[g] * R (mod p)
-//   Adel[g] = stride*gap[g]     * R (mod p)
-//
-// Both values are Montgomery representations.  After setup, every candidate
-// transition is exactly one Montgomery multiply plus one modular subtraction;
-// there is no per-candidate exponentiation and no per-candidate encode of a.
-// Sparse compact path, third generation.
-//
-// One CUDA thread owns one prime.  X is deliberately kept in the ordinary
-// residue domain, while each gap multiplier is kept in Montgomery form:
-//
-//   x_next = MontMul(x, (b^stride)^gap * R) = x*(b^stride)^gap (mod p).
-//
-// This means the hot loop can compare x directly with a (mod p).  The old
-// 8-byte Montgomery a_delta entry disappears completely, as does the
-// Montgomery a-state update.  For compact lists whose lattice gaps fit in one
-// byte, the transition stream stores the gap itself and indexes a dense
-// 1..max_gap x-multiplier table; irregular very-large-gap inputs retain the
-// class-index fallback.
-template <bool FAST44>
-__global__ void gncwsieve_sparse_xonly_kernel(
-    const uint64_t* primes, uint64_t prime_count,
-    const uint32_t* active_indices, uint64_t active_count,
-    const uint8_t* gap_steps8,
-    const uint32_t* gap_ids, const uint32_t* unique_gaps,
-    uint32_t gap_count, uint32_t max_gap, int direct_gap8,
-    uint32_t base, int exponent_offset, int sign,
-    uint64_t min_a, uint64_t max_a, uint64_t stride,
-    uint32_t* term_bits, uint64_t* factors,
-    unsigned long long* removed_count,
-    uint64_t* gap_x_table) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+#define GNCW_DENSE_MIN_BLKS 4
+#define GNCW_SPARSE_MIN_BLKS 4
+#else
+#define GNCW_DENSE_MIN_BLKS 5
+#define GNCW_SPARSE_MIN_BLKS 4
+#endif
 
-    const uint64_t first_pi = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const uint64_t pi_stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+template<bool SingleMode, bool UseBarrett, bool FastP>
+__global__ __launch_bounds__(128, GNCW_DENSE_MIN_BLKS) void gncwsieve_dense_fused_kernel(
+    const uint64_t* __restrict__ primes, uint64_t prime_count, FusedModeDesc md) {
+    const uint64_t tid = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t tstride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    const uint64_t e_step = UINT64_C(1) << md.stride_shift;
 
-    for (uint64_t pi = first_pi; pi < prime_count; pi += pi_stride) {
-        const uint64_t p = primes[pi];
-        if (p <= 2 || !(p & 1ULL) || active_count == 0) continue;
+    auto run_single_prime = [&](uint64_t p) {
+        if (p <= 2ULL || !(p & 1ULL) || md.e_count == 0ULL) return;
+        if constexpr (!FastP) {
+            if (p <= static_cast<uint64_t>(md.base) && (static_cast<uint64_t>(md.base) % p) == 0ULL) return;
+        }
+        const uint64_t inv_b = d_inv_base_62<FastP>(md.base, p, md.bdiv, md.inv_lut2);
+        if (inv_b == 0ULL) return;
 
-        const uint64_t base_mod = static_cast<uint64_t>(base) < p
-            ? static_cast<uint64_t>(base)
-            : static_cast<uint64_t>(base) % p;
-        if (base_mod == 0) continue;
+        const uint64_t ni64 = d_mont64_ninv(p);
+        int sh_x2;
+        const uint64_t x2 = newton64_x2(p, sh_x2);
+        const uint64_t rmod = newton64_to_mont(1ULL, p, x2, sh_x2);
+        const uint64_t inv_bm = newton64_to_mont(inv_b, p, x2, sh_x2);
+        uint64_t r = mm64_red(d_pow_mont64(inv_bm, md.max_e, rmod, p, ni64), p, ni64);
+        const uint64_t neg_p = UINT64_C(0) - p;
 
-        const uint64_t inv_base = d_inverse_base(base, p);
-        if (inv_base == 0) continue;
+        if constexpr (SingleMode) {
+            if (md.sign[0] > 0 && r != 0ULL) r = p - r;
+        }
 
-        const Mont64 mc = d_make_mont(p);
-        const uint64_t inv_base_m = d_sparse_mont_mul<FAST44>(inv_base, mc.r2, mc);
-        const uint64_t b_m = d_sparse_mont_mul<FAST44>(base_mod, mc.r2, mc);
-        uint64_t step_m = b_m;
-        if (stride == 2) step_m = d_sparse_mont_mul<FAST44>(step_m, step_m, mc);
-        else if (stride != 1) step_m = d_sparse_mont_pow_rep<FAST44>(b_m, stride, mc);
+        uint32_t sh_b = 0u, inv32 = 0u;
+        uint64_t step_ord = 0ULL, step_sh = 0ULL;
+        if constexpr (UseBarrett) {
+            const uint32_t k_b = 64u - static_cast<uint32_t>(sh_x2);
+            sh_b = k_b - 2u;
+            inv32 = static_cast<uint32_t>(x2 >> 33) - 1u;
+        } else {
+            const uint64_t b_mod = FastP ? static_cast<uint64_t>(md.base)
+                : ((static_cast<uint64_t>(md.base) < p) ? static_cast<uint64_t>(md.base) : (static_cast<uint64_t>(md.base) % p));
+            const uint64_t b_m = newton64_to_mont(b_mod, p, x2, sh_x2);
+            const uint64_t step_m = (md.stride_shift != 0u) ? mm64_mul(b_m, b_m, p, ni64) : b_m;
+            step_ord = mm64_red(step_m, p, ni64);
+            step_sh = GNCWSV_OPT_SHOUP ? newton64_shoup_q(step_ord, p, x2, sh_x2) : step_m;
+#if !GNCWSV_OPT_SHOUP
+            r = newton64_to_mont(r, p, x2, sh_x2);
+#endif
+        }
 
-        if (direct_gap8) {
-            uint64_t power_m = mc.rmod;
-            for (uint32_t g = 1; g <= max_gap; ++g) {
-                power_m = d_sparse_mont_mul<FAST44>(power_m, step_m, mc);
-                gap_x_table[(static_cast<uint64_t>(g) - 1ULL) * prime_count + pi] = power_m;
-            }
-        } else if (gap_count != 0) {
-            const bool incremental = static_cast<uint64_t>(max_gap) <=
-                                     static_cast<uint64_t>(gap_count) * 8ULL;
-            if (incremental) {
-                uint64_t power_m = mc.rmod;
-                uint32_t next_gid = 0;
-                for (uint32_t g = 1; g <= max_gap && next_gid < gap_count; ++g) {
-                    power_m = d_sparse_mont_mul<FAST44>(power_m, step_m, mc);
-                    if (g == unique_gaps[next_gid]) {
-                        gap_x_table[static_cast<uint64_t>(next_gid) * prime_count + pi] = power_m;
-                        ++next_gid;
+        uint64_t e = md.max_e;
+        if constexpr (FastP) {
+            if constexpr (SingleMode) {
+                uint64_t a_cur = static_cast<uint64_t>(static_cast<int64_t>(e) - static_cast<int64_t>(md.exp_off[0]));
+                for (uint64_t iter = md.e_count; iter > 0ULL; --iter) {
+                    const uint64_t rc = (r >= p) ? (r - p) : r;
+                    if (rc == a_cur) {
+                        const uint64_t idx = (a_cur - md.min_a[0]) >> md.stride_shift;
+                        const uint64_t wi = idx >> 5;
+                        const uint32_t bit = UINT32_C(1) << (idx & 31u);
+                        if ((__ldg(md.term_bits[0] + wi) & bit) != 0u &&
+                            !d_term_equals_prime_gncw(p, a_cur, md.base, e, md.sign[0])) {
+                            const uint32_t old = atomicAnd(md.term_bits[0] + wi, ~bit);
+                            if (old & bit) {
+                                atomicAdd(md.removed_counts, 1ULL);
+                                if (md.factors[0]) md.factors[0][idx] = p;
+                            }
+                        }
+                    }
+                    if (iter > 1ULL) {
+                        if constexpr (UseBarrett) r = barrett5_lazy(r, md.step_c32, sh_b, inv32, neg_p);
+#if GNCWSV_OPT_SHOUP
+                        else r = shoup64_lazy1(r, step_ord, step_sh, neg_p);
+#else
+                        else r = mm64_mul(r, step_sh, p, ni64);
+#endif
+                        e -= e_step;
+                        a_cur -= e_step;
                     }
                 }
             } else {
-                for (uint32_t gid = 0; gid < gap_count; ++gid) {
-                    gap_x_table[static_cast<uint64_t>(gid) * prime_count + pi] =
-                        d_sparse_mont_pow_rep<FAST44>(step_m, unique_gaps[gid], mc);
-                }
-            }
-        }
-
-        uint64_t pos = active_count - 1;
-        const uint32_t last_lattice_idx = active_indices[pos];
-        const uint64_t last_a = min_a + static_cast<uint64_t>(last_lattice_idx) * stride;
-        const uint64_t exponent = exponent_offset > 0 ? last_a + 1
-                                : exponent_offset < 0 ? last_a - 1
-                                                      : last_a;
-
-        uint64_t x_m = d_sparse_mont_pow_rep<FAST44>(inv_base_m, exponent, mc);
-        if (sign > 0 && x_m != 0) x_m = p - x_m;
-        uint64_t x = d_sparse_mont_mul<FAST44>(x_m, 1ULL, mc);
-
-        if (p > max_a) {
-            uint64_t a_cur = last_a;
-            for (;;) {
-                if (x == a_cur) {
-                    const uint32_t lattice_idx = active_indices[pos];
-                    const uint64_t wi = static_cast<uint64_t>(lattice_idx) >> 5;
-                    const uint32_t mask = UINT32_C(1) << (lattice_idx & 31);
-                    if ((term_bits[wi] & mask) != 0) {
-                        const uint64_t e = exponent_offset > 0 ? a_cur + 1
-                                           : exponent_offset < 0 ? a_cur - 1
-                                                                 : a_cur;
-                        if (!d_term_equals_prime_gncw(p, a_cur, base, e, sign)) {
-                            const uint32_t old = atomicAnd(term_bits + wi, ~mask);
-                            if (old & mask) {
-                                if (removed_count) atomicAdd(removed_count, 1ULL);
-                                if (factors) factors[lattice_idx] = p;
-                            }
-                        }
+                for (uint64_t iter = md.e_count; iter > 0ULL; --iter) {
+                    const uint64_t rc = (r >= p) ? (r - p) : r;
+                    const uint64_t u = rc - (e - 1ULL);
+                    const uint64_t w = (p + 1ULL - e) - rc;
+                    if ((u <= 2ULL) | (w <= 2ULL)) d_record_fused_hit(md, p, e, rc, true);
+                    if (iter > 1ULL) {
+                        if constexpr (UseBarrett) r = barrett5_lazy(r, md.step_c32, sh_b, inv32, neg_p);
+#if GNCWSV_OPT_SHOUP
+                        else r = shoup64_lazy1(r, step_ord, step_sh, neg_p);
+#else
+                        else r = mm64_mul(r, step_sh, p, ni64);
+#endif
+                        e -= e_step;
                     }
                 }
-                if (pos == 0) break;
-                uint32_t gap;
-                uint64_t x_mul_m;
-                if (direct_gap8) {
-                    gap = static_cast<uint32_t>(gap_steps8[pos - 1]);
-                    x_mul_m = gap_x_table[(static_cast<uint64_t>(gap) - 1ULL) * prime_count + pi];
-                } else {
-                    const uint32_t gid = gap_ids[pos - 1];
-                    gap = unique_gaps[gid];
-                    x_mul_m = gap_x_table[static_cast<uint64_t>(gid) * prime_count + pi];
-                }
-                x = d_sparse_mont_mul<FAST44>(x, x_mul_m, mc);
-                a_cur -= stride * static_cast<uint64_t>(gap);
-                --pos;
             }
         } else {
-            uint64_t a_mod = last_a < p ? last_a : last_a % p;
-            for (;;) {
-                if (x == a_mod) {
-                    const uint32_t lattice_idx = active_indices[pos];
-                    const uint64_t a = min_a + static_cast<uint64_t>(lattice_idx) * stride;
-                    const uint64_t wi = static_cast<uint64_t>(lattice_idx) >> 5;
-                    const uint32_t mask = UINT32_C(1) << (lattice_idx & 31);
-                    if ((term_bits[wi] & mask) != 0) {
-                        const uint64_t e = exponent_offset > 0 ? a + 1
-                                           : exponent_offset < 0 ? a - 1
-                                                                 : a;
-                        if (!d_term_equals_prime_gncw(p, a, base, e, sign)) {
-                            const uint32_t old = atomicAnd(term_bits + wi, ~mask);
-                            if (old & mask) {
-                                if (removed_count) atomicAdd(removed_count, 1ULL);
-                                if (factors) factors[lattice_idx] = p;
+            uint64_t e_mod = (e < p) ? e : (e % p);
+            const uint64_t step_mod = (e_step < p) ? e_step : (e_step % p);
+            for (uint64_t iter = md.e_count; iter > 0ULL; --iter) {
+                const uint64_t rc = (r >= p) ? (r - p) : r;
+                if constexpr (SingleMode) {
+                    const uint64_t a_cur = static_cast<uint64_t>(static_cast<int64_t>(e) - static_cast<int64_t>(md.exp_off[0]));
+                    const uint64_t a_mod = (a_cur < p) ? a_cur : (a_cur % p);
+                    if (rc == a_mod) {
+                        const uint64_t idx = (a_cur - md.min_a[0]) >> md.stride_shift;
+                        const uint64_t wi = idx >> 5;
+                        const uint32_t bit = UINT32_C(1) << (idx & 31u);
+                        if ((__ldg(md.term_bits[0] + wi) & bit) != 0u &&
+                            !d_term_equals_prime_gncw(p, a_cur, md.base, e, md.sign[0])) {
+                            const uint32_t old = atomicAnd(md.term_bits[0] + wi, ~bit);
+                            if (old & bit) {
+                                atomicAdd(md.removed_counts, 1ULL);
+                                if (md.factors[0]) md.factors[0][idx] = p;
                             }
                         }
                     }
-                }
-                if (pos == 0) break;
-                uint32_t gap;
-                uint64_t x_mul_m;
-                if (direct_gap8) {
-                    gap = static_cast<uint32_t>(gap_steps8[pos - 1]);
-                    x_mul_m = gap_x_table[(static_cast<uint64_t>(gap) - 1ULL) * prime_count + pi];
                 } else {
-                    const uint32_t gid = gap_ids[pos - 1];
-                    gap = unique_gaps[gid];
-                    x_mul_m = gap_x_table[static_cast<uint64_t>(gid) * prime_count + pi];
+                    const uint64_t am = (e_mod != 0ULL) ? (e_mod - 1ULL) : (p - 1ULL);
+                    const uint64_t ap = (e_mod + 1ULL == p) ? 0ULL : (e_mod + 1ULL);
+                    const uint64_t prc = (rc == 0ULL) ? 0ULL : (p - rc);
+                    if (rc == am || rc == e_mod || rc == ap || prc == am || prc == e_mod || prc == ap) {
+                        d_record_fused_hit(md, p, e, rc, false);
+                    }
                 }
-                x = d_sparse_mont_mul<FAST44>(x, x_mul_m, mc);
-                const uint64_t delta_raw = stride * static_cast<uint64_t>(gap);
-                const uint64_t delta = delta_raw < p ? delta_raw : delta_raw % p;
-                a_mod = (a_mod >= delta) ? (a_mod - delta) : (a_mod + (p - delta));
-                --pos;
+                if (iter > 1ULL) {
+                    if constexpr (UseBarrett) r = barrett5_lazy(r, md.step_c32, sh_b, inv32, neg_p);
+#if GNCWSV_OPT_SHOUP
+                    else r = shoup64_lazy1(r, step_ord, step_sh, neg_p);
+#else
+                    else r = mm64_mul(r, step_sh, p, ni64);
+#endif
+                    e -= e_step;
+                    e_mod = (e_mod >= step_mod) ? (e_mod - step_mod) : (e_mod + p - step_mod);
+                }
             }
+        }
+    };
+
+#if GNCWSV_OPT_DENSE_ILP2
+    if constexpr (UseBarrett && FastP) {
+        if (md.e_count == 0ULL) return;
+        for (uint64_t pi0 = tid; pi0 < prime_count; pi0 += 2ULL * tstride) {
+            const uint64_t pi1 = pi0 + tstride;
+            if (pi1 >= prime_count) {
+                run_single_prime(__ldg(primes + pi0));
+                break;
+            }
+            const uint64_t p0 = __ldg(primes + pi0);
+            const uint64_t p1 = __ldg(primes + pi1);
+            const uint64_t inv0 = (p0 > 2ULL && (p0 & 1ULL)) ? d_inv_base_62<true>(md.base, p0, md.bdiv, md.inv_lut2) : 0ULL;
+            const uint64_t inv1 = (p1 > 2ULL && (p1 & 1ULL)) ? d_inv_base_62<true>(md.base, p1, md.bdiv, md.inv_lut2) : 0ULL;
+            if (inv0 == 0ULL || inv1 == 0ULL) {
+                if (inv0 != 0ULL) run_single_prime(p0);
+                if (inv1 != 0ULL) run_single_prime(p1);
+                continue;
+            }
+            const uint64_t ni0 = d_mont64_ninv(p0);
+            int s0; const uint64_t x2_0 = newton64_x2(p0, s0);
+            const uint64_t rmod0 = newton64_to_mont(1ULL, p0, x2_0, s0);
+            uint64_t r0 = mm64_red(d_pow_mont64(newton64_to_mont(inv0, p0, x2_0, s0), md.max_e, rmod0, p0, ni0), p0, ni0);
+            const uint32_t sh_b0 = (64u - static_cast<uint32_t>(s0)) - 2u;
+            const uint32_t inv32_0 = static_cast<uint32_t>(x2_0 >> 33) - 1u;
+            const uint64_t neg_p0 = UINT64_C(0) - p0;
+
+            const uint64_t ni1 = d_mont64_ninv(p1);
+            int s1; const uint64_t x2_1 = newton64_x2(p1, s1);
+            const uint64_t rmod1 = newton64_to_mont(1ULL, p1, x2_1, s1);
+            uint64_t r1 = mm64_red(d_pow_mont64(newton64_to_mont(inv1, p1, x2_1, s1), md.max_e, rmod1, p1, ni1), p1, ni1);
+            const uint32_t sh_b1 = (64u - static_cast<uint32_t>(s1)) - 2u;
+            const uint32_t inv32_1 = static_cast<uint32_t>(x2_1 >> 33) - 1u;
+            const uint64_t neg_p1 = UINT64_C(0) - p1;
+
+            if constexpr (SingleMode) {
+                if (md.sign[0] > 0) {
+                    if (r0 != 0ULL) r0 = p0 - r0;
+                    if (r1 != 0ULL) r1 = p1 - r1;
+                }
+                uint64_t e = md.max_e;
+                uint64_t a_cur = static_cast<uint64_t>(static_cast<int64_t>(e) - static_cast<int64_t>(md.exp_off[0]));
+                for (uint64_t iter = md.e_count; iter > 0ULL; --iter) {
+                    const uint64_t rc0 = (r0 >= p0) ? (r0 - p0) : r0;
+                    const uint64_t rc1 = (r1 >= p1) ? (r1 - p1) : r1;
+                    if ((rc0 == a_cur) | (rc1 == a_cur)) {
+                        const uint64_t idx = (a_cur - md.min_a[0]) >> md.stride_shift;
+                        const uint64_t wi = idx >> 5;
+                        const uint32_t bit = UINT32_C(1) << (idx & 31u);
+                        if (rc0 == a_cur && (__ldg(md.term_bits[0] + wi) & bit) != 0u &&
+                            !d_term_equals_prime_gncw(p0, a_cur, md.base, e, md.sign[0])) {
+                            const uint32_t old = atomicAnd(md.term_bits[0] + wi, ~bit);
+                            if (old & bit) { atomicAdd(md.removed_counts, 1ULL); if (md.factors[0]) md.factors[0][idx] = p0; }
+                        }
+                        if (rc1 == a_cur && (__ldg(md.term_bits[0] + wi) & bit) != 0u &&
+                            !d_term_equals_prime_gncw(p1, a_cur, md.base, e, md.sign[0])) {
+                            const uint32_t old = atomicAnd(md.term_bits[0] + wi, ~bit);
+                            if (old & bit) { atomicAdd(md.removed_counts, 1ULL); if (md.factors[0]) md.factors[0][idx] = p1; }
+                        }
+                    }
+                    if (iter > 1ULL) {
+                        r0 = barrett5_lazy(r0, md.step_c32, sh_b0, inv32_0, neg_p0);
+                        r1 = barrett5_lazy(r1, md.step_c32, sh_b1, inv32_1, neg_p1);
+                        e -= e_step;
+                        a_cur -= e_step;
+                    }
+                }
+            } else {
+                uint64_t e = md.max_e;
+                for (uint64_t iter = md.e_count; iter > 0ULL; --iter) {
+                    const uint64_t rc0 = (r0 >= p0) ? (r0 - p0) : r0;
+                    const uint64_t rc1 = (r1 >= p1) ? (r1 - p1) : r1;
+                    const uint64_t em1 = e - 1ULL;
+                    const bool h0 = ((rc0 - em1) <= 2ULL) | (((p0 + 1ULL - e) - rc0) <= 2ULL);
+                    const bool h1 = ((rc1 - em1) <= 2ULL) | (((p1 + 1ULL - e) - rc1) <= 2ULL);
+                    if (h0 | h1) {
+                        if (h0) d_record_fused_hit(md, p0, e, rc0, true);
+                        if (h1) d_record_fused_hit(md, p1, e, rc1, true);
+                    }
+                    if (iter > 1ULL) {
+                        r0 = barrett5_lazy(r0, md.step_c32, sh_b0, inv32_0, neg_p0);
+                        r1 = barrett5_lazy(r1, md.step_c32, sh_b1, inv32_1, neg_p1);
+                        e -= e_step;
+                    }
+                }
+            }
+        }
+    } else
+#endif
+    {
+        for (uint64_t pi = tid; pi < prime_count; pi += tstride) {
+            run_single_prime(__ldg(primes + pi));
         }
     }
 }
 
+constexpr uint32_t SPARSE_HOT_SLOTS = static_cast<uint32_t>(GNCWSV_OPT_HOT_SLOTS);
+constexpr uint32_t SPARSE_MAX_GAP_L2 = 64u;
 
+// SparseKind: 0 = Shoup64 + Barrett5 on g=1 (high g==1 density, e.g. fused Near 3456)
+//             1 = Shoup64 unified (g=1..HOT_SLOTS in SMEM -> single branch! best for deep sparse)
+//             2 = MM64 (LOO ablation baseline without Shoup)
+template<bool SingleMode, int SparseKind, bool FastP, bool HasBridges>
+__global__ __launch_bounds__(128, GNCW_SPARSE_MIN_BLKS) void gncwsieve_sparse_fast_kernel(
+    const uint64_t* __restrict__ primes, uint64_t prime_count,
+    const uint8_t* __restrict__ step_codes, uint32_t step_count,
+    uint32_t max_gap, uint64_t first_e,
+    FusedModeDesc md,
+    ulonglong2* __restrict__ cold_table) {
 
-// Sparse hot-gap path: keep the most common short-gap multipliers on chip.
-// The benchmark worksets have geometric-like gap distributions, so gaps 1..16
-// account for a large fraction of transitions after compaction.  The table is
-// per-thread (one prime/thread) but lives in block shared memory, avoiding a
-// global/L2 read for those transitions without increasing register pressure.
-
-__device__ __forceinline__ void d_sparse_remove_hotgap_hit(
-    uint64_t p, uint64_t a, uint64_t pos,
-    const uint32_t* active_indices,
-    uint32_t base, int exponent_offset, int sign,
-    uint32_t* term_bits, uint64_t* factors,
-    unsigned long long* removed_count) {
-    const uint32_t lattice_idx = active_indices[pos];
-    const uint64_t wi = static_cast<uint64_t>(lattice_idx) >> 5;
-    const uint32_t mask = UINT32_C(1) << (lattice_idx & 31);
-    if ((term_bits[wi] & mask) == 0) return;
-    const uint64_t e = exponent_offset > 0 ? a + 1
-                       : exponent_offset < 0 ? a - 1
-                                             : a;
-    if (d_term_equals_prime_gncw(p, a, base, e, sign)) return;
-    const uint32_t old = atomicAnd(term_bits + wi, ~mask);
-    if (old & mask) {
-        if (removed_count) atomicAdd(removed_count, 1ULL);
-        if (factors) factors[lattice_idx] = p;
-    }
-}
-
-template <uint32_t HOT_GAPS, bool FAST44>
-__global__ void gncwsieve_sparse_hotgap_kernel(
-    const uint64_t* primes, uint64_t prime_count,
-    const uint32_t* active_indices, uint64_t active_count,
-    const uint8_t* gap_steps8, uint32_t max_gap,
-    uint32_t base, int exponent_offset, int sign,
-    uint64_t min_a, uint64_t max_a, uint64_t stride,
-    uint32_t* term_bits, uint64_t* factors,
-    unsigned long long* removed_count,
-    uint64_t* gap_x_table) {
-
-    extern __shared__ uint64_t hot_gap_mul[];
+    extern __shared__ ulonglong2 smem_hot[];
     const uint32_t tid = threadIdx.x;
-    const uint64_t first_pi = static_cast<uint64_t>(blockIdx.x) * blockDim.x + tid;
-    const uint64_t pi_stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
-    const uint64_t warp_id = first_pi >> 5;
     const uint32_t lane = tid & 31u;
-    const uint64_t cold_rows = (max_gap > HOT_GAPS) ? static_cast<uint64_t>(max_gap - HOT_GAPS) : 0ULL;
-    uint64_t* const warp_cold = gap_x_table + (warp_id * cold_rows) * 32ULL;
+    const uint64_t first_pi = static_cast<uint64_t>(blockIdx.x) * blockDim.x + tid;
+    const uint64_t pi_stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    const uint64_t warp_id = first_pi >> 5;
+    constexpr bool UseBarrett1 = (SparseKind == 0);
+    constexpr bool UseShoup = (SparseKind != 2);
+    constexpr uint32_t HOT_MAX = UseBarrett1 ? (SPARSE_HOT_SLOTS + 1u) : SPARSE_HOT_SLOTS;
+    const uint32_t cold_rows = (max_gap > HOT_MAX) ? (max_gap - HOT_MAX) : 0u;
+    ulonglong2* const warp_cold = cold_table ? (cold_table + (warp_id * cold_rows) * 32ULL) : nullptr;
 
     for (uint64_t pi = first_pi; pi < prime_count; pi += pi_stride) {
-        const uint64_t p = primes[pi];
-        if (p <= 2 || !(p & 1ULL) || active_count == 0) continue;
+        const uint64_t p = __ldg(primes + pi);
+        if (p <= 2ULL || !(p & 1ULL)) continue;
+        if constexpr (!FastP) {
+            if (p <= static_cast<uint64_t>(md.base) && (static_cast<uint64_t>(md.base) % p) == 0ULL) continue;
+        }
+        const uint64_t inv_b = d_inv_base_62<FastP>(md.base, p, md.bdiv, md.inv_lut2);
+        if (inv_b == 0ULL) continue;
 
-        const uint64_t base_mod = static_cast<uint64_t>(base) < p
-            ? static_cast<uint64_t>(base)
-            : static_cast<uint64_t>(base) % p;
-        if (base_mod == 0) continue;
-        const uint64_t inv_base = d_inverse_base(base, p);
-        if (inv_base == 0) continue;
+        const uint64_t ni64 = d_mont64_ninv(p);
+        int sh_x2;
+        const uint64_t x2 = newton64_x2(p, sh_x2);
+        const uint64_t rmod = newton64_to_mont(1ULL, p, x2, sh_x2);
+        const uint64_t inv_bm = newton64_to_mont(inv_b, p, x2, sh_x2);
+        const uint64_t b_mod = FastP ? static_cast<uint64_t>(md.base)
+            : ((static_cast<uint64_t>(md.base) < p) ? static_cast<uint64_t>(md.base) : (static_cast<uint64_t>(md.base) % p));
+        const uint64_t neg_p = UINT64_C(0) - p;
 
-        const Mont64 mc = d_make_mont(p);
-        const uint64_t inv_base_m = d_sparse_mont_mul<FAST44>(inv_base, mc.r2, mc);
-        const uint64_t b_m = d_sparse_mont_mul<FAST44>(base_mod, mc.r2, mc);
-        uint64_t step_m = b_m;
-        if (stride == 2) step_m = d_sparse_mont_mul<FAST44>(step_m, step_m, mc);
-        else if (stride != 1) step_m = d_sparse_mont_pow_rep<FAST44>(b_m, stride, mc);
+        uint32_t sh_b = 0u, inv32 = 0u;
+        uint64_t step_ord;
+        if constexpr (UseBarrett1) {
+            const uint32_t k_b = 64u - static_cast<uint32_t>(sh_x2);
+            sh_b = k_b - 2u;
+            inv32 = static_cast<uint32_t>(x2 >> 33) - 1u;
+            step_ord = static_cast<uint64_t>(md.step_c32);
+            if constexpr (!FastP) { if (step_ord >= p) step_ord %= p; }
+        } else {
+            const uint64_t b_m = newton64_to_mont(b_mod, p, x2, sh_x2);
+            const uint64_t step_m = (md.stride_shift != 0u) ? mm64_mul(b_m, b_m, p, ni64) : b_m;
+            step_ord = mm64_red(step_m, p, ni64);
+        }
 
-        // Generate the same dense 1..max_gap multiplier sequence as v5, but
-        // keep 1..16 on-chip and only write the cold rows to the global table.
-        uint64_t power_m = mc.rmod;
-        for (uint32_t g = 1; g <= max_gap; ++g) {
-            power_m = d_sparse_mont_mul<FAST44>(power_m, step_m, mc);
-            if constexpr (HOT_GAPS != 0) {
-                if (g <= HOT_GAPS) {
-                    hot_gap_mul[(static_cast<uint64_t>(g) - 1ULL) * blockDim.x + tid] = power_m;
-                } else {
-                    warp_cold[(static_cast<uint64_t>(g - HOT_GAPS - 1u)) * 32ULL + lane] = power_m;
+        if constexpr (UseShoup) {
+            const uint64_t step_sh = newton64_shoup_q(step_ord, p, x2, sh_x2);
+            if constexpr (!UseBarrett1) {
+                smem_hot[tid] = make_ulonglong2(step_ord, step_sh);
+            }
+            if (max_gap >= 2u) {
+                uint64_t cur = step_ord;
+                for (uint32_t g = 2u; g <= max_gap; ++g) {
+                    if constexpr (UseBarrett1) {
+                        cur = barrett5_exact(cur, md.step_c32, sh_b, inv32, p, neg_p);
+                    } else {
+                        cur = shoup64_lazy1(cur, step_ord, step_sh, neg_p);
+                        if (cur >= p) cur -= p;
+                    }
+                    const uint64_t cur_sh = newton64_shoup_q(cur, p, x2, sh_x2);
+                    const ulonglong2 entry = make_ulonglong2(cur, cur_sh);
+                    if (g <= HOT_MAX) {
+                        const uint32_t slot = UseBarrett1 ? (g - 2u) : (g - 1u);
+                        smem_hot[slot * blockDim.x + tid] = entry;
+                    } else if (warp_cold) {
+                        warp_cold[static_cast<uint64_t>(g - HOT_MAX - 1u) * 32ULL + lane] = entry;
+                    }
                 }
-            } else {
-                warp_cold[(static_cast<uint64_t>(g) - 1ULL) * 32ULL + lane] = power_m;
+            }
+        } else {
+            const uint64_t step_m = newton64_to_mont(step_ord, p, x2, sh_x2);
+            uint64_t pow_m = step_m;
+            smem_hot[tid] = make_ulonglong2(pow_m, 0ULL);
+            for (uint32_t g = 2u; g <= max_gap; ++g) {
+                pow_m = mm64_mul(pow_m, step_m, p, ni64);
+                const ulonglong2 entry = make_ulonglong2(pow_m, 0ULL);
+                if (g <= HOT_MAX) {
+                    smem_hot[(g - 1u) * blockDim.x + tid] = entry;
+                } else if (warp_cold) {
+                    warp_cold[static_cast<uint64_t>(g - HOT_MAX - 1u) * 32ULL + lane] = entry;
+                }
             }
         }
 
-        uint64_t pos = active_count - 1;
-        const uint32_t last_lattice_idx = active_indices[pos];
-        const uint64_t last_a = min_a + static_cast<uint64_t>(last_lattice_idx) * stride;
-        const uint64_t exponent = exponent_offset > 0 ? last_a + 1
-                                : exponent_offset < 0 ? last_a - 1
-                                                      : last_a;
-        uint64_t x_m = d_sparse_mont_pow_rep<FAST44>(inv_base_m, exponent, mc);
-        if (sign > 0 && x_m != 0) x_m = p - x_m;
-        uint64_t x = d_sparse_mont_mul<FAST44>(x_m, 1ULL, mc);
+        uint64_t r = mm64_red(d_pow_mont64(inv_bm, first_e, rmod, p, ni64), p, ni64);
+        if constexpr (SingleMode) {
+            if (md.sign[0] > 0 && r != 0ULL) r = p - r;
+        }
 
-        // Once p exceeds the complete a range, a never wraps modulo p.  This
-        // is the overwhelmingly dominant regime in deep GCW sieving and lets
-        // the hot loop use a plain integer subtraction instead of modular
-        // subtraction/conditional correction on every candidate.
-        if (p > max_a) {
-            uint64_t a_cur = last_a;
-            for (;;) {
-                if (x == a_cur) {
-                    d_sparse_remove_hotgap_hit(p, a_cur, pos, active_indices,
-                                               base, exponent_offset, sign,
-                                               term_bits, factors, removed_count);
-                }
-                if (pos == 0) break;
-                const uint32_t gap = static_cast<uint32_t>(gap_steps8[pos - 1]);
-                uint64_t x_mul_m;
-                if constexpr (HOT_GAPS != 0) {
-                    x_mul_m = gap <= HOT_GAPS
-                        ? hot_gap_mul[(static_cast<uint64_t>(gap) - 1ULL) * blockDim.x + tid]
-                        : warp_cold[(static_cast<uint64_t>(gap - HOT_GAPS - 1u)) * 32ULL + lane];
+        auto do_step = [&](uint32_t g) {
+            if constexpr (UseBarrett1) {
+                if (g == 1u) {
+                    r = barrett5_lazy(r, md.step_c32, sh_b, inv32, neg_p);
+                } else if (g <= HOT_MAX) {
+                    const ulonglong2 pw = smem_hot[(g - 2u) * blockDim.x + tid];
+                    r = shoup64_lazy1(r, pw.x, pw.y, neg_p);
                 } else {
-                    x_mul_m = warp_cold[(static_cast<uint64_t>(gap) - 1ULL) * 32ULL + lane];
+                    const ulonglong2 pw = warp_cold[static_cast<uint64_t>(g - HOT_MAX - 1u) * 32ULL + lane];
+                    r = shoup64_lazy1(r, pw.x, pw.y, neg_p);
                 }
-                x = d_sparse_mont_mul<FAST44>(x, x_mul_m, mc);
-                a_cur -= stride * static_cast<uint64_t>(gap);
-                --pos;
+            } else {
+                const ulonglong2 pw = (g <= HOT_MAX)
+                    ? smem_hot[(g - 1u) * blockDim.x + tid]
+                    : warp_cold[static_cast<uint64_t>(g - HOT_MAX - 1u) * 32ULL + lane];
+                if constexpr (UseShoup) {
+                    r = shoup64_lazy1(r, pw.x, pw.y, neg_p);
+                } else {
+                    r = mm64_mul(r, pw.x, p, ni64);
+                }
+            }
+        };
+
+        uint64_t e = first_e;
+        if constexpr (FastP) {
+            if constexpr (SingleMode) {
+                uint64_t a_cur = static_cast<uint64_t>(static_cast<int64_t>(e) - static_cast<int64_t>(md.exp_off[0]));
+                auto test1 = [&]() {
+                    const uint64_t rc = (r >= p) ? (r - p) : r;
+                    if (rc == a_cur) {
+                        const uint64_t idx = (a_cur - md.min_a[0]) >> md.stride_shift;
+                        const uint64_t wi = idx >> 5;
+                        const uint32_t bit = UINT32_C(1) << (idx & 31u);
+                        if ((__ldg(md.term_bits[0] + wi) & bit) != 0u &&
+                            !d_term_equals_prime_gncw(p, a_cur, md.base, e, md.sign[0])) {
+                            const uint32_t old = atomicAnd(md.term_bits[0] + wi, ~bit);
+                            if (old & bit) {
+                                atomicAdd(md.removed_counts, 1ULL);
+                                if (md.factors[0]) md.factors[0][idx] = p;
+                            }
+                        }
+                    }
+                };
+                test1();
+                for (uint32_t pos = 0u; pos < step_count; ++pos) {
+                    const uint32_t code = static_cast<uint32_t>(__ldg(step_codes + pos));
+                    const uint32_t g = HasBridges ? (code & 0x7Fu) : code;
+                    do_step(g);
+                    const uint64_t de = static_cast<uint64_t>(g) << md.stride_shift;
+                    e -= de;
+                    a_cur -= de;
+                    if constexpr (HasBridges) {
+                        if ((code & 0x80u) == 0u) test1();
+                    } else {
+                        test1();
+                    }
+                }
+            } else {
+                auto testm = [&]() {
+                    const uint64_t rc = (r >= p) ? (r - p) : r;
+                    const uint64_t u = rc - (e - 1ULL);
+                    const uint64_t w = (p + 1ULL - e) - rc;
+                    if ((u <= 2ULL) | (w <= 2ULL)) d_record_fused_hit(md, p, e, rc, true);
+                };
+                testm();
+                for (uint32_t pos = 0u; pos < step_count; ++pos) {
+                    const uint32_t code = static_cast<uint32_t>(__ldg(step_codes + pos));
+                    const uint32_t g = HasBridges ? (code & 0x7Fu) : code;
+                    do_step(g);
+                    e -= static_cast<uint64_t>(g) << md.stride_shift;
+                    if constexpr (HasBridges) {
+                        if ((code & 0x80u) == 0u) testm();
+                    } else {
+                        testm();
+                    }
+                }
             }
         } else {
-            uint64_t a_mod = last_a < p ? last_a : last_a % p;
-            for (;;) {
-                if (x == a_mod) {
-                    const uint32_t lattice_idx = active_indices[pos];
-                    const uint64_t a = min_a + static_cast<uint64_t>(lattice_idx) * stride;
-                    d_sparse_remove_hotgap_hit(p, a, pos, active_indices,
-                                               base, exponent_offset, sign,
-                                               term_bits, factors, removed_count);
-                }
-                if (pos == 0) break;
-                const uint32_t gap = static_cast<uint32_t>(gap_steps8[pos - 1]);
-                uint64_t x_mul_m;
-                if constexpr (HOT_GAPS != 0) {
-                    x_mul_m = gap <= HOT_GAPS
-                        ? hot_gap_mul[(static_cast<uint64_t>(gap) - 1ULL) * blockDim.x + tid]
-                        : warp_cold[(static_cast<uint64_t>(gap - HOT_GAPS - 1u)) * 32ULL + lane];
+            auto check_slow = [&](uint64_t e_cur, uint64_t r_cur) {
+                const uint64_t rc = (r_cur >= p) ? (r_cur - p) : r_cur;
+                if constexpr (SingleMode) {
+                    const uint64_t a_cur = static_cast<uint64_t>(static_cast<int64_t>(e_cur) - static_cast<int64_t>(md.exp_off[0]));
+                    const uint64_t a_mod = (a_cur < p) ? a_cur : (a_cur % p);
+                    if (rc == a_mod) {
+                        const uint64_t idx = (a_cur - md.min_a[0]) >> md.stride_shift;
+                        const uint64_t wi = idx >> 5;
+                        const uint32_t bit = UINT32_C(1) << (idx & 31u);
+                        if ((__ldg(md.term_bits[0] + wi) & bit) != 0u &&
+                            !d_term_equals_prime_gncw(p, a_cur, md.base, e_cur, md.sign[0])) {
+                            const uint32_t old = atomicAnd(md.term_bits[0] + wi, ~bit);
+                            if (old & bit) {
+                                atomicAdd(md.removed_counts, 1ULL);
+                                if (md.factors[0]) md.factors[0][idx] = p;
+                            }
+                        }
+                    }
                 } else {
-                    x_mul_m = warp_cold[(static_cast<uint64_t>(gap) - 1ULL) * 32ULL + lane];
+                    const uint64_t e_mod = (e_cur < p) ? e_cur : (e_cur % p);
+                    const uint64_t am = (e_mod != 0ULL) ? (e_mod - 1ULL) : (p - 1ULL);
+                    const uint64_t ap = (e_mod + 1ULL == p) ? 0ULL : (e_mod + 1ULL);
+                    const uint64_t prc = (rc == 0ULL) ? 0ULL : (p - rc);
+                    if (rc == am || rc == e_mod || rc == ap || prc == am || prc == e_mod || prc == ap) {
+                        d_record_fused_hit(md, p, e_cur, rc, false);
+                    }
                 }
-                x = d_sparse_mont_mul<FAST44>(x, x_mul_m, mc);
-                const uint64_t delta_raw = stride * static_cast<uint64_t>(gap);
-                const uint64_t delta = delta_raw < p ? delta_raw : delta_raw % p;
-                a_mod = (a_mod >= delta) ? (a_mod - delta) : (a_mod + (p - delta));
-                --pos;
+            };
+            check_slow(e, r);
+            for (uint32_t pos = 0u; pos < step_count; ++pos) {
+                const uint32_t code = static_cast<uint32_t>(__ldg(step_codes + pos));
+                const uint32_t g = HasBridges ? (code & 0x7Fu) : code;
+                do_step(g);
+                e -= static_cast<uint64_t>(g) << md.stride_shift;
+                if constexpr (HasBridges) {
+                    if ((code & 0x80u) == 0u) check_slow(e, r);
+                } else {
+                    check_slow(e, r);
+                }
+            }
+        }
+    }
+}
+
+// High-occupancy 8-byte Montgomery sparse kernel (256 threads/block, 10 SMEM hot gaps = 20 KiB/block -> 5 blks/SM = 40 warps/SM on sm_89!)
+// Beats 16-byte Shoup on deep-sparse single-mode worksets (avg_gap > 6, max_gap up to 127 without bridge overhead).
+constexpr uint32_t HOT8_GAPS = 10u;
+
+template<bool SingleMode, bool Fast44, bool FastP, bool HasBridges>
+__global__ __launch_bounds__(256, 4) void gncwsieve_sparse_hot8_kernel(
+    const uint64_t* __restrict__ primes, uint64_t prime_count,
+    const uint8_t* __restrict__ step_codes, uint32_t step_count,
+    uint32_t max_gap, uint64_t first_e,
+    FusedModeDesc md,
+    uint64_t* __restrict__ cold_table) {
+
+    extern __shared__ uint64_t hot8[];
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint64_t first_pi = static_cast<uint64_t>(blockIdx.x) * blockDim.x + tid;
+    const uint64_t pi_stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    const uint64_t warp_id = first_pi >> 5;
+    const uint32_t cold_rows = (max_gap > HOT8_GAPS) ? (max_gap - HOT8_GAPS) : 0u;
+    uint64_t* const warp_cold = cold_table ? (cold_table + (warp_id * cold_rows) * 32ULL) : nullptr;
+
+    for (uint64_t pi = first_pi; pi < prime_count; pi += pi_stride) {
+        const uint64_t p = __ldg(primes + pi);
+        if (p <= 2ULL || !(p & 1ULL)) continue;
+        if constexpr (!FastP) {
+            if (p <= static_cast<uint64_t>(md.base) && (static_cast<uint64_t>(md.base) % p) == 0ULL) continue;
+        }
+        const uint64_t inv_b = d_inv_base_62<FastP>(md.base, p, md.bdiv, md.inv_lut2);
+        if (inv_b == 0ULL) continue;
+
+        const uint64_t ni64 = d_mont64_ninv(p);
+        const uint32_t ni32 = static_cast<uint32_t>(ni64);
+        int sh_x2;
+        const uint64_t x2 = newton64_x2(p, sh_x2);
+        const uint64_t rmod = newton64_to_mont(1ULL, p, x2, sh_x2);
+        const uint64_t inv_bm = newton64_to_mont(inv_b, p, x2, sh_x2);
+        const uint64_t b_mod = FastP ? static_cast<uint64_t>(md.base)
+            : ((static_cast<uint64_t>(md.base) < p) ? static_cast<uint64_t>(md.base) : (static_cast<uint64_t>(md.base) % p));
+        const uint64_t b_m = newton64_to_mont(b_mod, p, x2, sh_x2);
+        uint64_t step_m;
+        if constexpr (Fast44) step_m = (md.stride_shift != 0u) ? mm44_mul(b_m, b_m, p, ni32) : b_m;
+        else                  step_m = (md.stride_shift != 0u) ? mm64_mul(b_m, b_m, p, ni64) : b_m;
+
+        uint64_t pow_m = step_m;
+        hot8[tid] = pow_m;
+        for (uint32_t g = 2u; g <= max_gap; ++g) {
+            if constexpr (Fast44) pow_m = mm44_mul(pow_m, step_m, p, ni32);
+            else                  pow_m = mm64_mul(pow_m, step_m, p, ni64);
+            if (g <= HOT8_GAPS) {
+                hot8[(g - 1u) * blockDim.x + tid] = pow_m;
+            } else if (warp_cold) {
+                warp_cold[static_cast<uint64_t>(g - HOT8_GAPS - 1u) * 32ULL + lane] = pow_m;
+            }
+        }
+
+        uint64_t r;
+        if constexpr (Fast44) r = mm44_mul(d_pow_mont44(inv_bm, first_e, rmod, p, ni32), 1ULL, p, ni32);
+        else                  r = mm64_red(d_pow_mont64(inv_bm, first_e, rmod, p, ni64), p, ni64);
+        if constexpr (SingleMode) {
+            if (md.sign[0] > 0 && r != 0ULL) r = p - r;
+        }
+
+        uint64_t e = first_e;
+        if constexpr (FastP) {
+            if constexpr (SingleMode) {
+                uint64_t a_cur = static_cast<uint64_t>(static_cast<int64_t>(e) - static_cast<int64_t>(md.exp_off[0]));
+                auto test1 = [&]() {
+                    if (r == a_cur) {
+                        const uint64_t idx = (a_cur - md.min_a[0]) >> md.stride_shift;
+                        const uint64_t wi = idx >> 5;
+                        const uint32_t bit = UINT32_C(1) << (idx & 31u);
+                        if ((__ldg(md.term_bits[0] + wi) & bit) != 0u &&
+                            !d_term_equals_prime_gncw(p, a_cur, md.base, e, md.sign[0])) {
+                            const uint32_t old = atomicAnd(md.term_bits[0] + wi, ~bit);
+                            if (old & bit) {
+                                atomicAdd(md.removed_counts, 1ULL);
+                                if (md.factors[0]) md.factors[0][idx] = p;
+                            }
+                        }
+                    }
+                };
+                test1();
+                for (uint32_t pos = 0u; pos < step_count; ++pos) {
+                    const uint32_t code = static_cast<uint32_t>(__ldg(step_codes + pos));
+                    const uint32_t g = HasBridges ? (code & 0x7Fu) : code;
+                    const uint64_t mult = (g <= HOT8_GAPS)
+                        ? hot8[(g - 1u) * blockDim.x + tid]
+                        : warp_cold[static_cast<uint64_t>(g - HOT8_GAPS - 1u) * 32ULL + lane];
+                    if constexpr (Fast44) r = mm44_mul(r, mult, p, ni32);
+                    else                  r = mm64_mul(r, mult, p, ni64);
+                    const uint64_t de = static_cast<uint64_t>(g) << md.stride_shift;
+                    e -= de;
+                    a_cur -= de;
+                    if constexpr (HasBridges) { if ((code & 0x80u) == 0u) test1(); }
+                    else { test1(); }
+                }
+            } else {
+                auto testm = [&]() {
+                    const uint64_t u = r - (e - 1ULL);
+                    const uint64_t w = (p + 1ULL - e) - r;
+                    if ((u <= 2ULL) | (w <= 2ULL)) d_record_fused_hit(md, p, e, r, true);
+                };
+                testm();
+                for (uint32_t pos = 0u; pos < step_count; ++pos) {
+                    const uint32_t code = static_cast<uint32_t>(__ldg(step_codes + pos));
+                    const uint32_t g = HasBridges ? (code & 0x7Fu) : code;
+                    const uint64_t mult = (g <= HOT8_GAPS)
+                        ? hot8[(g - 1u) * blockDim.x + tid]
+                        : warp_cold[static_cast<uint64_t>(g - HOT8_GAPS - 1u) * 32ULL + lane];
+                    if constexpr (Fast44) r = mm44_mul(r, mult, p, ni32);
+                    else                  r = mm64_mul(r, mult, p, ni64);
+                    e -= static_cast<uint64_t>(g) << md.stride_shift;
+                    if constexpr (HasBridges) { if ((code & 0x80u) == 0u) testm(); }
+                    else { testm(); }
+                }
+            }
+        } else {
+            auto check_slow = [&](uint64_t e_cur, uint64_t rc) {
+                if constexpr (SingleMode) {
+                    const uint64_t a_cur = static_cast<uint64_t>(static_cast<int64_t>(e_cur) - static_cast<int64_t>(md.exp_off[0]));
+                    const uint64_t a_mod = (a_cur < p) ? a_cur : (a_cur % p);
+                    if (rc == a_mod) {
+                        const uint64_t idx = (a_cur - md.min_a[0]) >> md.stride_shift;
+                        const uint64_t wi = idx >> 5;
+                        const uint32_t bit = UINT32_C(1) << (idx & 31u);
+                        if ((__ldg(md.term_bits[0] + wi) & bit) != 0u &&
+                            !d_term_equals_prime_gncw(p, a_cur, md.base, e_cur, md.sign[0])) {
+                            const uint32_t old = atomicAnd(md.term_bits[0] + wi, ~bit);
+                            if (old & bit) {
+                                atomicAdd(md.removed_counts, 1ULL);
+                                if (md.factors[0]) md.factors[0][idx] = p;
+                            }
+                        }
+                    }
+                } else {
+                    const uint64_t e_mod = (e_cur < p) ? e_cur : (e_cur % p);
+                    const uint64_t am = (e_mod != 0ULL) ? (e_mod - 1ULL) : (p - 1ULL);
+                    const uint64_t ap = (e_mod + 1ULL == p) ? 0ULL : (e_mod + 1ULL);
+                    const uint64_t prc = (rc == 0ULL) ? 0ULL : (p - rc);
+                    if (rc == am || rc == e_mod || rc == ap || prc == am || prc == e_mod || prc == ap) {
+                        d_record_fused_hit(md, p, e_cur, rc, false);
+                    }
+                }
+            };
+            check_slow(e, r);
+            for (uint32_t pos = 0u; pos < step_count; ++pos) {
+                const uint32_t code = static_cast<uint32_t>(__ldg(step_codes + pos));
+                const uint32_t g = HasBridges ? (code & 0x7Fu) : code;
+                const uint64_t mult = (g <= HOT8_GAPS)
+                    ? hot8[(g - 1u) * blockDim.x + tid]
+                    : warp_cold[static_cast<uint64_t>(g - HOT8_GAPS - 1u) * 32ULL + lane];
+                if constexpr (Fast44) r = mm44_mul(r, mult, p, ni32);
+                else                  r = mm64_mul(r, mult, p, ni64);
+                e -= static_cast<uint64_t>(g) << md.stride_shift;
+                if constexpr (HasBridges) { if ((code & 0x80u) == 0u) check_slow(e, r); }
+                else { check_slow(e, r); }
             }
         }
     }
@@ -2629,7 +3040,7 @@ static uint64_t sieve_prime_host(Problem& pr, uint64_t p) {
     return removed;
 }
 
-// ------------------------- GPU storage and execution -------------------------
+// ------------------------- GPU storage and Unified Fused Engine -------------------------
 
 template <typename T>
 struct DeviceBuffer {
@@ -2658,14 +3069,15 @@ struct PinnedBuffer {
     void allocate(size_t n) {
         if (ptr) CUDA_CHECK(cudaFreeHost(ptr));
         ptr = nullptr; count = n;
-        if (n) CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&ptr), n * sizeof(T), cudaHostAllocDefault));
+        if (n) CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&ptr), n * sizeof(T), cudaHostAllocPortable));
     }
 };
 
-struct GpuCompletion {
+struct FusedCompletion {
     uint64_t prime_count = 0;
     uint64_t last_prime = 0;
-    uint64_t removed = 0;
+    uint64_t removed_total = 0;
+    uint64_t removed_per_mode[6]{};
     double h2d_ms = 0.0;
     double reset_ms = 0.0;
     double kernel_ms = 0.0;
@@ -2673,176 +3085,280 @@ struct GpuCompletion {
     double total_device_ms = 0.0;
 };
 
-static uint64_t fast44_dispatches=0,generic_dispatches=0;
+static uint64_t fast44_dispatches = 0, generic_dispatches = 0;
 static void print_mont_dispatches() {
-    std::cout<<"Montgomery dispatch: fast44_chunks="<<fast44_dispatches<<", generic_chunks="<<generic_dispatches<<"\n";
+    std::cout << "Arithmetic dispatch: barrett5_chunks=" << fast44_dispatches
+              << ", shoup64_chunks=" << generic_dispatches << "\n";
 }
-class GpuSieve {
+
+class FusedGpuSieve {
 public:
-    explicit GpuSieve(Problem& pr) : p_(pr) {
-        CUDA_CHECK(cudaSetDevice(p_.opt.device));
-        CUDA_CHECK(cudaGetDeviceProperties(&prop_, p_.opt.device));
-        if (p_.opt.threads > prop_.maxThreadsPerBlock)
-            fail("--threads exceeds device maxThreadsPerBlock");
+    explicit FusedGpuSieve(const std::vector<Problem*>& jobs) : jobs_(jobs) {
+        if (jobs_.empty() || jobs_.size() > 6) fail("FusedGpuSieve expects 1..6 modes");
+        const Options& opt = jobs_[0]->opt;
+        CUDA_CHECK(cudaSetDevice(opt.device));
+        CUDA_CHECK(cudaGetDeviceProperties(&prop_, opt.device));
 
-        const uint64_t active_now = active_terms(p_);
-        // compact-gap-v2 has a one-multiply inner transition, so switch much
-        // earlier than the old sparse path: once at least 3/4 of lattice slots
-        // are gone.  Dense remains best while the lattice is still close to full.
-        sparse_mode_ = active_now != 0 &&
-                       p_.candidate_count >= 8 &&
-                       active_now <= p_.candidate_count / 4;
-        kernel_threads_ = sparse_mode_ ? std::min<int>(p_.opt.threads, 256)
-                                       : p_.opt.threads;
-        grid_block_limit_ = p_.opt.blocks != 0
-            ? p_.opt.blocks
-            : prop_.multiProcessorCount * (sparse_mode_ ? 16 : 8);
+        md_ = FusedModeDesc{};
+        md_.num_modes = static_cast<uint32_t>(jobs_.size());
+        md_.base = opt.base;
+        md_.stride_shift = (jobs_[0]->stride == 2) ? 1u : 0u;
+        const uint64_t step_c64 = (md_.stride_shift != 0u)
+            ? (static_cast<uint64_t>(md_.base) * md_.base) : static_cast<uint64_t>(md_.base);
+        md_.step_c32 = (step_c64 <= (UINT64_C(1) << 27)) ? static_cast<uint32_t>(step_c64) : 0u;
+        barrett_p_limit_ = (md_.step_c32 != 0u) ? ((UINT64_C(1) << 63) / static_cast<uint64_t>(md_.step_c32)) : 0ULL;
+        md_.bdiv = make_base_div_magic(md_.base);
 
-        const size_t words = static_cast<size_t>(words_for_bits(p_.candidate_count));
-        d_terms_.allocate(words);
-        CUDA_CHECK(cudaMemcpy(d_terms_.ptr, p_.term_bits.data(),
-                              words * sizeof(uint32_t), cudaMemcpyHostToDevice));
-        if (!p_.factor.empty()) {
-            d_factor_.allocate(static_cast<size_t>(p_.candidate_count));
-            CUDA_CHECK(cudaMemcpy(d_factor_.ptr, p_.factor.data(),
-                                  p_.factor.size() * sizeof(uint64_t), cudaMemcpyHostToDevice));
+#if GNCWSV_OPT_LUT2
+        if (md_.base > 2u && md_.base <= 1048576u) {
+            std::vector<uint2> h_lut(md_.base, make_uint2(0u, 0u));
+            for (uint32_t r = 1u; r < md_.base; ++r) {
+                const uint32_t inv_r = host_inv_u32(r, md_.base);
+                if (inv_r != 0u) {
+                    const uint32_t s = md_.base - inv_r;
+                    const uint32_t tail = static_cast<uint32_t>((UINT64_C(1) + static_cast<uint64_t>(s) * r) / md_.base);
+                    h_lut[r] = make_uint2(s, tail);
+                }
+            }
+            d_inv_lut2_.allocate(h_lut.size());
+            CUDA_CHECK(cudaMemcpy(d_inv_lut2_.ptr, h_lut.data(), h_lut.size() * sizeof(uint2), cudaMemcpyHostToDevice));
         }
+#endif
+        md_.inv_lut2 = d_inv_lut2_.ptr;
 
+        uint64_t min_e = std::numeric_limits<uint64_t>::max();
+        uint64_t max_e = 0;
+        for (size_t s = 0; s < jobs_.size(); ++s) {
+            Problem& pr = *jobs_[s];
+            md_.exp_off[s] = static_cast<int8_t>(mode_offset(pr.opt.mode));
+            md_.sign[s] = static_cast<int8_t>(mode_sign(pr.opt.mode));
+            md_.min_a[s] = pr.opt.min_a;
+            md_.max_a[s] = pr.opt.max_a;
+            const uint64_t e_lo = exponent_for_a(pr, pr.opt.min_a);
+            const uint64_t e_hi = exponent_for_a(pr, pr.opt.max_a);
+            min_e = std::min(min_e, e_lo);
+            max_e = std::max(max_e, e_hi);
+
+            const size_t words = static_cast<size_t>(words_for_bits(pr.candidate_count));
+            d_terms_[s].allocate(words);
+            CUDA_CHECK(cudaMemcpy(d_terms_[s].ptr, pr.term_bits.data(),
+                                  words * sizeof(uint32_t), cudaMemcpyHostToDevice));
+            md_.term_bits[s] = d_terms_[s].ptr;
+            if (!pr.factor.empty()) {
+                d_factors_[s].allocate(static_cast<size_t>(pr.candidate_count));
+                CUDA_CHECK(cudaMemcpy(d_factors_[s].ptr, pr.factor.data(),
+                                      pr.factor.size() * sizeof(uint64_t), cudaMemcpyHostToDevice));
+                md_.factors[s] = d_factors_[s].ptr;
+            }
+        }
+        md_.min_e = min_e;
+        md_.max_e = max_e;
+        md_.e_count = (max_e >= min_e) ? (((max_e - min_e) >> md_.stride_shift) + 1ULL) : 0ULL;
+
+        std::vector<uint64_t> union_e;
+        if (md_.e_count > 0) {
+            std::vector<uint8_t> live_flag(static_cast<size_t>(md_.e_count), 0u);
+            for (size_t s = 0; s < jobs_.size(); ++s) {
+                Problem& pr = *jobs_[s];
+                for (uint64_t idx = 0; idx < pr.candidate_count; ++idx) {
+                    if (!bit_test(pr.term_bits, idx)) continue;
+                    const uint64_t e = exponent_for_a(pr, index_to_a(pr, idx));
+                    const size_t eidx = static_cast<size_t>((e - min_e) >> md_.stride_shift);
+                    live_flag[eidx] = 1u;
+                }
+            }
+            for (size_t eidx = live_flag.size(); eidx-- > 0;) {
+                if (live_flag[eidx]) union_e.push_back(min_e + (static_cast<uint64_t>(eidx) << md_.stride_shift));
+            }
+        }
+        initial_union_live_ = union_e.size();
+        initial_sum_live_ = 0;
+        for (Problem* pr : jobs_) initial_sum_live_ += active_terms(*pr);
+
+        sparse_mode_ = (initial_union_live_ != 0 && md_.e_count >= 16 &&
+                        initial_union_live_ * 100ULL <= md_.e_count * 45ULL);
+
+        kernel_threads_ = 128;
         if (sparse_mode_) {
-            std::vector<uint32_t> active_indices = collect_active_indices(p_);
-            sparse_active_count_ = static_cast<uint64_t>(active_indices.size());
-            d_active_indices_.allocate(active_indices.size());
-            if (!active_indices.empty()) {
-                CUDA_CHECK(cudaMemcpy(d_active_indices_.ptr, active_indices.data(),
-                                      active_indices.size() * sizeof(uint32_t),
-                                      cudaMemcpyHostToDevice));
+            first_e_ = union_e.front();
+            const uint32_t nstreams_est = std::max<uint32_t>(1u, opt.cuda_streams);
+            uint64_t g1_cnt = 0;
+            uint64_t raw_max_gap = 0;
+            for (size_t i = 1; i < union_e.size(); ++i) {
+                const uint64_t dg = (union_e[i - 1] - union_e[i]) >> md_.stride_shift;
+                if (dg == 1ULL) ++g1_cnt;
+                if (dg > raw_max_gap) raw_max_gap = dg;
             }
-
-            std::vector<uint32_t> gaps;
-            if (active_indices.size() > 1) {
-                gaps.reserve(active_indices.size() - 1);
-                for (size_t i = 1; i < active_indices.size(); ++i)
-                    gaps.push_back(active_indices[i] - active_indices[i - 1]);
-            }
-            std::vector<uint32_t> unique_gaps = gaps;
-            std::sort(unique_gaps.begin(), unique_gaps.end());
-            unique_gaps.erase(std::unique(unique_gaps.begin(), unique_gaps.end()), unique_gaps.end());
-            sparse_gap_count_ = static_cast<uint32_t>(unique_gaps.size());
-            sparse_max_gap_ = unique_gaps.empty() ? 0U : unique_gaps.back();
-            sparse_direct_gap8_ = sparse_max_gap_ != 0 && sparse_max_gap_ <= 255U;
-            // v13 fast44 is implemented in the direct-gap sparse kernel.  It is
-            // eligible for each chunk whose actual upper prime is <2^44.
-            // The final requested pmax must not disable fast arithmetic early.
-            sparse_fast44_ = !p_.opt.force_generic_mont;
-            sparse_hot_transitions_ = 0;
-            if (sparse_direct_gap8_) {
-                for (uint32_t g : gaps)
-                    if (g <= p_.opt.sparse_hot_gaps) ++sparse_hot_transitions_;
-            }
-
-            if (sparse_direct_gap8_) {
-                std::vector<uint8_t> gap_steps8(gaps.size());
-                for (size_t i = 0; i < gaps.size(); ++i)
-                    gap_steps8[i] = static_cast<uint8_t>(gaps[i]);
-                d_sparse_gap_steps8_.allocate(gap_steps8.size());
-                if (!gap_steps8.empty()) {
-                    CUDA_CHECK(cudaMemcpy(d_sparse_gap_steps8_.ptr, gap_steps8.data(),
-                                          gap_steps8.size() * sizeof(uint8_t),
-                                          cudaMemcpyHostToDevice));
+            sparse_use_b5_ = (GNCWSV_OPT_BARRETT5 != 0) && (union_e.size() > 1) && (g1_cnt * 10ULL >= (union_e.size() - 1));
+            // Use 256-thread 8-byte Hot8 Montgomery (40 warps/SM, 0-bridge up to gap 127) on deep-sparse worksets (g1 < 10% & max_gap > 40);
+            // use 128-thread Shoup64+Barrett5 on higher-density fused sparse worksets (e.g. Near 3456).
+            sparse_use_hot8_ = (!sparse_use_b5_) && (raw_max_gap > 40ULL);
+            if (sparse_use_hot8_) kernel_threads_ = 256;
+            const uint32_t hot_max = sparse_use_hot8_ ? HOT8_GAPS : (sparse_use_b5_ ? (SPARSE_HOT_SLOTS + 1u) : SPARSE_HOT_SLOTS);
+            const uint32_t max_allowed_gap = sparse_use_hot8_ ? 127u : (GNCWSV_OPT_BRIDGE_ONLY ? hot_max : SPARSE_MAX_GAP_L2);
+            std::vector<uint8_t> step_codes;
+            step_codes.reserve(union_e.size());
+            uint32_t obs_max_gap = 0;
+            sparse_has_bridges_ = false;
+            for (size_t i = 1; i < union_e.size(); ++i) {
+                uint64_t rem_g = (union_e[i - 1] - union_e[i]) >> md_.stride_shift;
+                while (rem_g > max_allowed_gap) {
+                    step_codes.push_back(static_cast<uint8_t>(0x80u | max_allowed_gap));
+                    obs_max_gap = std::max(obs_max_gap, max_allowed_gap);
+                    rem_g -= max_allowed_gap;
+                    sparse_has_bridges_ = true;
                 }
+                const uint32_t g = static_cast<uint32_t>(rem_g);
+                obs_max_gap = std::max(obs_max_gap, g);
+                step_codes.push_back(static_cast<uint8_t>(g));
+            }
+            sparse_step_count_ = static_cast<uint32_t>(step_codes.size());
+            sparse_max_gap_ = obs_max_gap;
+            if (!step_codes.empty()) {
+                d_step_codes_.allocate(step_codes.size());
+                CUDA_CHECK(cudaMemcpy(d_step_codes_.ptr, step_codes.data(),
+                                      step_codes.size() * sizeof(uint8_t), cudaMemcpyHostToDevice));
+            }
+            hot_smem_bytes_ = sparse_use_hot8_
+                ? (static_cast<size_t>(HOT8_GAPS) * kernel_threads_ * sizeof(uint64_t))
+                : (static_cast<size_t>(SPARSE_HOT_SLOTS) * kernel_threads_ * sizeof(ulonglong2));
+            auto cfg_sm = [&](auto fn) {
+                CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                                cudaSharedmemCarveoutMaxShared));
+            };
+            cfg_sm(gncwsieve_sparse_fast_kernel<true,  0, true,  false>);
+            cfg_sm(gncwsieve_sparse_fast_kernel<true,  0, true,  true>);
+            cfg_sm(gncwsieve_sparse_fast_kernel<true,  1, true,  false>);
+            cfg_sm(gncwsieve_sparse_fast_kernel<true,  1, true,  true>);
+            cfg_sm(gncwsieve_sparse_fast_kernel<true,  2, true,  false>);
+            cfg_sm(gncwsieve_sparse_fast_kernel<true,  2, true,  true>);
+            cfg_sm(gncwsieve_sparse_fast_kernel<false, 0, true,  false>);
+            cfg_sm(gncwsieve_sparse_fast_kernel<false, 0, true,  true>);
+            cfg_sm(gncwsieve_sparse_fast_kernel<false, 1, true,  false>);
+            cfg_sm(gncwsieve_sparse_fast_kernel<false, 1, true,  true>);
+            cfg_sm(gncwsieve_sparse_fast_kernel<false, 2, true,  false>);
+            cfg_sm(gncwsieve_sparse_fast_kernel<false, 2, true,  true>);
+            cfg_sm(gncwsieve_sparse_fast_kernel<true,  0, false, false>);
+            cfg_sm(gncwsieve_sparse_fast_kernel<true,  0, false, true>);
+            cfg_sm(gncwsieve_sparse_fast_kernel<true,  1, false, false>);
+            cfg_sm(gncwsieve_sparse_fast_kernel<true,  1, false, true>);
+            cfg_sm(gncwsieve_sparse_fast_kernel<true,  2, false, false>);
+            cfg_sm(gncwsieve_sparse_fast_kernel<true,  2, false, true>);
+            cfg_sm(gncwsieve_sparse_fast_kernel<false, 0, false, false>);
+            cfg_sm(gncwsieve_sparse_fast_kernel<false, 0, false, true>);
+            cfg_sm(gncwsieve_sparse_fast_kernel<false, 1, false, false>);
+            cfg_sm(gncwsieve_sparse_fast_kernel<false, 1, false, true>);
+            cfg_sm(gncwsieve_sparse_fast_kernel<false, 2, false, false>);
+            cfg_sm(gncwsieve_sparse_fast_kernel<false, 2, false, true>);
+            cfg_sm(gncwsieve_sparse_hot8_kernel<true,  true,  true,  false>);
+            cfg_sm(gncwsieve_sparse_hot8_kernel<true,  true,  true,  true>);
+            cfg_sm(gncwsieve_sparse_hot8_kernel<true,  false, true,  false>);
+            cfg_sm(gncwsieve_sparse_hot8_kernel<true,  false, true,  true>);
+            cfg_sm(gncwsieve_sparse_hot8_kernel<false, true,  true,  false>);
+            cfg_sm(gncwsieve_sparse_hot8_kernel<false, true,  true,  true>);
+            cfg_sm(gncwsieve_sparse_hot8_kernel<false, false, true,  false>);
+            cfg_sm(gncwsieve_sparse_hot8_kernel<false, false, true,  true>);
+            cfg_sm(gncwsieve_sparse_hot8_kernel<true,  true,  false, false>);
+            cfg_sm(gncwsieve_sparse_hot8_kernel<true,  true,  false, true>);
+            cfg_sm(gncwsieve_sparse_hot8_kernel<true,  false, false, false>);
+            cfg_sm(gncwsieve_sparse_hot8_kernel<true,  false, false, true>);
+            cfg_sm(gncwsieve_sparse_hot8_kernel<false, true,  false, false>);
+            cfg_sm(gncwsieve_sparse_hot8_kernel<false, true,  false, true>);
+            cfg_sm(gncwsieve_sparse_hot8_kernel<false, false, false, false>);
+            cfg_sm(gncwsieve_sparse_hot8_kernel<false, false, false, true>);
+
+            int bpsm = 0;
+            if (sparse_use_hot8_) {
+                CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                    &bpsm, gncwsieve_sparse_hot8_kernel<true, true, true, false>, kernel_threads_, hot_smem_bytes_));
+                if (bpsm <= 0) bpsm = 4;
+                grid_blocks_ = (opt.blocks != 0) ? opt.blocks : (prop_.multiProcessorCount * bpsm);
             } else {
-                std::vector<uint32_t> gap_ids(gaps.size());
-                for (size_t i = 0; i < gaps.size(); ++i) {
-                    const auto it = std::lower_bound(unique_gaps.begin(), unique_gaps.end(), gaps[i]);
-                    gap_ids[i] = static_cast<uint32_t>(it - unique_gaps.begin());
+                if (md_.num_modes == 1u) {
+                    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                        &bpsm, gncwsieve_sparse_fast_kernel<true, 1, true, true>, kernel_threads_, hot_smem_bytes_));
+                } else {
+                    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                        &bpsm, gncwsieve_sparse_fast_kernel<false, 0, true, false>, kernel_threads_, hot_smem_bytes_));
                 }
-                d_sparse_gap_ids_.allocate(gap_ids.size());
-                if (!gap_ids.empty()) {
-                    CUDA_CHECK(cudaMemcpy(d_sparse_gap_ids_.ptr, gap_ids.data(),
-                                          gap_ids.size() * sizeof(uint32_t),
-                                          cudaMemcpyHostToDevice));
+                if (bpsm <= 0) bpsm = 4;
+                const uint32_t cold_rows_est = (sparse_max_gap_ > SPARSE_HOT_SLOTS) ? (sparse_max_gap_ - SPARSE_HOT_SLOTS) : 0u;
+                int max_l2_blocks = prop_.multiProcessorCount * bpsm;
+                if (cold_rows_est > 0u && prop_.l2CacheSize > 0) {
+                    const size_t l2_budget = (static_cast<size_t>(prop_.l2CacheSize) * 75u) / (100u * nstreams_est);
+                    const size_t bytes_per_blk = static_cast<size_t>(kernel_threads_) * cold_rows_est * sizeof(ulonglong2);
+                    if (bytes_per_blk > 0) {
+                        const int fit_blks = static_cast<int>(l2_budget / bytes_per_blk);
+                        if (fit_blks >= prop_.multiProcessorCount * 4) {
+                            max_l2_blocks = std::min(max_l2_blocks, (fit_blks / prop_.multiProcessorCount) * prop_.multiProcessorCount);
+                        }
+                    }
                 }
-                d_sparse_unique_gaps_.allocate(unique_gaps.size());
-                if (!unique_gaps.empty()) {
-                    CUDA_CHECK(cudaMemcpy(d_sparse_unique_gaps_.ptr, unique_gaps.data(),
-                                          unique_gaps.size() * sizeof(uint32_t),
-                                          cudaMemcpyHostToDevice));
-                }
+                grid_blocks_ = (opt.blocks != 0) ? opt.blocks : max_l2_blocks;
             }
-
-            constexpr size_t table_budget_bytes = size_t(128) << 20;
-            const size_t table_rows = sparse_direct_gap8_
-                ? static_cast<size_t>(sparse_max_gap_)
-                : static_cast<size_t>(sparse_gap_count_);
-            const size_t bytes_per_prime = table_rows * sizeof(uint64_t);
-            sparse_prime_chunk_cap_ = bytes_per_prime == 0
-                ? std::numeric_limits<size_t>::max()
-                : std::max<size_t>(1, table_budget_bytes / bytes_per_prime);
+        } else {
+            int bpsm = 0;
+            if (md_.num_modes == 1u) {
+                CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                    &bpsm, gncwsieve_dense_fused_kernel<true, true, true>, kernel_threads_, 0));
+            } else {
+                CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                    &bpsm, gncwsieve_dense_fused_kernel<false, true, true>, kernel_threads_, 0));
+            }
+            if (bpsm <= 0) bpsm = 5;
+            grid_blocks_ = (opt.blocks != 0) ? opt.blocks : (prop_.multiProcessorCount * bpsm);
         }
 
-        slots_.reserve(p_.opt.cuda_streams);
-        for (uint32_t i = 0; i < p_.opt.cuda_streams; ++i) {
+        const uint32_t nstreams = std::max<uint32_t>(1u, opt.cuda_streams);
+        slots_.reserve(nstreams);
+        for (uint32_t i = 0; i < nstreams; ++i) {
             auto slot = std::make_unique<Slot>();
             CUDA_CHECK(cudaStreamCreateWithFlags(&slot->stream, cudaStreamNonBlocking));
             CUDA_CHECK(cudaEventCreate(&slot->start));
             CUDA_CHECK(cudaEventCreate(&slot->h2d_done));
-            CUDA_CHECK(cudaEventCreate(&slot->reset_done));
             CUDA_CHECK(cudaEventCreate(&slot->kernel_done));
             CUDA_CHECK(cudaEventCreate(&slot->done));
-            slot->d_removed.allocate(1);
-            slot->h_removed.allocate(1);
-            CUDA_CHECK(cudaMemset(slot->d_removed.ptr, 0, sizeof(unsigned long long)));
-            slot->removed_cumulative = 0;
+            slot->d_removed.allocate(6);
+            slot->h_removed.allocate(6);
+            CUDA_CHECK(cudaMemset(slot->d_removed.ptr, 0, 6 * sizeof(unsigned long long)));
+            for (int k = 0; k < 6; ++k) {
+                slot->h_removed.ptr[k] = 0;
+                slot->prev_removed[k] = 0;
+            }
+            if (sparse_mode_) {
+                if (sparse_use_hot8_ && sparse_max_gap_ > HOT8_GAPS) {
+                    const size_t cold_rows = static_cast<size_t>(sparse_max_gap_ - HOT8_GAPS);
+                    const size_t active_threads = static_cast<size_t>(grid_blocks_) * static_cast<size_t>(kernel_threads_);
+                    slot->d_cold_table8.allocate(active_threads * cold_rows);
+                } else if (!sparse_use_hot8_ && sparse_max_gap_ > SPARSE_HOT_SLOTS) {
+                    const size_t cold_rows = static_cast<size_t>(sparse_max_gap_ - SPARSE_HOT_SLOTS);
+                    const size_t active_threads = static_cast<size_t>(grid_blocks_) * static_cast<size_t>(kernel_threads_);
+                    slot->d_cold_table.allocate(active_threads * cold_rows);
+                }
+            }
             slots_.push_back(std::move(slot));
         }
 
-        if (!p_.opt.quiet) {
-            const double density = p_.candidate_count != 0
-                ? 100.0 * static_cast<double>(active_now) /
-                  static_cast<double>(p_.candidate_count)
-                : 0.0;
-            std::cout << "CUDA device " << p_.opt.device << ": " << prop_.name
+        if (!opt.quiet) {
+            const double density = md_.e_count ? (100.0 * static_cast<double>(initial_union_live_) / static_cast<double>(md_.e_count)) : 0.0;
+            std::cout << "CUDA device " << opt.device << ": " << prop_.name
                       << ", SMs=" << prop_.multiProcessorCount
-                      << ", grid blocks=" << grid_block_limit_;
-            if (sparse_mode_)
-                std::cout << ", threads/block=" << kernel_threads_ << ", one thread/prime\n";
-            else
-                std::cout << ", cooperative threads/prime=" << kernel_threads_ << "\n";
-            std::cout << "Candidate kernel: " << (sparse_mode_ ? (sparse_direct_gap8_ ? "compact-gap-v7-hot6-fast44" : "compact-gap-v2") : "dense-lattice")
-                      << ", live=" << active_now << "/" << p_.candidate_count
-                      << " (" << std::fixed << std::setprecision(3) << density << "%)";
-            if (sparse_mode_)
-                std::cout << ", gap classes=" << sparse_gap_count_ << ", max gap=" << sparse_max_gap_
-                          << ", gap table=x-only"
-                          << (sparse_direct_gap8_ ? "/u8-direct" : "/class")
-                          << ", mont=" << (sparse_fast44_ ? "auto-fast44-per-chunk/2x32" : "2x32");
-                if (sparse_direct_gap8_) {
-                    const uint64_t transitions = sparse_active_count_ > 0 ? sparse_active_count_ - 1 : 0;
-                    const double hot_pct = transitions != 0
-                        ? 100.0 * static_cast<double>(sparse_hot_transitions_) / static_cast<double>(transitions)
-                        : 0.0;
-                    const size_t hot_shared_bytes = static_cast<size_t>(p_.opt.sparse_hot_gaps) *
-                                                    static_cast<size_t>(kernel_threads_) * sizeof(uint64_t);
-                    std::cout << ", hot gaps=" << p_.opt.sparse_hot_gaps << "/shared-specialized ("
-                              << std::setprecision(1) << hot_pct << "% transitions)"
-                              << ", shared/block=" << std::setprecision(1)
-                              << (static_cast<double>(hot_shared_bytes) / 1024.0) << "KiB"
-                              << ", p>amax direct-a";
-                }
-            std::cout << ".\n"
-                      << "CUDA pipeline: " << slots_.size()
-                      << " pinned buffer/stream" << (slots_.size() == 1 ? "" : "s")
-                      << " (asynchronous H2D + kernel)\n";
+                      << ", fused modes=" << md_.num_modes
+                      << ", launch=" << grid_blocks_ << "x" << kernel_threads_
+                      << ", kernel=" << (sparse_mode_ ? (sparse_use_hot8_ ? "sparse-hot8-256t" : "sparse-shoup64-l2") : "dense-barrett5-ilp2")
+                      << ", union_e=" << initial_union_live_ << "/" << md_.e_count
+                      << " (" << std::fixed << std::setprecision(2) << density << "%)";
+            if (sparse_mode_) std::cout << ", steps=" << sparse_step_count_ << ", max_gap=" << sparse_max_gap_;
+            std::cout << ".\n";
         }
     }
 
-    ~GpuSieve() {
+    ~FusedGpuSieve() {
         for (auto& slot_ptr : slots_) {
             Slot& s = *slot_ptr;
             if (s.stream) cudaStreamSynchronize(s.stream);
             if (s.start) cudaEventDestroy(s.start);
             if (s.h2d_done) cudaEventDestroy(s.h2d_done);
-            if (s.reset_done) cudaEventDestroy(s.reset_done);
             if (s.kernel_done) cudaEventDestroy(s.kernel_done);
             if (s.done) cudaEventDestroy(s.done);
             if (s.stream) cudaStreamDestroy(s.stream);
@@ -2852,36 +3368,28 @@ public:
 
     size_t capacity() const { return slots_.size(); }
     size_t in_flight() const { return order_.size(); }
+    bool sparse_mode() const { return sparse_mode_; }
     double staging_seconds() const { return staging_seconds_; }
     uint64_t direct_pinned_batches() const { return direct_pinned_batches_; }
     uint64_t fallback_staged_batches() const { return fallback_staged_batches_; }
-    bool sparse_mode() const { return sparse_mode_; }
-    bool validated_64k_group() const {
-        return prop_.major==8 && prop_.minor==9 && prop_.multiProcessorCount==24 && sparse_mode_ && sparse_direct_gap8_;
-    }
-    uint64_t sparse_active_count() const { return sparse_active_count_; }
 
-    bool should_rebuild_compact(uint64_t remaining) const {
-        if (remaining == 0) return false;
-        if (!sparse_mode_)
-            return p_.candidate_count >= 8 && remaining <= p_.candidate_count / 4;
-        // Repack after losing 20% of the compact workset.  The compact kernel
-        // is candidate-linear, so stale terms translate almost directly into
-        // wasted Montgomery recurrences.
-        return sparse_active_count_ >= 2 && remaining * 5 <= sparse_active_count_ * 4;
+    bool should_rebuild(uint64_t cur_sum_live) const {
+        if (cur_sum_live == 0) return false;
+        if (!sparse_mode_) {
+            return md_.e_count >= 16 && cur_sum_live * 100ULL <= md_.e_count * 45ULL * md_.num_modes;
+        }
+        return initial_sum_live_ >= 8 && cur_sum_live * 5ULL <= initial_sum_live_ * 4ULL;
     }
+    bool should_rebuild_compact(uint64_t cur_sum_live) const { return should_rebuild(cur_sum_live); }
 
     void submit(const PrimeBatch& batch, size_t offset, size_t prime_count) {
         if (prime_count == 0) return;
-        if (!batch.data || offset > batch.count || prime_count > batch.count - offset)
-            fail("Internal invalid prime batch span");
         submit(batch.data + offset, prime_count, batch.owner, batch.pinned);
     }
 
     void submit(const uint64_t* primes, size_t prime_count,
                 std::shared_ptr<void> owner, bool source_is_pinned) {
         if (prime_count == 0) return;
-        if (!primes) fail("Internal null prime batch");
         if (order_.size() >= slots_.size())
             fail("Internal CUDA pipeline overflow: retire a slot before submit");
 
@@ -2897,130 +3405,130 @@ public:
 
         const uint64_t* h_source = primes;
         if (source_is_pinned) {
-            if (!owner) fail("Pinned prime batch is missing its lifetime owner");
             ++direct_pinned_batches_;
         } else {
             ensure_staging_capacity(s, prime_count);
-            auto stage_start = std::chrono::steady_clock::now();
+            auto t0 = std::chrono::steady_clock::now();
             std::memcpy(s.h_primes.ptr, primes, prime_count * sizeof(uint64_t));
-            staging_seconds_ += std::chrono::duration<double>(
-                std::chrono::steady_clock::now() - stage_start).count();
+            staging_seconds_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             h_source = s.h_primes.ptr;
             ++fallback_staged_batches_;
         }
+
         CUDA_CHECK(cudaEventRecord(s.start, s.stream));
         CUDA_CHECK(cudaMemcpyAsync(s.d_primes.ptr, h_source,
                                    prime_count * sizeof(uint64_t),
                                    cudaMemcpyHostToDevice, s.stream));
         CUDA_CHECK(cudaEventRecord(s.h2d_done, s.stream));
-        // d_removed is cumulative per stream slot.  Do not launch an 8-byte
-        // cudaMemset for every prime batch; it accounted for ~18 seconds in
-        // the 3.5-minute RTX 4060 benchmark.
-        CUDA_CHECK(cudaEventRecord(s.reset_done, s.stream));
+
+        FusedModeDesc md = md_;
+        md.removed_counts = s.d_removed.ptr;
+
+        const uint64_t p_first = primes[0];
+        const uint64_t p_last = primes[prime_count - 1];
+        const bool single_m = (md.num_modes == 1u);
+        const bool use_b5 = (GNCWSV_OPT_BARRETT5 != 0) && (!jobs_[0]->opt.force_generic_mont) &&
+                            (md.step_c32 != 0u) && (p_last < barrett_p_limit_);
+        const bool fast_p = (p_first > md.max_e + 1ULL) && (p_first > static_cast<uint64_t>(md.base));
+        if (use_b5) ++fast44_dispatches; else ++generic_dispatches;
+
+        const int launch_blocks = static_cast<int>(std::max<uint64_t>(1ULL, std::min<uint64_t>(
+            static_cast<uint64_t>(grid_blocks_),
+            (prime_count + static_cast<size_t>(kernel_threads_) - 1u) / static_cast<size_t>(kernel_threads_))));
 
         if (sparse_mode_) {
-            size_t done = 0;
-            while (done < prime_count) {
-                const size_t chunk = std::min(prime_count - done, sparse_prime_chunk_cap_);
-                ensure_sparse_table_capacity(s, chunk);
-                const uint64_t needed_blocks =
-                    (static_cast<uint64_t>(chunk) + static_cast<uint64_t>(kernel_threads_) - 1ULL) /
-                    static_cast<uint64_t>(kernel_threads_);
-                const int grid_blocks = static_cast<int>(std::max<uint64_t>(1ULL, std::min<uint64_t>(
-                    static_cast<uint64_t>(grid_block_limit_), needed_blocks)));
-                if (sparse_direct_gap8_) {
-                    const size_t shared_bytes = static_cast<size_t>(p_.opt.sparse_hot_gaps) *
-                                                static_cast<size_t>(kernel_threads_) * sizeof(uint64_t);
-#define GNCWSV_LAUNCH_HOT_F(H, F) \
-                    gncwsieve_sparse_hotgap_kernel<H, F><<<grid_blocks, kernel_threads_, shared_bytes, s.stream>>>( \
-                        s.d_primes.ptr + done, chunk, \
-                        d_active_indices_.ptr, sparse_active_count_, \
-                        d_sparse_gap_steps8_.ptr, sparse_max_gap_, \
-                        p_.opt.base, mode_offset(p_.opt.mode), mode_sign(p_.opt.mode), \
-                        p_.opt.min_a, p_.opt.max_a, p_.stride, \
-                        d_terms_.ptr, d_factor_.ptr, s.d_removed.ptr, \
-                        s.d_gap_x_table.ptr)
-#define GNCWSV_DISPATCH_HOT(F) \
-                    switch (p_.opt.sparse_hot_gaps) { \
-                        case 0:  GNCWSV_LAUNCH_HOT_F(0, F);  break; \
-                        case 2:  GNCWSV_LAUNCH_HOT_F(2, F);  break; \
-                        case 4:  GNCWSV_LAUNCH_HOT_F(4, F);  break; \
-                        case 6:  GNCWSV_LAUNCH_HOT_F(6, F);  break; \
-                        case 8:  GNCWSV_LAUNCH_HOT_F(8, F);  break; \
-                        case 12: GNCWSV_LAUNCH_HOT_F(12, F); break; \
-                        case 16: GNCWSV_LAUNCH_HOT_F(16, F); break; \
-                        default: fail("Internal error: invalid --hot-gaps specialization"); \
-                    }
-                    // PrimeBatch spans are ordered. A mixed threshold chunk
-                    // conservatively uses the generic kernel for its entirety.
-                    const bool fast44=sparse_fast44_ && primes[done+chunk-1]<(UINT64_C(1)<<44);
-                    if (fast44) { ++fast44_dispatches;GNCWSV_DISPATCH_HOT(true); }
-                    else { ++generic_dispatches;GNCWSV_DISPATCH_HOT(false); }
-#undef GNCWSV_DISPATCH_HOT
-#undef GNCWSV_LAUNCH_HOT_F
-                } else {
-                    const bool fast44 = sparse_fast44_ && primes[done + chunk - 1] < (UINT64_C(1) << 44);
-                    if (fast44) {
-                        ++fast44_dispatches;
-                        gncwsieve_sparse_xonly_kernel<true><<<grid_blocks, kernel_threads_, 0, s.stream>>>(
-                            s.d_primes.ptr + done, chunk,
-                            d_active_indices_.ptr, sparse_active_count_,
-                            d_sparse_gap_steps8_.ptr,
-                            d_sparse_gap_ids_.ptr, d_sparse_unique_gaps_.ptr,
-                            sparse_gap_count_, sparse_max_gap_, 0,
-                            p_.opt.base, mode_offset(p_.opt.mode), mode_sign(p_.opt.mode),
-                            p_.opt.min_a, p_.opt.max_a, p_.stride,
-                            d_terms_.ptr, d_factor_.ptr, s.d_removed.ptr,
-                            s.d_gap_x_table.ptr);
+            if (sparse_use_hot8_) {
+                const bool use_f44 = (!jobs_[0]->opt.force_generic_mont) && (p_last < (UINT64_C(1) << 44));
+                auto disp_h8 = [&](auto sm_tag, auto f44_tag, auto fp_tag, auto hb_tag) {
+                    constexpr bool SM = decltype(sm_tag)::value;
+                    constexpr bool F44 = decltype(f44_tag)::value;
+                    constexpr bool FP = decltype(fp_tag)::value;
+                    constexpr bool HB = decltype(hb_tag)::value;
+                    gncwsieve_sparse_hot8_kernel<SM, F44, FP, HB><<<launch_blocks, kernel_threads_, hot_smem_bytes_, s.stream>>>(
+                        s.d_primes.ptr, prime_count, d_step_codes_.ptr, sparse_step_count_,
+                        sparse_max_gap_, first_e_, md, s.d_cold_table8.ptr);
+                };
+                auto disp_h8_hb = [&](auto sm_tag, auto f44_tag, auto fp_tag) {
+                    if (sparse_has_bridges_) disp_h8(sm_tag, f44_tag, fp_tag, std::true_type{});
+                    else                     disp_h8(sm_tag, f44_tag, fp_tag, std::false_type{});
+                };
+                auto disp_h8_fp = [&](auto sm_tag, auto f44_tag) {
+                    if (fast_p) disp_h8_hb(sm_tag, f44_tag, std::true_type{});
+                    else        disp_h8_hb(sm_tag, f44_tag, std::false_type{});
+                };
+                auto disp_h8_f44 = [&](auto sm_tag) {
+                    if (use_f44) disp_h8_fp(sm_tag, std::true_type{});
+                    else         disp_h8_fp(sm_tag, std::false_type{});
+                };
+                if (single_m) disp_h8_f44(std::true_type{});
+                else          disp_h8_f44(std::false_type{});
+            } else {
+                const int skind = (GNCWSV_OPT_SHOUP == 0) ? 2 : ((sparse_use_b5_ && use_b5) ? 0 : 1);
+                auto disp_sp = [&](auto sm_tag, auto fp_tag, auto hb_tag) {
+                    constexpr bool SM = decltype(sm_tag)::value;
+                    constexpr bool FP = decltype(fp_tag)::value;
+                    constexpr bool HB = decltype(hb_tag)::value;
+                    if (skind == 0) {
+                        gncwsieve_sparse_fast_kernel<SM, 0, FP, HB><<<launch_blocks, kernel_threads_, hot_smem_bytes_, s.stream>>>(
+                            s.d_primes.ptr, prime_count, d_step_codes_.ptr, sparse_step_count_,
+                            sparse_max_gap_, first_e_, md, s.d_cold_table.ptr);
+                    } else if (skind == 1) {
+                        gncwsieve_sparse_fast_kernel<SM, 1, FP, HB><<<launch_blocks, kernel_threads_, hot_smem_bytes_, s.stream>>>(
+                            s.d_primes.ptr, prime_count, d_step_codes_.ptr, sparse_step_count_,
+                            sparse_max_gap_, first_e_, md, s.d_cold_table.ptr);
                     } else {
-                        ++generic_dispatches;
-                        gncwsieve_sparse_xonly_kernel<false><<<grid_blocks, kernel_threads_, 0, s.stream>>>(
-                            s.d_primes.ptr + done, chunk,
-                            d_active_indices_.ptr, sparse_active_count_,
-                            d_sparse_gap_steps8_.ptr,
-                            d_sparse_gap_ids_.ptr, d_sparse_unique_gaps_.ptr,
-                            sparse_gap_count_, sparse_max_gap_, 0,
-                            p_.opt.base, mode_offset(p_.opt.mode), mode_sign(p_.opt.mode),
-                            p_.opt.min_a, p_.opt.max_a, p_.stride,
-                            d_terms_.ptr, d_factor_.ptr, s.d_removed.ptr,
-                            s.d_gap_x_table.ptr);
+                        gncwsieve_sparse_fast_kernel<SM, 2, FP, HB><<<launch_blocks, kernel_threads_, hot_smem_bytes_, s.stream>>>(
+                            s.d_primes.ptr, prime_count, d_step_codes_.ptr, sparse_step_count_,
+                            sparse_max_gap_, first_e_, md, s.d_cold_table.ptr);
                     }
+                };
+                auto disp_hb = [&](auto sm_tag, auto fp_tag) {
+                    if (sparse_has_bridges_) disp_sp(sm_tag, fp_tag, std::true_type{});
+                    else                     disp_sp(sm_tag, fp_tag, std::false_type{});
+                };
+                if (single_m) {
+                    if (fast_p) disp_hb(std::true_type{}, std::true_type{});
+                    else        disp_hb(std::true_type{}, std::false_type{});
+                } else {
+                    if (fast_p) disp_hb(std::false_type{}, std::true_type{});
+                    else        disp_hb(std::false_type{}, std::false_type{});
                 }
-                CUDA_CHECK(cudaGetLastError());
-                done += chunk;
             }
         } else {
-            const int grid_blocks = static_cast<int>(std::min<uint64_t>(
-                static_cast<uint64_t>(grid_block_limit_), static_cast<uint64_t>(prime_count)));
-            if (primes[prime_count - 1] < (UINT64_C(1) << 44)) {
-                gncwsieve_dense_kernel<true><<<grid_blocks, kernel_threads_, 0, s.stream>>>(
-                    s.d_primes.ptr, prime_count,
-                    p_.opt.base, mode_offset(p_.opt.mode), mode_sign(p_.opt.mode),
-                    p_.opt.min_a, p_.opt.max_a, p_.stride, p_.candidate_count,
-                    d_terms_.ptr, d_factor_.ptr, s.d_removed.ptr);
-            } else {
-                gncwsieve_dense_kernel<false><<<grid_blocks, kernel_threads_, 0, s.stream>>>(
-                    s.d_primes.ptr, prime_count,
-                    p_.opt.base, mode_offset(p_.opt.mode), mode_sign(p_.opt.mode),
-                    p_.opt.min_a, p_.opt.max_a, p_.stride, p_.candidate_count,
-                    d_terms_.ptr, d_factor_.ptr, s.d_removed.ptr);
-            }
-            CUDA_CHECK(cudaGetLastError());
+            auto disp_dn = [&](auto sm_tag, auto b5_tag, auto fp_tag) {
+                constexpr bool SM = decltype(sm_tag)::value;
+                constexpr bool B5 = decltype(b5_tag)::value;
+                constexpr bool FP = decltype(fp_tag)::value;
+                gncwsieve_dense_fused_kernel<SM, B5, FP><<<launch_blocks, kernel_threads_, 0, s.stream>>>(
+                    s.d_primes.ptr, prime_count, md);
+            };
+            auto disp_fp = [&](auto sm_tag, auto b5_tag) {
+                if (fast_p) disp_dn(sm_tag, b5_tag, std::true_type{});
+                else        disp_dn(sm_tag, b5_tag, std::false_type{});
+            };
+            auto disp_b5 = [&](auto sm_tag) {
+                if (use_b5) disp_fp(sm_tag, std::true_type{});
+                else        disp_fp(sm_tag, std::false_type{});
+            };
+            if (single_m) disp_b5(std::true_type{});
+            else          disp_b5(std::false_type{});
         }
+
+        CUDA_CHECK(cudaGetLastError());
         CUDA_CHECK(cudaEventRecord(s.kernel_done, s.stream));
         CUDA_CHECK(cudaMemcpyAsync(s.h_removed.ptr, s.d_removed.ptr,
-                                   sizeof(unsigned long long),
+                                   6 * sizeof(unsigned long long),
                                    cudaMemcpyDeviceToHost, s.stream));
         CUDA_CHECK(cudaEventRecord(s.done, s.stream));
 
         s.host_owner = std::move(owner);
         s.prime_count = prime_count;
-        s.last_prime = primes[prime_count - 1];
+        s.last_prime = p_last;
         s.in_flight = true;
         order_.push_back(slot_index);
     }
 
-    GpuCompletion retire_oldest() {
+    FusedCompletion retire_oldest() {
         if (order_.empty()) fail("Internal CUDA pipeline underflow");
         const size_t slot_index = order_.front();
         order_.pop_front();
@@ -3033,17 +3541,19 @@ public:
             return static_cast<double>(ms);
         };
 
-        GpuCompletion c;
+        FusedCompletion c;
         c.prime_count = s.prime_count;
         c.last_prime = s.last_prime;
-        const uint64_t removed_now = static_cast<uint64_t>(*s.h_removed.ptr);
-        if (removed_now < s.removed_cumulative)
-            fail("Internal CUDA removed counter moved backwards");
-        c.removed = removed_now - s.removed_cumulative;
-        s.removed_cumulative = removed_now;
+        for (size_t k = 0; k < jobs_.size(); ++k) {
+            const uint64_t now_v = static_cast<uint64_t>(s.h_removed.ptr[k]);
+            if (now_v < s.prev_removed[k]) fail("Internal CUDA removed counter moved backwards");
+            c.removed_per_mode[k] = now_v - s.prev_removed[k];
+            s.prev_removed[k] = now_v;
+            c.removed_total += c.removed_per_mode[k];
+        }
         c.h2d_ms = elapsed(s.start, s.h2d_done);
-        c.reset_ms = elapsed(s.h2d_done, s.reset_done);
-        c.kernel_ms = elapsed(s.reset_done, s.kernel_done);
+        c.reset_ms = 0.0;
+        c.kernel_ms = elapsed(s.h2d_done, s.kernel_done);
         c.d2h_ms = elapsed(s.kernel_done, s.done);
         c.total_device_ms = elapsed(s.start, s.done);
 
@@ -3056,90 +3566,68 @@ public:
 
     void download() {
         if (!order_.empty()) fail("Internal error: CUDA pipeline must be drained before download");
-        const size_t words = static_cast<size_t>(words_for_bits(p_.candidate_count));
-        CUDA_CHECK(cudaMemcpy(p_.term_bits.data(), d_terms_.ptr,
-                              words * sizeof(uint32_t), cudaMemcpyDeviceToHost));
-        if (!p_.factor.empty())
-            CUDA_CHECK(cudaMemcpy(p_.factor.data(), d_factor_.ptr,
-                                  p_.factor.size() * sizeof(uint64_t), cudaMemcpyDeviceToHost));
+        for (size_t s = 0; s < jobs_.size(); ++s) {
+            Problem& pr = *jobs_[s];
+            const size_t words = static_cast<size_t>(words_for_bits(pr.candidate_count));
+            CUDA_CHECK(cudaMemcpy(pr.term_bits.data(), d_terms_[s].ptr,
+                                  words * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+            if (!pr.factor.empty()) {
+                CUDA_CHECK(cudaMemcpy(pr.factor.data(), d_factors_[s].ptr,
+                                      pr.factor.size() * sizeof(uint64_t), cudaMemcpyDeviceToHost));
+            }
+        }
     }
 
 private:
     struct Slot {
         DeviceBuffer<uint64_t> d_primes;
-        DeviceBuffer<uint64_t> d_gap_x_table;
+        DeviceBuffer<ulonglong2> d_cold_table;
+        DeviceBuffer<uint64_t> d_cold_table8;
         DeviceBuffer<unsigned long long> d_removed;
         PinnedBuffer<uint64_t> h_primes;
         PinnedBuffer<unsigned long long> h_removed;
+        uint64_t prev_removed[6]{};
         cudaStream_t stream = nullptr;
         cudaEvent_t start = nullptr;
         cudaEvent_t h2d_done = nullptr;
-        cudaEvent_t reset_done = nullptr;
         cudaEvent_t kernel_done = nullptr;
         cudaEvent_t done = nullptr;
         bool in_flight = false;
         uint64_t prime_count = 0;
         uint64_t last_prime = 0;
         std::shared_ptr<void> host_owner;
-        uint64_t removed_cumulative = 0;
     };
 
     void ensure_device_capacity(Slot& s, size_t needed) {
         if (s.d_primes.count >= needed) return;
-        const size_t grown = needed + needed / 4 + 4096;
-        s.d_primes.allocate(grown);
+        s.d_primes.allocate(needed + needed / 4 + 4096);
     }
 
     void ensure_staging_capacity(Slot& s, size_t needed) {
         if (s.h_primes.count >= needed) return;
-        const size_t grown = needed + needed / 4 + 4096;
-        s.h_primes.allocate(grown);
+        s.h_primes.allocate(needed + needed / 4 + 4096);
     }
 
-    void ensure_sparse_table_capacity(Slot& s, size_t chunk_primes) {
-        if (!sparse_mode_) return;
-        if (sparse_direct_gap8_) {
-            const size_t cold_rows = (sparse_max_gap_ > p_.opt.sparse_hot_gaps)
-                ? static_cast<size_t>(sparse_max_gap_ - p_.opt.sparse_hot_gaps) : 0u;
-            if (cold_rows == 0) return;
-            const uint64_t needed_blocks =
-                (static_cast<uint64_t>(chunk_primes) + static_cast<uint64_t>(kernel_threads_) - 1ULL) /
-                static_cast<uint64_t>(kernel_threads_);
-            const size_t grid_blocks = static_cast<size_t>(std::max<uint64_t>(1ULL, std::min<uint64_t>(
-                static_cast<uint64_t>(grid_block_limit_), needed_blocks)));
-            const size_t active_threads = grid_blocks * static_cast<size_t>(kernel_threads_);
-            const size_t needed = active_threads * cold_rows;
-            if (s.d_gap_x_table.count >= needed) return;
-            s.d_gap_x_table.allocate(needed);
-            return;
-        }
-        const size_t rows = static_cast<size_t>(sparse_gap_count_);
-        if (rows == 0) return;
-        if (chunk_primes > std::numeric_limits<size_t>::max() / rows)
-            fail("Sparse x-only gap table size overflow");
-        const size_t needed = chunk_primes * rows;
-        if (s.d_gap_x_table.count >= needed) return;
-        s.d_gap_x_table.allocate(needed);
-    }
-
-    Problem& p_;
+    std::vector<Problem*> jobs_;
     cudaDeviceProp prop_{};
-    DeviceBuffer<uint32_t> d_terms_;
-    DeviceBuffer<uint64_t> d_factor_;
-    DeviceBuffer<uint32_t> d_active_indices_;
-    DeviceBuffer<uint8_t> d_sparse_gap_steps8_;
-    DeviceBuffer<uint32_t> d_sparse_gap_ids_;
-    DeviceBuffer<uint32_t> d_sparse_unique_gaps_;
+    FusedModeDesc md_{};
+    uint64_t barrett_p_limit_ = 0;
+    DeviceBuffer<uint2> d_inv_lut2_;
+    DeviceBuffer<uint32_t> d_terms_[6];
+    DeviceBuffer<uint64_t> d_factors_[6];
+    DeviceBuffer<uint8_t> d_step_codes_;
     bool sparse_mode_ = false;
-    uint64_t sparse_active_count_ = 0;
-    uint32_t sparse_gap_count_ = 0;
+    bool sparse_use_b5_ = false;
+    bool sparse_use_hot8_ = false;
+    bool sparse_has_bridges_ = false;
+    uint64_t initial_union_live_ = 0;
+    uint64_t initial_sum_live_ = 0;
+    uint64_t first_e_ = 0;
+    uint32_t sparse_step_count_ = 0;
     uint32_t sparse_max_gap_ = 0;
-    bool sparse_direct_gap8_ = false;
-    bool sparse_fast44_ = false;
-    uint64_t sparse_hot_transitions_ = 0;
-    size_t sparse_prime_chunk_cap_ = std::numeric_limits<size_t>::max();
-    int kernel_threads_ = 256;
-    int grid_block_limit_ = 0;
+    size_t hot_smem_bytes_ = 0;
+    int kernel_threads_ = 128;
+    int grid_blocks_ = 0;
     std::vector<std::unique_ptr<Slot>> slots_;
     std::deque<size_t> order_;
     size_t next_slot_ = 0;
@@ -3148,19 +3636,81 @@ private:
     uint64_t fallback_staged_batches_ = 0;
 };
 
+using GpuSieve = FusedGpuSieve;
+
 // ------------------------- output and verification -------------------------
 
-static void write_terms(const Problem& p, uint64_t largest_prime) {
-    std::ofstream out(p.opt.output_terms, std::ios::trunc);
-    if (!out) fail("Unable to open output terms file: " + p.opt.output_terms);
-    out << "# GNCWSV p=" << largest_prime
-        << " base=" << p.opt.base
-        << " mode=" << static_cast<int>(p.opt.mode)
-        << " amin=" << p.opt.min_a
-        << " amax=" << p.opt.max_a << '\n';
-    for (uint64_t i = 0; i < p.candidate_count; ++i) {
-        if (bit_test(p.term_bits, i)) out << term_text(p, index_to_a(p, i)) << '\n';
+static void atomic_write_single(const std::string& path, const std::string& content) {
+    const std::string tmp = path + ".tmp." + std::to_string(
+#if defined(_WIN32)
+        static_cast<unsigned long>(GetCurrentProcessId())
+#else
+        static_cast<unsigned long>(getpid())
+#endif
+    );
+#if defined(_WIN32)
+    auto to_w = [](const std::string& s) -> std::wstring {
+        if (s.empty()) return {};
+        int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
+        if (n <= 1) return {};
+        std::wstring w(static_cast<size_t>(n - 1), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, w.data(), n);
+        return w;
+    };
+    const std::wstring wtmp = to_w(tmp), wdst = to_w(path);
+    HANDLE h = CreateFileW(wtmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) fail("Unable to create temp output file: " + tmp);
+    const char* ptr = content.data(); size_t rem = content.size();
+    while (rem > 0) {
+        DWORD chunk = static_cast<DWORD>(std::min<size_t>(rem, 1u << 26)), wr = 0;
+        if (!WriteFile(h, ptr, chunk, &wr, nullptr) || wr != chunk) { CloseHandle(h); DeleteFileW(wtmp.c_str()); fail("Write failed: " + tmp); }
+        ptr += wr; rem -= wr;
     }
+    if (!FlushFileBuffers(h)) { CloseHandle(h); DeleteFileW(wtmp.c_str()); fail("Flush failed: " + tmp); }
+    CloseHandle(h);
+    bool moved = false;
+    for (int att = 0; att < 20; ++att) {
+        if (MoveFileExW(wtmp.c_str(), wdst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) { moved = true; break; }
+        DWORD err = GetLastError();
+        if (err != ERROR_ACCESS_DENIED && err != ERROR_SHARING_VIOLATION) break;
+        Sleep(25u * static_cast<DWORD>(att + 1));
+    }
+    if (!moved) { DeleteFileW(wtmp.c_str()); fail("Atomic replace failed: " + path); }
+#else
+    int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) fail("Unable to open temp output file: " + tmp);
+    const char* ptr = content.data(); size_t rem = content.size();
+    while (rem > 0) {
+        ssize_t n = ::write(fd, ptr, rem);
+        if (n < 0) { if (errno == EINTR) continue; ::close(fd); ::unlink(tmp.c_str()); fail("Write failed: " + tmp); }
+        ptr += n; rem -= static_cast<size_t>(n);
+    }
+    if (::fsync(fd) != 0) { ::close(fd); ::unlink(tmp.c_str()); fail("fsync failed: " + tmp); }
+    if (::close(fd) != 0) { ::unlink(tmp.c_str()); fail("close failed: " + tmp); }
+    if (::rename(tmp.c_str(), path.c_str()) != 0) { ::unlink(tmp.c_str()); fail("rename failed: " + path); }
+#endif
+}
+
+static void write_terms(const Problem& p, uint64_t largest_prime) {
+    std::string out;
+    out.reserve(static_cast<size_t>(active_terms(p)) * 22u + 128u);
+    out += "# GNCWSV p="; append_u64_dec(out, largest_prime);
+    out += " base="; append_u64_dec(out, p.opt.base);
+    out += " mode="; append_u64_dec(out, static_cast<uint64_t>(static_cast<int>(p.opt.mode)));
+    out += " amin="; append_u64_dec(out, p.opt.min_a);
+    out += " amax="; append_u64_dec(out, p.opt.max_a);
+    out.push_back('\n');
+    const uint32_t base = p.opt.base;
+    const int off = mode_offset(p.opt.mode);
+    const int sgn = mode_sign(p.opt.mode);
+    for (uint64_t i = 0; i < p.candidate_count; ++i) {
+        if (bit_test(p.term_bits, i)) {
+            const uint64_t a = index_to_a(p, i);
+            const uint64_t e = static_cast<uint64_t>(static_cast<int64_t>(a) + static_cast<int64_t>(off));
+            append_term_line(out, a, base, e, sgn);
+        }
+    }
+    atomic_write_single(p.opt.output_terms, out);
 }
 
 static uint64_t write_factors(const Problem& p) {
@@ -3420,12 +3970,12 @@ static uint64_t run_sieve(Problem& p) {
     // Otherwise construction stays lazy until the CPU cutoff has been handled.
     std::unique_ptr<GpuSieve> gpu;
     if (p.opt.min_prime >= p.opt.cpu_small_prime && p.opt.max_prime > p.opt.cpu_small_prime)
-        gpu = std::make_unique<GpuSieve>(p);
+        gpu = std::make_unique<FusedGpuSieve>(std::vector<Problem*>{&p});
 
     PrimeStream stream(p.opt.min_prime, p.opt.max_prime, p.opt.batch_primes,
                        p.opt.prime_mode, p.opt.mr_switch_sqrt, p.opt.segment_mib,
                        p.opt.prime_threads, p.opt.prime_region_batches,
-                       p.opt.prime_prefetch, p.opt.cuda_streams, p.opt.quiet);
+                       p.opt.prime_prefetch, p.opt.cuda_streams, p.opt.quiet, p.opt.device);
     if (!p.opt.quiet) {
         std::cout << "Prime generator: " << stream.description() << "\n"
                   << "Prime pipeline: " << p.opt.prime_prefetch
@@ -3436,12 +3986,12 @@ static uint64_t run_sieve(Problem& p) {
 
     auto retire_one = [&]() {
         const auto wait_start = std::chrono::steady_clock::now();
-        GpuCompletion c = gpu->retire_oldest();
+        FusedCompletion c = gpu->retire_oldest();
         gpu_backpressure_seconds += std::chrono::duration<double>(
             std::chrono::steady_clock::now() - wait_start).count();
         primes_tested += c.prime_count;
         gpu_primes += c.prime_count;
-        factors_found += c.removed;
+        factors_found += c.removed_total;
         largest_prime = c.last_prime;
         ++gpu_batches;
         gpu_h2d_ms += c.h2d_ms;
@@ -3480,7 +4030,7 @@ static uint64_t run_sieve(Problem& p) {
                       << " to skip newly empty lattice positions.\n";
         }
         gpu.reset();
-        gpu = std::make_unique<GpuSieve>(p);
+        gpu = std::make_unique<FusedGpuSieve>(std::vector<Problem*>{&p});
     };
 
     PrimeBatch batch;
@@ -3512,7 +4062,7 @@ static uint64_t run_sieve(Problem& p) {
         if (first_gpu_index != batch.count) {
             size_t gpu_offset = first_gpu_index;
             while (gpu_offset < batch.count && !g_interrupted) {
-                if (!gpu) gpu = std::make_unique<GpuSieve>(p);
+                if (!gpu) gpu = std::make_unique<FusedGpuSieve>(std::vector<Problem*>{&p});
                 while (gpu->in_flight() >= gpu->capacity()) retire_one();
                 maybe_rebuild_gpu_for_compaction();
 
@@ -3521,7 +4071,7 @@ static uint64_t run_sieve(Problem& p) {
                 // sparse mode.  While still dense, retire every 32768 primes so
                 // the bitmap can compact at essentially the old responsiveness.
                 if (!gpu->sparse_mode())
-                    submit_count = std::min<size_t>(submit_count, size_t(1) << 15);
+                    submit_count = std::min<size_t>(submit_count, size_t(1) << 17);
 
                 gpu->submit(batch, gpu_offset, submit_count);
                 gpu_offset += submit_count;
@@ -3590,6 +4140,112 @@ static uint64_t run_sieve(Problem& p) {
     return largest_prime;
 }
 
+static int run_selftest(int device) {
+    CUDA_CHECK(cudaSetDevice(device));
+    size_t checks = 0;
+
+    std::vector<uint64_t> small_ps;
+    for (uint64_t q = 3; q <= 25000; q += 2) if (is_prime_mr(q)) small_ps.push_back(q);
+
+    auto test_fused = [&](uint32_t base, uint64_t amin, uint64_t amax,
+                          const std::vector<GncwMode>& modes, const std::vector<uint64_t>& primes,
+                          bool pre_sparse) {
+        std::vector<Problem> cpu_jobs(modes.size()), gpu_jobs(modes.size());
+        std::vector<Problem*> gpu_ptrs;
+        for (size_t i = 0; i < modes.size(); ++i) {
+            auto init_p = [&](Problem& pr) {
+                pr.opt.base = base; pr.opt.mode = modes[i]; pr.opt.mode_mask = 1u << (static_cast<int>(modes[i]) - 1);
+                pr.opt.min_a = amin; pr.opt.max_a = amax;
+                pr.opt.device = device; pr.opt.quiet = true; pr.opt.verify_factors = true;
+                pr.opt.output_factors = "mem";
+                configure_candidate_lattice(pr);
+                fill_bits(pr.term_bits, pr.candidate_count, true);
+                if (pre_sparse) {
+                    for (uint64_t k = 0; k < pr.candidate_count; ++k) {
+                        if ((k % 9ULL) != (i % 9ULL)) bit_clear(pr.term_bits, k);
+                    }
+                }
+                pr.factor.assign(static_cast<size_t>(pr.candidate_count), 0ULL);
+            };
+            init_p(cpu_jobs[i]);
+            init_p(gpu_jobs[i]);
+            gpu_ptrs.push_back(&gpu_jobs[i]);
+        }
+        for (uint64_t q : primes) {
+            for (auto& cj : cpu_jobs) (void)sieve_prime_host(cj, q);
+        }
+        {
+            FusedGpuSieve fg(gpu_ptrs);
+            fg.submit(primes.data(), primes.size(), nullptr, false);
+            (void)fg.retire_oldest();
+            fg.download();
+        }
+        for (size_t i = 0; i < modes.size(); ++i) {
+            if (cpu_jobs[i].term_bits != gpu_jobs[i].term_bits) {
+                fail("GNCWSV selftest bit mismatch base=" + std::to_string(base) +
+                     " mode=" + std::to_string(static_cast<int>(modes[i])) +
+                     " sparse=" + std::to_string(pre_sparse));
+            }
+            for (uint64_t idx = 0; idx < gpu_jobs[i].candidate_count; ++idx) {
+                uint64_t q = gpu_jobs[i].factor[static_cast<size_t>(idx)];
+                if (q != 0ULL) {
+                    uint64_t a = index_to_a(gpu_jobs[i], idx);
+                    if (!factor_is_valid(gpu_jobs[i], q, a) || term_equals_prime_host(gpu_jobs[i], q, a))
+                        fail("GNCWSV selftest invalid factor q=" + std::to_string(q));
+                }
+            }
+            ++checks;
+        }
+    };
+
+    test_fused(77u, 100u, 1200u, {GncwMode::Woodall}, small_ps, false);
+    test_fused(77u, 100u, 1200u, {GncwMode::Woodall}, small_ps, true);
+    test_fused(77u, 100u, 1200u, {GncwMode::NearWoodall1, GncwMode::NearWoodall2, GncwMode::NearCullen1, GncwMode::NearCullen2}, small_ps, false);
+    test_fused(77u, 100u, 1200u, {GncwMode::NearWoodall1, GncwMode::NearWoodall2, GncwMode::NearCullen1, GncwMode::NearCullen2}, small_ps, true);
+    test_fused(2u,  2u,   600u,  {GncwMode::Woodall, GncwMode::Cullen, GncwMode::NearWoodall1, GncwMode::NearWoodall2, GncwMode::NearCullen1, GncwMode::NearCullen2}, small_ps, false);
+    test_fused(2u,  2u,   600u,  {GncwMode::Woodall, GncwMode::Cullen, GncwMode::NearWoodall1, GncwMode::NearWoodall2, GncwMode::NearCullen1, GncwMode::NearCullen2}, small_ps, true);
+
+    auto find_p = [](uint64_t start, int64_t dir) {
+        uint64_t x = start | 1ULL;
+        while (!is_prime_mr(x)) x = static_cast<uint64_t>(static_cast<int64_t>(x) + 2 * dir);
+        return x;
+    };
+    std::vector<uint64_t> high_hit_ps = {
+        find_p(UINT64_C(100000000000001), +1),
+        find_p(UINT64_C(31000000000000001), +1),
+        find_p((UINT64_C(1) << 61) - 1ULL, -1),
+        find_p(PMAX_MAX, -1),
+    };
+    // Dynamically find exact 55..61-bit prime factors (> 3e16!) of a*2^(a+off) +/- 1!
+    for (uint64_t a_try = 48; a_try <= 57; ++a_try) {
+        for (int off : {-1, 0, +1}) {
+            uint64_t e = static_cast<uint64_t>(static_cast<int64_t>(a_try) + off);
+            if (e > 57) continue;
+            for (int sg : {-1, +1}) {
+                uint64_t val = (a_try << e) + (sg > 0 ? UINT64_C(1) : ~UINT64_C(0));
+                uint64_t rem = val;
+                for (uint64_t d = 3; d <= 10000; d += 2) {
+                    while (rem % d == 0ULL) rem /= d;
+                }
+                if (rem > UINT64_C(30000000000000000) && rem <= PMAX_MAX && is_prime_mr(rem)) {
+                    high_hit_ps.push_back(rem);
+                }
+            }
+        }
+    }
+    std::sort(high_hit_ps.begin(), high_hit_ps.end());
+    high_hit_ps.erase(std::unique(high_hit_ps.begin(), high_hit_ps.end()), high_hit_ps.end());
+    test_fused(2u, 2u, 200u, {GncwMode::Woodall, GncwMode::Cullen, GncwMode::NearWoodall1, GncwMode::NearWoodall2, GncwMode::NearCullen1, GncwMode::NearCullen2}, high_hit_ps, false);
+    test_fused(2u, 2u, 200u, {GncwMode::Woodall, GncwMode::Cullen, GncwMode::NearWoodall1, GncwMode::NearWoodall2, GncwMode::NearCullen1, GncwMode::NearCullen2}, high_hit_ps, true);
+    test_fused(77u, 100u, 500u, {GncwMode::NearWoodall1, GncwMode::NearWoodall2, GncwMode::NearCullen1, GncwMode::NearCullen2}, high_hit_ps, false);
+    test_fused(77u, 100u, 500u, {GncwMode::NearWoodall1, GncwMode::NearWoodall2, GncwMode::NearCullen1, GncwMode::NearCullen2}, high_hit_ps, true);
+
+    std::cout << "GNCWSV_SELFTEST_PASS checks=" << checks
+              << " high_bit_primes=" << high_hit_ps.size()
+              << " (all 6 modes + fused Near 3456 + dense/sparse + Barrett5/Shoup64 + p>3e16..2^62-1 exact factors)\n";
+    return 0;
+}
+
 #include "gncw_multi.hpp"
 
 } // namespace gncw_cuda
@@ -3605,28 +4261,42 @@ void display_banner() {
     printf("%s\n","       `Y8bood8P'   Y8P o8o        `8  Y8P  `Y8bood8P'  Y8P     `8'      `8'     Y8P 8''88888P'  Y8P     `8'     Y8P      ");
     printf("%s\n","══════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════");
     printf("%s\n","                                        Generalized (Near) Cullen / Woodall Siever                                        ");
-    printf("%s\n","                                           Version 1.2.0 CUDA by A.P. Dec 2026                                            ");
+    printf("                                           Version %s CUDA by A.P. Dec 2026                                            \n",
+           gncw_cuda::APP_VERSION);
 }
 
 #include "console_utf8.hpp"
 
 int main(int argc, char** argv) {
     prp_console::initialize_utf8_output();
-    display_banner();
     using namespace gncw_cuda;
     try {
-        std::signal(SIGINT, handle_interrupt);
-#if defined(SIGBREAK)
-        std::signal(SIGBREAK, handle_interrupt);
-#endif
+        install_signal_handlers();
         Options opt;
         parse_options(argc, argv, opt);
-        if (opt.help) { print_help(); return 0; }
         if (opt.version) { std::cout << APP_VERSION << '\n'; return 0; }
+        if (opt.engine_info) {
+            std::cout << "program=GNCWSV version=" << APP_VERSION
+                      << " build=" << BUILD_ID
+                      << " fuse_multi=" << GNCWSV_OPT_FUSE_MULTI
+                      << " barrett5=" << GNCWSV_OPT_BARRETT5
+                      << " shoup64=" << GNCWSV_OPT_SHOUP
+                      << " hot_slots=" << GNCWSV_OPT_HOT_SLOTS
+                      << " bridge_only=" << GNCWSV_OPT_BRIDGE_ONLY
+                      << " dense_ilp2=" << GNCWSV_OPT_DENSE_ILP2
+                      << " lut2=" << GNCWSV_OPT_LUT2
+                      << " pmax_cap=2^62-1\n";
+            return 0;
+        }
+        if (!opt.quiet) display_banner();
+        if (opt.help) { print_help(); return 0; }
+        if (opt.selftest) { return run_selftest(opt.device); }
 
         if (requires_multi_coordinator(opt)) {
-            const bool quiet=opt.quiet;const int result=run_multi_coordinator(std::move(opt));
-            if(!quiet)print_mont_dispatches();return result;
+            const bool quiet = opt.quiet;
+            const int result = run_multi_coordinator(std::move(opt));
+            if (!quiet) print_mont_dispatches();
+            return result;
         }
 
         Problem p; p.opt = std::move(opt);
@@ -3651,7 +4321,7 @@ int main(int argc, char** argv) {
         uint64_t factors = write_factors(p);
         if (!p.opt.output_factors.empty()) std::cout << "Wrote " << factors << " new factors to " << p.opt.output_factors << ".\n";
         std::cout << "Wrote remaining terms to " << p.opt.output_terms << ".\n";
-        if(!p.opt.quiet)print_mont_dispatches();
+        if (!p.opt.quiet) print_mont_dispatches();
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "Fatal error: " << e.what() << '\n';

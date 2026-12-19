@@ -1,9 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Derived from GNCWSV / GPRSV; A.P. 2026; original mtsieve authors retained in LICENSE.
+static uint64_t add_mod_host(uint64_t a, uint64_t b, uint64_t m) {
+    a %= m; b %= m;
+    return (a >= m - b) ? (a - (m - b)) : (a + b);
+}
+
 static uint64_t mul_mod_host(uint64_t a, uint64_t b, uint64_t m) {
 #if defined(_MSC_VER) && defined(_M_X64)
+    if (a >= m) a %= m;
+    if (b >= m) b %= m;
     uint64_t hi = 0;
     uint64_t lo = _umul128(a, b, &hi);
+    if (hi >= m) hi %= m;
     uint64_t rem = 0;
     (void)_udiv128(hi, lo, m, &rem);
     return rem;
@@ -386,7 +394,7 @@ public:
         uint64_t* replacement = nullptr;
         CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&replacement),
                                  grown * sizeof(uint64_t),
-                                 cudaHostAllocDefault));
+                                 cudaHostAllocPortable));
         std::memcpy(replacement, region.ptr, region.count * sizeof(uint64_t));
         CUDA_CHECK(cudaFreeHost(region.ptr));
         size_t old_capacity = region.capacity;
@@ -429,7 +437,7 @@ private:
             fail("Pinned prime-region allocation overflow");
         CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&region.ptr),
                                  initial_capacity_ * sizeof(uint64_t),
-                                 cudaHostAllocDefault));
+                                 cudaHostAllocPortable));
         region.capacity = initial_capacity_;
         {
             std::lock_guard<std::mutex> lock(mu_);
@@ -467,13 +475,14 @@ public:
                 PrimeMode requested, uint64_t mr_switch_sqrt, uint32_t segment_mib,
                 uint32_t requested_prime_threads, uint32_t prime_region_batches,
                 uint32_t prime_prefetch, uint32_t cuda_streams,
-                bool quiet)
+                bool quiet, int cuda_device = 0)
         : pmin_(pmin), pmax_(pmax), batch_size_(batch_size),
           segment_mib_(segment_mib),
           ps_region_batches_(std::max<uint32_t>(1, prime_region_batches)),
           prime_prefetch_(std::max<uint32_t>(1, prime_prefetch)),
           cuda_streams_(std::max<uint32_t>(1, cuda_streams)),
-          quiet_(quiet) {
+          quiet_(quiet),
+          cuda_device_(cuda_device) {
         uint64_t root = isqrt_u64(pmax_);
         unsigned hardware_threads = std::thread::hardware_concurrency();
         if (hardware_threads == 0) hardware_threads = 1;
@@ -498,10 +507,10 @@ public:
                 // staging memcpy.  Additional pool entries cover batches
                 // already queued for the consumer and CUDA streams whose H2D
                 // copies are still in flight.
-                ps_max_outstanding_regions_ = std::max<size_t>(1, prime_threads_);
                 size_t queued_regions =
                     (static_cast<size_t>(prime_prefetch_) + ps_region_batches_ - 1) /
                     ps_region_batches_;
+                ps_max_outstanding_regions_ = std::max<size_t>(2, static_cast<size_t>(prime_threads_) + 1);
                 size_t max_pinned_regions = ps_max_outstanding_regions_ +
                     queued_regions + static_cast<size_t>(cuda_streams_) + 1;
 
@@ -557,6 +566,10 @@ public:
     }
 
     ~PrimeStream() {
+        stop();
+    }
+
+    void stop() {
         stop_primesieve_workers();
     }
 
@@ -676,6 +689,7 @@ private:
     }
 
     void primesieve_worker() {
+        (void)cudaSetDevice(cuda_device_);
         PrimeSieveIteratorAbi it{};
         bool initialized = false;
         try {
@@ -776,6 +790,7 @@ private:
                        (ps_assign_low_ > pmax_ && ps_outstanding_regions_ == 0);
             });
             if (ps_error_) std::rethrow_exception(ps_error_);
+            if (ps_stop_) return false;
 
             auto it = ps_completed_regions_.find(ps_next_consume_id_);
             if (it == ps_completed_regions_.end()) {
@@ -906,6 +921,7 @@ private:
     uint32_t prime_prefetch_ = 32;
     uint32_t cuda_streams_ = 2;
     bool quiet_;
+    int cuda_device_ = 0;
     PrimeMode mode_ = PrimeMode::Auto;
 
     std::unique_ptr<PrimeSieveRuntime> ps_;
@@ -947,6 +963,7 @@ public:
             std::lock_guard<std::mutex> lock(mu_);
             stop_ = true;
         }
+        stream_.stop();
         cv_not_full_.notify_all();
         cv_not_empty_.notify_all();
         if (worker_.joinable()) worker_.join();

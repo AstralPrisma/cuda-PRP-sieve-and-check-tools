@@ -72,11 +72,20 @@ inline cpp_int modulus(const Expression& e,const std::function<bool()>& stopped=
     validate(e);
     long double estimate=e.n*std::log2((long double)e.b)+e.b*std::log2((long double)e.n);
     if(estimate>max_modulus_bits-1) throw std::runtime_error("candidate exceeds supported bit limit");
+    cpp_int value = 0;
+    if (e.b > 0 && (e.b & (e.b - 1)) == 0) {
+        unsigned shift = 0; uint64_t t = e.b; while ((t >>= 1) != 0) ++shift;
+        value = (power(e.n, e.b, stopped) << (static_cast<size_t>(shift) * static_cast<size_t>(e.n))) + e.c;
+    } else if (e.n > 0 && (e.n & (e.n - 1)) == 0) {
+        unsigned shift = 0; uint64_t t = e.n; while ((t >>= 1) != 0) ++shift;
+        value = (power(e.b, e.n, stopped) << (static_cast<size_t>(shift) * static_cast<size_t>(e.b))) + e.c;
+    } else {
 #ifdef FAST_REDC_HAS_FAST_MUL_CPU
-    cpp_int value=fast_redc::fast_mul_cpu(power(e.b,e.n,stopped),power(e.n,e.b,stopped))+e.c;
+        value = fast_redc::fast_mul_cpu(power(e.b,e.n,stopped),power(e.n,e.b,stopped))+e.c;
 #else
-    cpp_int value=power(e.b,e.n,stopped)*power(e.n,e.b,stopped)+e.c;
+        value = power(e.b,e.n,stopped)*power(e.n,e.b,stopped)+e.c;
 #endif
+    }
     if(boost::multiprecision::msb(value)+1>max_modulus_bits) throw std::runtime_error("candidate exceeds supported bit limit");
     return value;
 }

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // GHCW family model, Copyright (C) 2026 AstralPrisma (A.P.).
 #pragma once
+#ifdef GHCW_MODEL_WITH_BOOST
 #include <boost/multiprecision/cpp_int.hpp>
+#endif
 #include <cstdint>
 #include <functional>
 #include <numeric>
@@ -11,7 +13,9 @@
 #include <cmath>
 
 namespace ghcw_model {
+#ifdef GHCW_MODEL_WITH_BOOST
 using boost::multiprecision::cpp_int;
+#endif
 constexpr uint64_t parameter_max = UINT32_MAX;
 constexpr uint64_t max_modulus_bits = (uint64_t(1)<<20)*15-16;
 struct Expression {
@@ -22,11 +26,18 @@ struct Expression {
     }
 };
 inline uint64_t number(const std::string& value) {
-    if(value.empty() || value.size()>20 || value.find_first_not_of("0123456789")!=std::string::npos)
+    if(value.empty() || value.size()>20)
         throw std::runtime_error("expected an unsigned decimal integer");
-    size_t used=0; auto n=std::stoull(value,&used);
-    if(used!=value.size()) throw std::runtime_error("invalid integer suffix");
-    return n;
+    uint64_t out = 0;
+    for (unsigned char ch : value) {
+        if (ch < '0' || ch > '9')
+            throw std::runtime_error("expected an unsigned decimal integer");
+        uint32_t d = static_cast<uint32_t>(ch - '0');
+        if (out > (UINT64_MAX - d) / 10ULL)
+            throw std::runtime_error("integer overflow");
+        out = out * 10ULL + d;
+    }
+    return out;
 }
 inline void validate(const Expression& e) {
     if(e.b<2 || e.n<2 || e.b>parameter_max || e.n>parameter_max || (e.c!=1 && e.c!=-1))
@@ -41,6 +52,20 @@ inline Expression parse(const std::string& text) {
     if(e.n!=number(m[3]) || e.b!=number(m[4])) throw std::runtime_error("crossed bases/exponents do not match");
     validate(e);return e;
 }
+// Fast zero-allocation survivor mask for (b, n): bit 0 = PLUS (+1), bit 1 = MINUS (-1).
+// Identical algebra to composite_reason(), computing gcd(b, n) once per n.
+inline uint32_t survivor_mask_fast(uint64_t b, uint64_t n, uint32_t req_mask) {
+    if ((b & 1ULL) && (n & 1ULL)) return 0u;
+    uint64_t d = std::gcd(b, n);
+    uint32_t out = req_mask;
+    if ((out & 2u) && d > 1ULL) out &= ~2u;
+    if (out & 1u) {
+        uint64_t d_odd = d;
+        while (d_odd && !(d_odd & 1ULL)) d_odd >>= 1;
+        if (d_odd > 1ULL) out &= ~1u;
+    }
+    return out;
+}
 inline std::string composite_reason(const Expression& e) {
     validate(e);
     if((e.b&1) && (e.n&1)) return "factor-2";
@@ -50,6 +75,7 @@ inline std::string composite_reason(const Expression& e) {
     if(e.c==1 && d>1) return "sum-of-odd-powers-divisor="+std::to_string(d);
     return {};
 }
+#ifdef GHCW_MODEL_WITH_BOOST
 inline cpp_int power(uint64_t base,uint64_t exponent,const std::function<bool()>& stopped={}) {
     cpp_int r=1,a=base;
     while(exponent) {
@@ -67,4 +93,5 @@ inline cpp_int modulus(const Expression& e,const std::function<bool()>& stopped=
     if(boost::multiprecision::msb(value)+1>max_modulus_bits) throw std::runtime_error("candidate exceeds supported bit limit");
     return value;
 }
+#endif
 }

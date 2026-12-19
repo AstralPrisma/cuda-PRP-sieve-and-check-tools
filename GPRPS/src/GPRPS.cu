@@ -145,6 +145,8 @@ void install_check_signal_handlers() {
     std::signal(SIGINT, gprps_signal_handler);
 #ifdef _WIN32
     std::signal(SIGBREAK, gprps_signal_handler);
+#else
+    std::signal(SIGTERM, gprps_signal_handler);
 #endif
 }
 
@@ -656,6 +658,7 @@ struct GprpsCheckpoint {
 
 constexpr uint32_t kGprpsCheckpointVersion = 1;
 constexpr uint32_t kGprpsCheckpointVersionFastMont = 2;
+constexpr uint32_t kGprpsCheckpointVersionFastMontSmooth = 3;
 constexpr uint8_t kGprpsCheckpointMagic[8] = {'G', 'S', 'R', 'P', 'C', 'K', '1', 0};
 
 uint32_t checkpoint_c_field(int c) {
@@ -679,7 +682,7 @@ void validate_checkpoint_shape(const GprpsCheckpoint& checkpoint) {
     uint64_t eff_n_lim = checkpoint.n;
     if (checkpoint.b > 2 && (checkpoint.b & (checkpoint.b - 1)) == 0) { uint64_t m = 0, tb = checkpoint.b; while (tb > 1) { tb >>= 1; ++m; } if (eff_n_lim <= UINT64_MAX / m) eff_n_lim *= m; else eff_n_lim = UINT64_MAX; }
     if (checkpoint.group_size == 0 || checkpoint.group_size > eff_n_lim ||
-        checkpoint.log_len == 0 || checkpoint.log_len > 21 ||
+        checkpoint.log_len == 0 || checkpoint.log_len > 22 ||
         checkpoint.window_bits == 0 || checkpoint.window_bits > 8) {
         throw std::runtime_error("checkpoint contains invalid representation metadata");
     }
@@ -693,7 +696,7 @@ void validate_checkpoint_shape(const GprpsCheckpoint& checkpoint) {
         throw std::runtime_error("checkpoint contains invalid progress metadata");
     }
     const uint64_t active = static_cast<uint64_t>(checkpoint.digits.size());
-    if (active == 0 || active > (uint64_t(1) << 20) + 32 ||
+    if (active == 0 || active > (3ull * (uint64_t(1) << 19)) + 64 ||
         (uint64_t(1) << checkpoint.log_len) < 2 * active) {
         throw std::runtime_error("checkpoint contains an invalid digit count");
     }
@@ -729,7 +732,16 @@ std::array<uint8_t, 32> gprps_checkpoint_digest(const GprpsCheckpoint& checkpoin
     checkpoint_sha_u64(sha, checkpoint.processed_bits);
     checkpoint_sha_u64(sha, checkpoint.multiply_count);
     checkpoint_sha_u64(sha, static_cast<uint64_t>(checkpoint.digits.size()));
-    for (const uint32_t digit : checkpoint.digits) checkpoint_sha_u32(sha, digit);
+    std::array<uint8_t, 65536> buf{};
+    size_t pos = 0;
+    for (const uint32_t digit : checkpoint.digits) {
+        buf[pos++] = static_cast<uint8_t>(digit & 0xFFu);
+        buf[pos++] = static_cast<uint8_t>((digit >> 8) & 0xFFu);
+        buf[pos++] = static_cast<uint8_t>((digit >> 16) & 0xFFu);
+        buf[pos++] = static_cast<uint8_t>((digit >> 24) & 0xFFu);
+        if (pos == buf.size()) { sha.update(buf.data(), pos); pos = 0; }
+    }
+    if (pos > 0) sha.update(buf.data(), pos);
     return sha.final();
 }
 
@@ -766,9 +778,16 @@ uint64_t checkpoint_read_u64(std::istream& input, const std::string& path) {
 void write_gprps_checkpoint(const std::string& path, const GprpsCheckpoint& checkpoint) {
     validate_checkpoint_shape(checkpoint);
     const auto digest = gprps_checkpoint_digest(checkpoint);
-    const std::string temporary_path = path + ".tmp";
+#ifdef _WIN32
+    const uint64_t pid = static_cast<uint64_t>(GetCurrentProcessId());
+#else
+    const uint64_t pid = static_cast<uint64_t>(getpid());
+#endif
+    const std::string temporary_path = path + ".tmp." + std::to_string(pid);
+    const std::filesystem::path tmp_fs = std::filesystem::u8path(temporary_path);
+    const std::filesystem::path dst_fs = std::filesystem::u8path(path);
     {
-        std::ofstream output(temporary_path, std::ios::binary | std::ios::trunc);
+        std::ofstream output(tmp_fs, std::ios::binary | std::ios::trunc);
         if (!output) {
             throw std::runtime_error("cannot open checkpoint temp file for writing: " + temporary_path);
         }
@@ -791,13 +810,26 @@ void write_gprps_checkpoint(const std::string& path, const GprpsCheckpoint& chec
         checkpoint_write_u64(output, static_cast<uint64_t>(checkpoint.digits.size()));
         output.write(reinterpret_cast<const char*>(digest.data()),
                      static_cast<std::streamsize>(digest.size()));
-        for (const uint32_t digit : checkpoint.digits) checkpoint_write_u32(output, digit);
+        std::array<uint8_t, 65536> buf{};
+        size_t pos = 0;
+        for (const uint32_t digit : checkpoint.digits) {
+            buf[pos++] = static_cast<uint8_t>(digit & 0xFFu);
+            buf[pos++] = static_cast<uint8_t>((digit >> 8) & 0xFFu);
+            buf[pos++] = static_cast<uint8_t>((digit >> 16) & 0xFFu);
+            buf[pos++] = static_cast<uint8_t>((digit >> 24) & 0xFFu);
+            if (pos == buf.size()) { output.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(pos)); pos = 0; }
+        }
+        if (pos > 0) output.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(pos));
         output.flush();
-        if (!output) throw std::runtime_error("failed while writing checkpoint: " + temporary_path);
+        if (!output) {
+            output.close();
+            std::error_code ec; std::filesystem::remove(tmp_fs, ec);
+            throw std::runtime_error("failed while writing checkpoint: " + temporary_path);
+        }
     }
 #ifdef _WIN32
-    const std::wstring temporary_w = std::filesystem::path(temporary_path).wstring();
-    const std::wstring target_w = std::filesystem::path(path).wstring();
+    const std::wstring temporary_w = tmp_fs.wstring();
+    const std::wstring target_w = dst_fs.wstring();
     HANDLE handle = CreateFileW(temporary_w.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
                                 nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (handle == INVALID_HANDLE_VALUE) {
@@ -814,12 +846,22 @@ void write_gprps_checkpoint(const std::string& path, const GprpsCheckpoint& chec
                                  std::to_string(static_cast<unsigned long>(error)) + ")");
     }
     CloseHandle(handle);
-    if (!MoveFileExW(temporary_w.c_str(), target_w.c_str(),
-                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        const DWORD error = GetLastError();
+    bool moved = false;
+    DWORD last_err = 0;
+    for (int attempt = 0; attempt < 6; ++attempt) {
+        if (MoveFileExW(temporary_w.c_str(), target_w.c_str(),
+                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            moved = true;
+            break;
+        }
+        last_err = GetLastError();
+        Sleep(static_cast<DWORD>(2 + ((pid + attempt) % 7)));
+    }
+    if (!moved) {
+        std::error_code ec; std::filesystem::remove(tmp_fs, ec);
         throw std::runtime_error("cannot move checkpoint temp file into place: " + path +
                                  " (Windows error " +
-                                 std::to_string(static_cast<unsigned long>(error)) + ")");
+                                 std::to_string(static_cast<unsigned long>(last_err)) + ")");
     }
 #else
     const int descriptor = ::open(temporary_path.c_str(), O_RDONLY);
@@ -840,7 +882,7 @@ void write_gprps_checkpoint(const std::string& path, const GprpsCheckpoint& chec
         throw std::runtime_error("cannot move checkpoint temp file into place: " + path +
                                  " (errno " + std::to_string(errno) + ")");
     }
-    std::filesystem::path parent = std::filesystem::path(path).parent_path();
+    std::filesystem::path parent = dst_fs.parent_path();
     if (parent.empty()) parent = ".";
     const int directory_descriptor = ::open(parent.string().c_str(), O_RDONLY | O_DIRECTORY);
     if (directory_descriptor < 0) {
@@ -860,7 +902,7 @@ void write_gprps_checkpoint(const std::string& path, const GprpsCheckpoint& chec
 }
 
 GprpsCheckpoint read_gprps_checkpoint(const std::string& path) {
-    std::ifstream input(path, std::ios::binary);
+    std::ifstream input(std::filesystem::u8path(path), std::ios::binary);
     if (!input) throw std::runtime_error("cannot open checkpoint file: " + path);
     uint8_t magic[8];
     input.read(reinterpret_cast<char*>(magic), sizeof(magic));
@@ -869,7 +911,9 @@ GprpsCheckpoint read_gprps_checkpoint(const std::string& path) {
         throw std::runtime_error("unsupported GPRPS checkpoint format: " + path);
     }
     const uint32_t version = checkpoint_read_u32(input, path);
-    if (version != kGprpsCheckpointVersion && version != kGprpsCheckpointVersionFastMont) {
+    if (version != kGprpsCheckpointVersion &&
+        version != kGprpsCheckpointVersionFastMont &&
+        version != kGprpsCheckpointVersionFastMontSmooth) {
         throw std::runtime_error("unsupported GPRPS checkpoint version: " + path);
     }
     GprpsCheckpoint checkpoint;
@@ -888,7 +932,7 @@ GprpsCheckpoint read_gprps_checkpoint(const std::string& path) {
     checkpoint.processed_bits = checkpoint_read_u64(input, path);
     checkpoint.multiply_count = checkpoint_read_u64(input, path);
     const uint64_t digit_count = checkpoint_read_u64(input, path);
-    if (digit_count == 0 || digit_count > (uint64_t(1) << 20) + 32) {
+    if (digit_count == 0 || digit_count > (3ull * (uint64_t(1) << 19)) + 64) {
         throw std::runtime_error("checkpoint digit count is out of range: " + path);
     }
     std::array<uint8_t, 32> expected_digest{};
@@ -896,7 +940,21 @@ GprpsCheckpoint read_gprps_checkpoint(const std::string& path) {
                static_cast<std::streamsize>(expected_digest.size()));
     if (!input) throw std::runtime_error("checkpoint digest is truncated: " + path);
     checkpoint.digits.resize(static_cast<size_t>(digit_count));
-    for (uint32_t& digit : checkpoint.digits) digit = checkpoint_read_u32(input, path);
+    std::array<uint8_t, 65536> buf{};
+    size_t idx = 0;
+    while (idx < checkpoint.digits.size()) {
+        const size_t batch = std::min<size_t>(checkpoint.digits.size() - idx, buf.size() / 4);
+        input.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(batch * 4));
+        if (!input) throw std::runtime_error("checkpoint is truncated: " + path);
+        for (size_t i = 0; i < batch; ++i) {
+            checkpoint.digits[idx + i] =
+                static_cast<uint32_t>(buf[4 * i]) |
+                (static_cast<uint32_t>(buf[4 * i + 1]) << 8) |
+                (static_cast<uint32_t>(buf[4 * i + 2]) << 16) |
+                (static_cast<uint32_t>(buf[4 * i + 3]) << 24);
+        }
+        idx += batch;
+    }
     char trailing = 0;
     if (input.read(&trailing, 1)) throw std::runtime_error("checkpoint has trailing data: " + path);
     if (!input.eof()) throw std::runtime_error("failed while checking checkpoint length: " + path);
@@ -924,7 +982,10 @@ std::pair<uint64_t, uint64_t> checkpoint_residue_checksum(
 void run_gprps_checkpoint_info(const std::string& path) {
     const GprpsCheckpoint checkpoint = read_gprps_checkpoint(path);
     const auto checksum = checkpoint_residue_checksum(checkpoint);
+    const char* dom = (checkpoint.version == kGprpsCheckpointVersion) ? "ordinary"
+                    : (checkpoint.version == kGprpsCheckpointVersionFastMontSmooth ? "fast-mont-smooth" : "fast-mont");
     std::cout << "checkpoint-info: path=" << path
+              << ", version=" << checkpoint.version << ", domain=" << dom
               << ", N=" << checkpoint.k << "*" << checkpoint.b << "^"
               << checkpoint.n << (checkpoint.c == 1 ? "+1" : "-1")
               << ", witness=" << checkpoint.witness
@@ -2634,33 +2695,62 @@ static bool run_gprps_fast_driver(uint64_t k, uint64_t b, uint64_t n, int c, int
         while (tb > 1) { tb >>= 1; ++shift_m; }
         if (n <= UINT64_MAX / shift_m) { eff_b = 2; eff_n = n * shift_m; }
     }
+
+    // Peek checkpoint BEFORE plan selection so legacy v1 falls back cleanly and existing v2 resumes natively via force_g!
+    GprpsCheckpoint pre_loaded{};
+    bool has_pre_loaded = false;
+    int force_g = 0;
+    if (check_mode && ck_cfg.resume) {
+        pre_loaded = read_gprps_checkpoint(ck_cfg.path);
+        if (pre_loaded.k != k || pre_loaded.b != b || pre_loaded.n != n || pre_loaded.c != c || pre_loaded.witness != check_witness) {
+            throw std::runtime_error("checkpoint metadata does not match candidate/witness");
+        }
+        if (pre_loaded.version == kGprpsCheckpointVersion) return false; // v1 ordinary -> legacy!
+        if (pre_loaded.version != kGprpsCheckpointVersionFastMont &&
+            pre_loaded.version != kGprpsCheckpointVersionFastMontSmooth) {
+            throw std::runtime_error("unsupported fast-general checkpoint version");
+        }
+        has_pre_loaded = true;
+        force_g = static_cast<int>(pre_loaded.group_size);
+    }
+
     gprps_fast::GeneralPlan plan;
-    if (!gprps_fast::select_general_plan(k, eff_b, eff_n, 0, plan)) return false;
+    if (!gprps_fast::select_general_plan(k, eff_b, eff_n, force_g, plan)) {
+        if (has_pre_loaded) throw std::runtime_error("cannot match checkpoint group_size/radix in fast-general engine");
+        return false;
+    }
 
     const auto complete_started = std::chrono::steady_clock::now();
-    const cudaStream_t stream = cudaStreamPerThread;
-    gprps_fast::FastGeneralEngine eng;
-    eng.init(plan, c);
+    cudaStream_t stream = nullptr;
+    fast_redc::ck(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "gprps create stream");
+    struct StreamGuard { cudaStream_t s; ~StreamGuard() { if (s) cudaStreamDestroy(s); } } sg{stream};
+
     const bool use_graphs = (std::getenv("GPRPS_DISABLE_CUDA_GRAPHS") == nullptr);
+    gprps_fast::FastGeneralEngine eng;
+    eng.init(plan, c, /*allow_autotune=*/(eff_n > 4000 || check_mode), use_graphs, tuning_cache_enabled(), stream);
 
     if (!check_mode) {
-        // --bench-square / --bench-mul
         const bool validate_small = (eff_n <= 4000 && iterations <= 64);
-        std::vector<uint32_t> init_d(plan.active, 0), mul_d(plan.active, 0);
+        std::vector<uint32_t> init_u(static_cast<size_t>(plan.active), 0u), mul_u(static_cast<size_t>(plan.active), 0u);
         uint64_t st = 0x123456789abcdef1ull ^ k ^ (b << 17) ^ (n << 3);
-        for (int i = 0; i < plan.low; ++i) { st ^= st << 7; st ^= st >> 9; st ^= st << 8; init_d[i] = static_cast<uint32_t>(st % plan.radix); }
+        for (int i = 0; i < plan.low; ++i) { st ^= st << 7; st ^= st >> 9; st ^= st << 8; init_u[i] = static_cast<uint32_t>(st % plan.radix); }
         uint64_t mst = st ^ 0x9e3779b97f4a7c15ull;
-        for (int i = 0; i < plan.low; ++i) { mst ^= mst << 7; mst ^= mst >> 9; mst ^= mst << 8; mul_d[i] = static_cast<uint32_t>(mst % plan.radix); }
+        for (int i = 0; i < plan.low; ++i) { mst ^= mst << 7; mst ^= mst >> 9; mst ^= mst << 8; mul_u[i] = static_cast<uint32_t>(mst % plan.radix); }
 
-        uint32_t *d_mul0 = nullptr, *d_mul1 = nullptr, *d_mdig = nullptr;
+        std::vector<int32_t> init_b, mul_b;
+        gprps_fast::unsigned_to_balanced_digits(init_u, init_b, plan.low, plan.active, plan.radix, plan.D, c);
+        gprps_fast::unsigned_to_balanced_digits(mul_u, mul_b, plan.low, plan.active, plan.radix, plan.D, c);
+
+        uint32_t *d_mul0 = nullptr, *d_mul1 = nullptr;
+        int32_t *d_mdig = nullptr;
         if (multiply_mode) {
-            d_mdig = eng.dmalloc<uint32_t>(plan.active);
+            d_mdig = eng.dmalloc<int32_t>(plan.active);
             d_mul0 = eng.dmalloc<uint32_t>(plan.len);
             d_mul1 = eng.dmalloc<uint32_t>(plan.len);
-            fast_redc::ck(cudaMemcpyAsync(d_mdig, mul_d.data(), static_cast<size_t>(plan.active) * 4, cudaMemcpyHostToDevice, stream), "bm cp");
-            eng.ntt.cache<1>(d_mdig, d_mul0, d_mul1, plan.active, stream);
+            fast_redc::ck(cudaMemcpyAsync(d_mdig, mul_b.data(), static_cast<size_t>(plan.active) * 4, cudaMemcpyHostToDevice, stream), "bm cp");
+            eng.ntt.cache<3>(reinterpret_cast<const uint32_t*>(d_mdig), d_mul0, d_mul1, plan.active, stream);
         }
-        fast_redc::ck(cudaMemcpyAsync(eng.digits_u32, init_d.data(), static_cast<size_t>(plan.active) * 4, cudaMemcpyHostToDevice, stream), "bi cp");
+        fast_redc::ck(cudaMemcpyAsync(eng.digits_i32, init_b.data(), static_cast<size_t>(plan.active) * 4, cudaMemcpyHostToDevice, stream), "bi cp");
 
         cudaGraph_t bg = nullptr; cudaGraphExec_t be = nullptr;
         const int chunk_sz = (use_graphs && iterations >= 16) ? std::min(iterations, 64) : 0;
@@ -2699,21 +2789,21 @@ static bool run_gprps_fast_driver(uint64_t k, uint64_t b, uint64_t n, int c, int
         if (bg) cudaGraphDestroy(bg);
 
         if (validate_small) {
-            std::vector<uint32_t> got_d(plan.active);
-            fast_redc::ck(cudaMemcpy(got_d.data(), eng.digits_u32, static_cast<size_t>(plan.active) * 4, cudaMemcpyDeviceToHost), "v cp");
+            std::vector<int32_t> got_b(static_cast<size_t>(plan.active));
+            fast_redc::ck(cudaMemcpyAsync(got_b.data(), eng.digits_i32, static_cast<size_t>(plan.active) * 4, cudaMemcpyDeviceToHost, stream), "v cp");
+            fast_redc::ck(cudaStreamSynchronize(stream), "v sync");
+            std::vector<uint32_t> got_u;
+            gprps_fast::balanced_to_canonical_unsigned(got_b, got_u, plan.low, plan.active, plan.radix, plan.D, c);
             using boost::multiprecision::cpp_int;
             cpp_int M = gprps_fast::fast_pow_u64(plan.radix, plan.low);
             cpp_int N = cpp_int(plan.D) * M + c;
-            cpp_int M_inv = 0;
-            // Compute M_inv mod N via powm? No, M * (-c*D) == 1 (mod N) since D*M + c == N -> D*M == -c (mod N)!
-            // So M^-1 mod N == (-c * D) mod N!!
-            M_inv = (c == -1) ? cpp_int(plan.D) : (N - cpp_int(plan.D));
-            cpp_int x = gprps_fast::digits_to_cpp_int(init_d, plan.active, plan.radix, plan.is_pow2_radix, plan.g);
-            cpp_int y = gprps_fast::digits_to_cpp_int(mul_d, plan.active, plan.radix, plan.is_pow2_radix, plan.g);
+            cpp_int M_inv = (c == -1) ? cpp_int(plan.D) : (N - cpp_int(plan.D));
+            cpp_int x = gprps_fast::digits_to_cpp_int(init_u, plan.active, plan.radix, plan.is_pow2_radix, plan.g);
+            cpp_int y = gprps_fast::digits_to_cpp_int(mul_u, plan.active, plan.radix, plan.is_pow2_radix, plan.g);
             for (int i = 0; i < iterations; ++i) {
                 x = multiply_mode ? (x * y * M_inv) % N : (x * x * M_inv) % N;
             }
-            cpp_int got = gprps_fast::digits_to_cpp_int(got_d, plan.active, plan.radix, plan.is_pow2_radix, plan.g) % N;
+            cpp_int got = gprps_fast::digits_to_cpp_int(got_u, plan.active, plan.radix, plan.is_pow2_radix, plan.g) % N;
             if (got != x) throw std::runtime_error("fast general-base bench validation mismatch");
         }
         const double ms_per_sq = static_cast<double>(ms_el) / iterations;
@@ -2721,9 +2811,10 @@ static bool run_gprps_fast_driver(uint64_t k, uint64_t b, uint64_t n, int c, int
         std::cout << "gprps-full-bench: operation=" << (multiply_mode ? "mul-cached" : "square")
                   << ", k=" << k << ", b=" << b << ", n=" << n << ", c=" << c
                   << ", g=" << plan.g << ", radix=" << plan.radix << ", fold_divisor=" << plan.D
-                  << ", radix_policy=fast-general-mont-fold, carry=block-warp-scan"
+                  << ", radix_policy=fast-balanced-mont-fold, carry=block-warp-scan-" << eng.fold_blk_limbs
                   << ", active_limbs=" << plan.active << ", ntt_length=" << plan.len
                   << ", outer_m=" << plan.outer_m << ", tile=" << (1 << eng.ntt.tile_log)
+                  << ", occ3=" << (eng.ntt.tile_occ3 ? 1 : 0)
                   << ", iterations=" << iterations << ", div_scan=mont-fold"
                   << ", total_ms_per_square=" << std::fixed << std::setprecision(6) << ms_per_sq
                   << ", projected_seconds=" << std::setprecision(3) << ms_per_sq * exponent_bits / 1000.0
@@ -2763,27 +2854,48 @@ static bool run_gprps_fast_driver(uint64_t k, uint64_t b, uint64_t n, int c, int
         const uint64_t mod_w = (static_cast<uint64_t>((boost::multiprecision::uint128_t(k % check_witness) * pow_mod_u64(2, eff_n, check_witness)) % check_witness) + check_witness - 1) % check_witness;
         if (gcd_u64(mod_w, check_witness) != 1) use_b2_smooth = false;
     }
+    const uint32_t active_ckpt_ver = (use_b2_smooth && c == -1)
+        ? kGprpsCheckpointVersionFastMontSmooth
+        : kGprpsCheckpointVersionFastMont;
+    if (has_pre_loaded) {
+        if (pre_loaded.version == kGprpsCheckpointVersionFastMont && use_b2_smooth && c == -1) {
+            // Legacy v2 checkpoint saved under N+1 smooth OR exact N-1: check total_bits
+            int tk = 63; while (tk > 0 && ((k >> tk) & 1ull) == 0) --tk;
+            const uint64_t smooth_bits = eff_n + static_cast<uint64_t>(tk) + 1;
+            if (pre_loaded.total_bits != smooth_bits) use_b2_smooth = false;
+        } else if (pre_loaded.version == kGprpsCheckpointVersionFastMontSmooth && !(use_b2_smooth && c == -1)) {
+            throw std::runtime_error("checkpoint smooth exponent mode conflicts with current candidate/witness");
+        }
+    }
 
-    cudaGraph_t g_sq = nullptr, g_sqw = nullptr, g_sq8 = nullptr, g_sq64 = nullptr;
-    cudaGraphExec_t e_sq = nullptr, e_sqw = nullptr, e_sq8 = nullptr, e_sq64 = nullptr;
+    cudaGraph_t g_sq = nullptr, g_sqw = nullptr, g_sq8 = nullptr, g_sq64 = nullptr, g_sqw64 = nullptr;
+    cudaGraphExec_t e_sq = nullptr, e_sqw = nullptr, e_sq8 = nullptr, e_sq64 = nullptr, e_sqw64 = nullptr;
     cudaGraph_t g_pat4[16]{};
     cudaGraphExec_t e_pat4[16]{};
     bool have_pat4 = false;
+    cudaEvent_t pace_ev[2]{nullptr, nullptr};
+    bool pace_armed[2]{false, false};
+    int pace_slot = 0;
+
     auto launch_sqw_raw = [&]() {
         if (fuse_w) eng.launch_square_scaled(w32, stream);
         else { eng.launch_square(stream); eng.launch_mul_small(w32, stream); }
     };
     auto destroy_g = [&]() {
+        for (int s = 0; s < 2; ++s) if (pace_ev[s]) { cudaEventDestroy(pace_ev[s]); pace_ev[s] = nullptr; }
         for (int p = 0; p < 16; ++p) {
             if (e_pat4[p]) cudaGraphExecDestroy(e_pat4[p]);
             if (g_pat4[p]) cudaGraphDestroy(g_pat4[p]);
         }
-        if (e_sq64) cudaGraphExecDestroy(e_sq64); if (g_sq64) cudaGraphDestroy(g_sq64);
-        if (e_sq8)  cudaGraphExecDestroy(e_sq8);  if (g_sq8)  cudaGraphDestroy(g_sq8);
-        if (e_sqw)  cudaGraphExecDestroy(e_sqw);  if (g_sqw)  cudaGraphDestroy(g_sqw);
-        if (e_sq)   cudaGraphExecDestroy(e_sq);   if (g_sq)   cudaGraphDestroy(g_sq);
+        if (e_sqw64) cudaGraphExecDestroy(e_sqw64); if (g_sqw64) cudaGraphDestroy(g_sqw64);
+        if (e_sq64)  cudaGraphExecDestroy(e_sq64);  if (g_sq64)  cudaGraphDestroy(g_sq64);
+        if (e_sq8)   cudaGraphExecDestroy(e_sq8);   if (g_sq8)   cudaGraphDestroy(g_sq8);
+        if (e_sqw)   cudaGraphExecDestroy(e_sqw);   if (g_sqw)   cudaGraphDestroy(g_sqw);
+        if (e_sq)    cudaGraphExecDestroy(e_sq);    if (g_sq)    cudaGraphDestroy(g_sq);
     };
     try {
+        fast_redc::ck(cudaEventCreateWithFlags(&pace_ev[0], cudaEventDisableTiming), "pe0");
+        fast_redc::ck(cudaEventCreateWithFlags(&pace_ev[1], cudaEventDisableTiming), "pe1");
         if (use_graphs) {
             fast_redc::ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "c sq");
             eng.launch_square(stream);
@@ -2806,6 +2918,11 @@ static bool run_gprps_fast_driver(uint64_t k, uint64_t b, uint64_t n, int c, int
             fast_redc::ck(cudaGraphInstantiate(&e_sq64, g_sq64, nullptr, nullptr, 0), "i sq64");
 
             if (!use_b2_smooth) {
+                fast_redc::ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "c sqw64");
+                for (int i = 0; i < 64; ++i) launch_sqw_raw();
+                fast_redc::ck(cudaStreamEndCapture(stream, &g_sqw64), "e sqw64");
+                fast_redc::ck(cudaGraphInstantiate(&e_sqw64, g_sqw64, nullptr, nullptr, 0), "i sqw64");
+
                 for (int p = 0; p < 16; ++p) {
                     fast_redc::ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "c p4");
                     for (int bit = 3; bit >= 0; --bit) {
@@ -2824,6 +2941,13 @@ static bool run_gprps_fast_driver(uint64_t k, uint64_t b, uint64_t n, int c, int
             while (cnt-- > 0) {
                 if (e_sq) fast_redc::ck(cudaGraphLaunch(e_sq, stream), "l1");
                 else eng.launch_square(stream);
+            }
+        };
+        auto do_sqws = [&](uint64_t cnt) {
+            if (e_sqw64) while (cnt >= 64) { fast_redc::ck(cudaGraphLaunch(e_sqw64, stream), "lw64"); cnt -= 64; }
+            while (cnt-- > 0) {
+                if (e_sqw) fast_redc::ck(cudaGraphLaunch(e_sqw, stream), "lsw");
+                else launch_sqw_raw();
             }
         };
         auto do_sqw = [&]() {
@@ -2848,30 +2972,24 @@ static bool run_gprps_fast_driver(uint64_t k, uint64_t b, uint64_t n, int c, int
         }
 
         uint64_t done = 0, sq_cnt = 0, mul_cnt = 0;
-        if (ck_cfg.resume) {
-            GprpsCheckpoint loaded = read_gprps_checkpoint(ck_cfg.path);
-            if (loaded.k != k || loaded.b != b || loaded.n != n || loaded.c != c || loaded.witness != check_witness) {
-                destroy_g();
-                throw std::runtime_error("checkpoint metadata does not match candidate/witness");
+        if (has_pre_loaded) {
+            if (pre_loaded.group_size != static_cast<uint32_t>(plan.g) ||
+                pre_loaded.radix != plan.radix ||
+                pre_loaded.divisor != plan.D ||
+                pre_loaded.window_bits != 1u ||
+                pre_loaded.total_bits != total_bits ||
+                pre_loaded.digits.size() != static_cast<size_t>(plan.active)) {
+                throw std::runtime_error("fast-general checkpoint parameters do not match plan");
             }
-            // Strictly verify Montgomery-domain checkpoint version (v2); v1 ordinary-domain checkpoints fall back cleanly to legacy!
-            if (loaded.version != kGprpsCheckpointVersionFastMont ||
-                loaded.group_size != static_cast<uint32_t>(plan.g) ||
-                loaded.radix != plan.radix ||
-                loaded.divisor != plan.D ||
-                loaded.window_bits != 1u ||
-                loaded.total_bits != total_bits ||
-                loaded.digits.size() != static_cast<size_t>(plan.active)) {
-                destroy_g();
-                return false;
-            }
-            fast_redc::ck(cudaMemcpyAsync(eng.digits_u32, loaded.digits.data(),
+            std::vector<int32_t> bal_digits;
+            gprps_fast::unsigned_to_balanced_digits(pre_loaded.digits, bal_digits, plan.low, plan.active, plan.radix, plan.D, c);
+            fast_redc::ck(cudaMemcpyAsync(eng.digits_i32, bal_digits.data(),
                                           static_cast<size_t>(plan.active) * 4,
                                           cudaMemcpyHostToDevice, stream), "ck upload");
             fast_redc::ck(cudaStreamSynchronize(stream), "ck upsync");
-            done = loaded.processed_bits;
+            done = pre_loaded.processed_bits;
             sq_cnt = done;
-            mul_cnt = loaded.multiply_count;
+            mul_cnt = pre_loaded.multiply_count;
             std::cout << "checkpoint: resumed (fast-general) path=" << ck_cfg.path
                       << ", processed_bits=" << done << "/" << total_bits
                       << ", multiplies=" << mul_cnt << "\n";
@@ -2886,8 +3004,13 @@ static bool run_gprps_fast_driver(uint64_t k, uint64_t b, uint64_t n, int c, int
         auto save_fast_ckpt = [&](uint64_t cur_done, uint64_t cur_mul) {
             if (!ckpt_enabled) return;
             fast_redc::ck(cudaStreamSynchronize(stream), "ck sync");
+            std::vector<int32_t> bal_d(static_cast<size_t>(plan.active));
+            fast_redc::ck(cudaMemcpyAsync(bal_d.data(), eng.digits_i32,
+                                          static_cast<size_t>(plan.active) * 4,
+                                          cudaMemcpyDeviceToHost, stream), "ck dl");
+            fast_redc::ck(cudaStreamSynchronize(stream), "ck dl sync");
             GprpsCheckpoint ck;
-            ck.version = kGprpsCheckpointVersionFastMont;
+            ck.version = active_ckpt_ver;
             ck.k = k; ck.b = b; ck.n = n; ck.witness = check_witness; ck.c = c;
             ck.group_size = static_cast<uint32_t>(plan.g);
             ck.log_len = ck_log_len;
@@ -2897,11 +3020,15 @@ static bool run_gprps_fast_driver(uint64_t k, uint64_t b, uint64_t n, int c, int
             ck.total_bits = total_bits;
             ck.processed_bits = cur_done;
             ck.multiply_count = cur_mul;
-            ck.digits.resize(plan.active);
-            fast_redc::ck(cudaMemcpy(ck.digits.data(), eng.digits_u32,
-                                     static_cast<size_t>(plan.active) * 4,
-                                     cudaMemcpyDeviceToHost), "ck dl");
+            gprps_fast::balanced_to_canonical_unsigned(bal_d, ck.digits, plan.low, plan.active, plan.radix, plan.D, c);
             write_gprps_checkpoint(ck_cfg.path, ck);
+        };
+
+        auto pace_stream = [&]() {
+            fast_redc::ck(cudaEventRecord(pace_ev[pace_slot], stream), "pace rec");
+            if (pace_armed[pace_slot ^ 1]) fast_redc::ck(cudaEventSynchronize(pace_ev[pace_slot ^ 1]), "pace sync");
+            pace_armed[pace_slot] = true;
+            pace_slot ^= 1;
         };
 
         const auto wall_started = std::chrono::steady_clock::now();
@@ -2914,7 +3041,7 @@ static bool run_gprps_fast_driver(uint64_t k, uint64_t b, uint64_t n, int c, int
                 else do_sqs(1);
                 ++sq_cnt; ++done;
             }
-            const uint64_t report_step = std::max<uint64_t>(1, eff_n / 20);
+            const uint64_t report_step = std::max<uint64_t>(1, std::min<uint64_t>(eff_n / 20, 16384ull));
             while (done < total_bits) {
                 if (g_check_stop_requested != 0) {
                     save_fast_ckpt(done, mul_cnt);
@@ -2925,16 +3052,20 @@ static bool run_gprps_fast_driver(uint64_t k, uint64_t b, uint64_t n, int c, int
                 const auto duty_t0 = std::chrono::steady_clock::now();
                 do_sqs(step);
                 done += step; sq_cnt += step;
-                fast_redc::ck(cudaStreamSynchronize(stream), "psync");
-                throttle_after_gpu_iteration(duty_t0);
+                if (gpu_duty_percent() < 100) {
+                    fast_redc::ck(cudaStreamSynchronize(stream), "psync");
+                    throttle_after_gpu_iteration(duty_t0);
+                } else {
+                    pace_stream();
+                }
                 if (ckpt_enabled && (done >= next_ckpt || done == total_bits)) {
                     save_fast_ckpt(done, mul_cnt);
                     next_ckpt = done + ckpt_every;
                 }
             }
         } else {
-            // General base b > 2: exact binary exponentiation on N - 1 = k * b^n + c - 1 with fused scale_w + 4-bit graph batching!
-            uint64_t last_sync = done;
+            uint64_t last_pace = done;
+            auto duty_t0 = std::chrono::steady_clock::now();
             while (done < total_bits) {
                 if (g_check_stop_requested != 0) {
                     save_fast_ckpt(done, mul_cnt);
@@ -2949,8 +3080,12 @@ static bool run_gprps_fast_driver(uint64_t k, uint64_t b, uint64_t n, int c, int
                     }
                     if (pat == 0u && done + 8 <= cap_end) {
                         uint64_t run = 4;
-                        while (done + run < cap_end && !boost::multiprecision::bit_test(exp_n, static_cast<unsigned>(total_bits - 1 - (done + run)))) ++run;
+                        while (done + run < cap_end && run < 8192 && !boost::multiprecision::bit_test(exp_n, static_cast<unsigned>(total_bits - 1 - (done + run)))) ++run;
                         do_sqs(run); sq_cnt += run; done += run;
+                    } else if (pat == 15u && done + 64 <= cap_end) {
+                        uint64_t run = 4;
+                        while (done + run < cap_end && run < 8192 && boost::multiprecision::bit_test(exp_n, static_cast<unsigned>(total_bits - 1 - (done + run)))) ++run;
+                        do_sqws(run); sq_cnt += run; mul_cnt += run; done += run;
                     } else {
                         fast_redc::ck(cudaGraphLaunch(e_pat4[pat], stream), "lp4");
                         sq_cnt += 4;
@@ -2963,26 +3098,33 @@ static bool run_gprps_fast_driver(uint64_t k, uint64_t b, uint64_t n, int c, int
                         do_sqw(); ++sq_cnt; ++mul_cnt; ++done;
                     } else {
                         uint64_t run = 1;
-                        while (done + run < cap_end && !boost::multiprecision::bit_test(exp_n, static_cast<unsigned>(total_bits - 1 - (done + run)))) ++run;
+                        while (done + run < cap_end && run < 8192 && !boost::multiprecision::bit_test(exp_n, static_cast<unsigned>(total_bits - 1 - (done + run)))) ++run;
                         do_sqs(run); sq_cnt += run; done += run;
                     }
                 }
                 if (ckpt_enabled && (done >= next_ckpt || done == total_bits)) {
                     save_fast_ckpt(done, mul_cnt);
-                    last_sync = done;
+                    last_pace = done;
                     next_ckpt = done + ckpt_every;
-                } else if (done - last_sync >= 16384 || done == total_bits) {
-                    fast_redc::ck(cudaStreamSynchronize(stream), "gsync");
-                    last_sync = done;
+                    duty_t0 = std::chrono::steady_clock::now();
+                } else if (done - last_pace >= 8192 || done == total_bits) {
+                    if (gpu_duty_percent() < 100) {
+                        fast_redc::ck(cudaStreamSynchronize(stream), "gsync");
+                        throttle_after_gpu_iteration(duty_t0);
+                        duty_t0 = std::chrono::steady_clock::now();
+                    } else {
+                        pace_stream();
+                    }
+                    last_pace = done;
                 }
             }
         }
+        std::vector<int32_t> bal_res;
+        eng.decode_to_host_balanced(bal_res, stream);
         std::vector<uint32_t> res_d;
-        eng.decode_to_host(res_d, stream);
-        int subs = gprps_fast::canonicalize_general(res_d, plan.low, plan.active, plan.radix, plan.D, c);
+        int subs = gprps_fast::balanced_to_canonical_unsigned(bal_res, res_d, plan.low, plan.active, plan.radix, plan.D, c);
         destroy_g();
 
-        // For eff_b == 2 and c == -1: res_d holds a^(k*2^eff_n) mod N; divide by w^2 mod N on host to get exact a^(N-1) mod N!
         cpp_int final_res = 0;
         uint64_t ck0 = 0, ck1 = 0;
         bool is_one = false;
@@ -3035,7 +3177,7 @@ static bool run_gprps_fast_driver(uint64_t k, uint64_t b, uint64_t n, int c, int
         std::cout << "gprps-check: N=" << k << "*" << b << "^" << n << (c == 1 ? "+1" : "-1")
                   << ", witness=" << check_witness << ", exponent_bits=" << total_bits
                   << ", squares=" << sq_cnt << ", cached_multiplies=" << mul_cnt
-                  << ", window_bits=1, engine=fast-general-mont-fold"
+                  << ", window_bits=1, engine=fast-balanced-mont-fold"
                   << ", exponentiation_seconds=" << std::fixed << std::setprecision(3) << std::chrono::duration<double>(exp_fin - wall_started).count()
                   << ", total_seconds=" << std::chrono::duration<double>(fin - complete_started).count()
                   << ", host_canonical_subtractions=" << subs
@@ -3246,14 +3388,7 @@ void run_bench_gprps_full(uint64_t k, uint64_t b, uint64_t n, int c, int iterati
     GprpsCheckpoint loaded_checkpoint;
     bool has_loaded_checkpoint = false;
     if (check_mode) {
-        boost::multiprecision::cpp_int power = 1;
-        boost::multiprecision::cpp_int factor = b;
-        uint64_t exponent = n;
-        while (exponent != 0) {
-            if (exponent & 1u) power *= factor;
-            exponent >>= 1;
-            if (exponent != 0) factor *= factor;
-        }
+        const boost::multiprecision::cpp_int power = gprps_fast::fast_pow_u64(b, n);
         check_modulus = boost::multiprecision::cpp_int(k) * power + c;
         if (check_modulus <= check_witness) {
             throw std::runtime_error("Fermat witness must be smaller than the candidate");
@@ -3263,6 +3398,9 @@ void run_bench_gprps_full(uint64_t k, uint64_t b, uint64_t n, int c, int iterati
             static_cast<uint64_t>(boost::multiprecision::msb(check_exponent)) + 1;
         if (checkpoint_config.resume) {
             loaded_checkpoint = read_gprps_checkpoint(checkpoint_config.path);
+            if (loaded_checkpoint.version != kGprpsCheckpointVersion) {
+                throw std::runtime_error("legacy GPRPS engine cannot resume fast-Montgomery checkpoint (domain mismatch)");
+            }
             has_loaded_checkpoint = true;
             if (loaded_checkpoint.k != k || loaded_checkpoint.b != b ||
                 loaded_checkpoint.n != n || loaded_checkpoint.c != c ||
@@ -5005,13 +5143,22 @@ void run_gprps_selftest() {
     run_bench_gprps_full(4, 10, 2560, 1, 5, false);
     run_bench_gprps_full(4, 10, 2560, -1, 5, true);
     // --selftest is itself an explicit request for validation. Keep the
-    // independent CPU oracle for these tiny regression cases only.
+    // independent CPU oracle for these small/medium fast-path & legacy regression cases.
     const bool saved_verify_cpp_int = gpu_throttle_config().verify_cpp_int;
     gpu_throttle_config().verify_cpp_int = true;
-    run_gprps_check(1, 2, 5, -1, 2);   // 31, prime
-    run_gprps_check(3, 10, 2, 1, 2);   // 301, composite
-    run_gprps_check(2, 3, 2, 1, 2);    // 19, prime; non-decimal base
-    run_gprps_check(4, 3, 4, 1, 2);    // 325, composite; non-decimal base
+    run_gprps_check(1, 2, 5, -1, 2);       // 31, prime (legacy)
+    run_gprps_check(3, 10, 2, 1, 2);       // 301, composite (legacy)
+    run_gprps_check(2, 3, 2, 1, 2);        // 19, prime (legacy)
+    run_gprps_check(4, 3, 4, 1, 2);        // 325, composite (legacy)
+    // Fast balanced-signed 1.0-Conv check regressions (exact cpp_int verified!)
+    run_gprps_check(1, 2, 521, -1, 3);     // M521 prime, b=2 smooth c=-1
+    run_gprps_check(3, 2, 334, 1, 2);      // Proth b=2 c=+1
+    run_gprps_check(3, 16, 128, -1, 5);    // b=2^m normalization c=-1
+    run_gprps_check(3, 2, 512, -1, 6);     // b=2 c=-1 with gcd(N,w)>1 (disables smooth)
+    run_gprps_check(17, 10, 300, 1, 3);    // general odd-radix c=+1
+    run_gprps_check(99999, 10, 300, -1, 5);// D = rad-1 balanced boundary c=-1
+    run_gprps_check(7, 5793, 140, 1, 2);   // small general rad (~5793, exact_pos=3)
+    run_gprps_check(13, 77, 250, -1, 100000007); // un-fused large witness (mul_small_block_kernel)
     gpu_throttle_config().verify_cpp_int = saved_verify_cpp_int;
     std::cout << "GPRPS selftest: PASS\n";
 }
@@ -5027,7 +5174,7 @@ void display_banner() {
     printf("%s\n","    `Y8bood8P'   Y8P o888o       Y8P o888o  o888o Y8P o888o       Y8P 8''88888P'  Y8P  ");
     printf("%s\n","\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220");
     printf("%s\n","                         Generalized-Proth/Riesel-Prime-Seeker                         ");
-    printf("%s\n","                           Version 2.7 CUDA by A.P. Dec 2026                           ");
+    printf("%s\n","                          Version 2.10 CUDA by A.P. Dec 2026                           ");
 }
 
 void usage(const char* argv0) {
@@ -5059,7 +5206,7 @@ void usage(const char* argv0) {
 
 int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "--engine-info") {
-        std::cout << "{\"format\":\"prime-seeker-engine-v1\",\"engine\":\"GPRPS\",\"version\":\"2.7\"}\n";
+        std::cout << "{\"format\":\"prime-seeker-engine-v1\",\"engine\":\"GPRPS\",\"version\":\"2.10\"}\n";
         return 0;
     }
     prp_console::initialize_utf8_output();

@@ -1,6 +1,4 @@
-# GHCWPS 1.4
-
-Version 1.4 同步升级共享的 `fast_montgomery_core.cuh`（融合进位归约/回填、4-bit CUDA Graph 批发射、`tile4096` 与 SM 感知外层块大小），在 RTX 4060 Laptop 与 RTX 5090 上实测提速 **1.11x–1.15x**，现有断点完全兼容。
+# GHCWPS 2.0
 
 新增 `--radix-bits auto|15|18|21`，默认按精确 CRT/进位上界及已验证的显卡区间选择。
 现有15/18-bit断点继续按原位宽恢复，21-bit断点使用独立格式标记。
@@ -8,7 +6,7 @@ Version 1.4 同步升级共享的 `fast_montgomery_core.cuh`（融合进位归�
 本机约18.9万位完整对照中，21-bit减少一个NTT长度档位，吞吐提高约40%；
 该结果不能推广为全部输入或全部显卡的固定提升。
 
-Generalized Hyper-Cullen / Woodall Prime Seeker, by A.P., Dec 2026.
+Generalized Hyper-Cullen / Woodall Prime Seeker, by A.P., Sept 2026.
 
 用于 `b^n*n^b±1` 的 Fermat PRP
 检验，复用 GFPPS 的整数 NTT / Montgomery 算术；PRP 不是素性证明。
@@ -37,7 +35,9 @@ Prime Seeker 网络项目使用独立 GHCWPS 任务格式，见统一客户端�
 算术代码来自 GFPPS / GPRPS，保留 GPL-2.0-or-later 许可证。CUDA Toolkit 和
 Boost 头文件用于编译；运行需要兼容的 NVIDIA 驱动。
 
-发布包提供 Windows（CUDA 13.3）和 Ubuntu 22.04+ x86-64（CUDA 12.8，GLIBC 2.34）原生程序，各平台包含 `sm_86`、`sm_89`、`sm_100`、`sm_120` 四个目标；`sm_89`（RTX 4060 Laptop）与 `sm_120`（RTX 5090）均已实机核对余数一致。也可以通过 CMake 自行重建：
+附带 Windows 和 Ubuntu22.04+ x86-64 原生程序，各平台分别提供 sm_86、sm_89、sm_100、sm_120 四个文件。
+当前横幅重建的16个文件均检查了目标架构、UTF-8、help/version和CPU参考路径，未运行GPU测试。
+前一版算术路径曾在 RTX4060 Laptop 上验证；不把该证据当成本轮二进制实机测试。构建使用 CUDA13.3；可以通过 CMake 自行重建：
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES="86;89;100;120"

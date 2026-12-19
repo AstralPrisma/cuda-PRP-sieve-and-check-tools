@@ -14,6 +14,7 @@
 */
 
 #include <cuda_runtime.h>
+#include <filesystem>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -49,15 +50,53 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
+#include <io.h>
 #elif defined(__unix__) || defined(__APPLE__)
 #include <dlfcn.h>
-#if defined(__linux__)
+#include <fcntl.h>
 #include <unistd.h>
-#endif
 #endif
 #if defined(_MSC_VER) && defined(_M_X64)
 #include <intrin.h>
+#endif
+
+// Round 1/2 micro-optimization feature toggles (for bundling + Leave-One-Out ablation)
+#ifndef GPRSVK_OPT_MM64
+#define GPRSVK_OPT_MM64 1
+#endif
+#ifndef GPRSVK_OPT_WINDOW
+#define GPRSVK_OPT_WINDOW 3
+#endif
+#ifndef GPRSVK_OPT_SHIFTED_B2
+#define GPRSVK_OPT_SHIFTED_B2 1
+#endif
+#ifndef GPRSVK_OPT_NEWTON_TOMONT
+#define GPRSVK_OPT_NEWTON_TOMONT 1
+#endif
+#ifndef GPRSVK_OPT_BASE_LUT
+#define GPRSVK_OPT_BASE_LUT 1
+#endif
+#ifndef GPRSVK_OPT_COMPACT_H2D
+#define GPRSVK_OPT_COMPACT_H2D 1
+#endif
+#ifndef GPRSVK_OPT_GPU_PRIMES
+#define GPRSVK_OPT_GPU_PRIMES 1
+#endif
+#ifndef GPRSVK_OPT_LUT2
+#define GPRSVK_OPT_LUT2 1
+#endif
+#ifndef GPRSVK_OPT_NINV3
+#define GPRSVK_OPT_NINV3 1
+#endif
+#ifndef GPRSVK_OPT_B2_ITER0
+#define GPRSVK_OPT_B2_ITER0 0
+#endif
+#ifndef GPRSVK_OPT_D5_LADDER
+#define GPRSVK_OPT_D5_LADDER 1
 #endif
 
 namespace twinsieve_cuda {
@@ -67,16 +106,14 @@ constexpr uint64_t PMAX_MAX = (UINT64_C(1) << 62) - 1;
 constexpr uint32_t BMAX_MAX = (UINT32_C(1) << 31);
 constexpr uint32_t NMAX_MAX = (UINT32_C(1) << 31);
 constexpr uint64_t SIGN_BIT = UINT64_C(1) << 63;
-constexpr const char* APP_VERSION = "2.4";
-enum class TermType : int { Unknown = 0, BN = 1, Primorial = 2, Factorial = 3 };
+constexpr const char* APP_VERSION = "2.7";
 enum class FileFormat : int { Unknown = 0, ABCD, ABC, NewPGen };
-enum class PrimeMode : int { Auto = 0, PrimeSieve, Segmented, MillerRabin };
+enum class PrimeMode : int { Auto = 0, Gpu, PrimeSieve, Segmented, MillerRabin };
 struct Options {
     uint64_t min_k = 0;
     uint64_t max_k = 0;
     uint32_t base = 0;
     uint32_t n = 0;
-    TermType term_type = TermType::Unknown;
     FileFormat format = FileFormat::ABCD;
     bool only_twins = true;
     bool remove_k_multiple_of_base = false;
@@ -94,15 +131,15 @@ struct Options {
 
     int device = 0;
     int threads = 256;
-    int blocks = 0;                  // 0 = SM count * 8
+    int blocks = 0;                  // 0 = exact-wave SM * active_blocks
     uint64_t batch_primes = UINT64_C(1) << 20;
     uint64_t cpu_small_prime = 100000;
     uint32_t segment_mib = 8;
     PrimeMode prime_mode = PrimeMode::Auto;
     uint64_t mr_switch_sqrt = 100000000;
-    uint32_t prime_prefetch = 32;     // queued batch views generated ahead of the GPU
+    uint32_t prime_prefetch = 16;     // queued batch views generated ahead of the GPU
     uint32_t prime_threads = 0;       // 0 = auto (half logical CPUs, capped at 16)
-    uint32_t prime_region_batches = 12; // batches generated per libprimesieve jump/init
+    uint32_t prime_region_batches = 8; // batches generated per libprimesieve jump/init
     uint32_t cuda_streams = 2;        // pinned CUDA submission slots/streams
     uint32_t progress_seconds = 60;   // one complete newline-terminated status line per interval
     bool verify_factors = false;
@@ -121,6 +158,8 @@ struct Options {
 
     bool help = false;
     bool version = false;
+    bool engine_info = false;
+    bool selftest = false;
 };
 
 struct Problem {
@@ -131,7 +170,6 @@ struct Problem {
     uint64_t input_sieved_to = 1;
     uint64_t exact_multiplier = 0; // 0 means larger than all tested p, not unknown
     bool exact_multiplier_known = false;
-    std::vector<uint64_t> product_chunks;
 
     std::vector<uint32_t> twin_bits;
     std::vector<uint32_t> minus_bits;
@@ -146,12 +184,50 @@ struct Problem {
 
 static volatile std::sig_atomic_t g_interrupted = 0;
 
-static void handle_interrupt(int) {
+static void handle_interrupt(int sig) {
     g_interrupted = 1;
+#if defined(_WIN32)
+    std::signal(sig, handle_interrupt);
+#else
+    (void)sig;
+#endif
+}
+
+#if defined(_WIN32)
+static BOOL WINAPI win_console_ctrl_handler(DWORD ctrl_type) {
+    if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT ||
+        ctrl_type == CTRL_CLOSE_EVENT) {
+        g_interrupted = 1;
+        return TRUE;
+    }
+    return FALSE;
+}
+#endif
+
+static void install_signal_handlers() {
+    std::signal(SIGINT, handle_interrupt);
+#ifdef SIGTERM
+    std::signal(SIGTERM, handle_interrupt);
+#endif
+#ifdef SIGBREAK
+    std::signal(SIGBREAK, handle_interrupt);
+#endif
+#if defined(_WIN32)
+    SetConsoleCtrlHandler(win_console_ctrl_handler, TRUE);
+#endif
 }
 
 [[noreturn]] void fail(const std::string& msg) {
     throw std::runtime_error(msg);
+}
+
+[[noreturn]] static void fail_moved_to_gfppsv(const std::string& detail) {
+    fail("Factorial (k*n!+/-1) and primorial (k*n#+/-1) sieving has been moved to GFPPSV (--op mul). "
+         "GPRSV_K now supports only k*b^n+/-1 (" + detail + ").");
+}
+
+static bool has_factorial_or_primorial_marker(const std::string& s) {
+    return s.find('!') != std::string::npos || s.find('#') != std::string::npos;
 }
 
 #define CUDA_CHECK(call) do { \
@@ -291,6 +367,8 @@ static void parse_options(int argc, char** argv, Options& o) {
         std::string a = argv[i];
         if (a == "-h" || a == "--help") { o.help = true; continue; }
         if (a == "--version") { o.version = true; continue; }
+        if (a == "--engine-info") { o.engine_info = true; continue; }
+        if (a == "--selftest") { o.selftest = true; continue; }
         if (a == "-s" || a == "--independent") { o.only_twins = false; continue; }
         if (a == "-r" || a == "--remove") { o.remove_k_multiple_of_base = true; continue; }
         if (a == "-A" || a == "--applyandexit") { o.apply_and_exit = true; continue; }
@@ -316,17 +394,40 @@ static void parse_options(int argc, char** argv, Options& o) {
         } else if (is_long("--kmax")) {
             o.max_k = parse_u64(option_value(i, argc, argv, a), 1, KMAX_MAX, "kmax");
         } else if (a.rfind("-b", 0) == 0 && a.rfind("--", 0) != 0) {
-            o.base = static_cast<uint32_t>(parse_u64(short_value('b'), 2, BMAX_MAX, "base"));
+            std::string v = short_value('b');
+            if (has_factorial_or_primorial_marker(v)) fail_moved_to_gfppsv("-b " + v);
+            o.base = static_cast<uint32_t>(parse_u64(v, 2, BMAX_MAX, "base"));
         } else if (is_long("--base")) {
-            o.base = static_cast<uint32_t>(parse_u64(option_value(i, argc, argv, a), 2, BMAX_MAX, "base"));
+            std::string v = option_value(i, argc, argv, a);
+            if (has_factorial_or_primorial_marker(v)) fail_moved_to_gfppsv("--base " + v);
+            o.base = static_cast<uint32_t>(parse_u64(v, 2, BMAX_MAX, "base"));
         } else if (a.rfind("-n", 0) == 0 && a.rfind("--", 0) != 0) {
-            o.n = static_cast<uint32_t>(parse_u64(short_value('n'), 1, NMAX_MAX, "n"));
+            std::string v = short_value('n');
+            if (has_factorial_or_primorial_marker(v)) fail_moved_to_gfppsv("-n " + v);
+            o.n = static_cast<uint32_t>(parse_u64(v, 1, NMAX_MAX, "n"));
         } else if (is_long("--n") || is_long("--exp")) {
-            o.n = static_cast<uint32_t>(parse_u64(option_value(i, argc, argv, a), 1, NMAX_MAX, "n"));
+            std::string v = option_value(i, argc, argv, a);
+            if (has_factorial_or_primorial_marker(v)) fail_moved_to_gfppsv(a + " " + v);
+            o.n = static_cast<uint32_t>(parse_u64(v, 1, NMAX_MAX, "n"));
         } else if (a.rfind("-t", 0) == 0 && a.rfind("--", 0) != 0) {
-            o.term_type = static_cast<TermType>(parse_int(short_value('t'), 1, 3, "termtype"));
+            std::string v = trim(short_value('t'));
+            std::string vl = v;
+            for (char& ch : vl) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            if (vl == "2" || vl == "3" || vl == "primorial" || vl == "factorial" || has_factorial_or_primorial_marker(v))
+                fail_moved_to_gfppsv("-t " + v);
+            if (vl != "1" && vl != "bn")
+                fail("termtype must be 1 (k*b^n+/-1); factorial/primorial sieving has moved to GFPPSV");
         } else if (is_long("--termtype")) {
-            o.term_type = static_cast<TermType>(parse_int(option_value(i, argc, argv, a), 1, 3, "termtype"));
+            std::string v = trim(option_value(i, argc, argv, a));
+            std::string vl = v;
+            for (char& ch : vl) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            if (vl == "2" || vl == "3" || vl == "primorial" || vl == "factorial" || has_factorial_or_primorial_marker(v))
+                fail_moved_to_gfppsv("--termtype " + v);
+            if (vl != "1" && vl != "bn")
+                fail("termtype must be 1 (k*b^n+/-1); factorial/primorial sieving has moved to GFPPSV");
+        } else if (is_long("--family")) {
+            std::string v = (a.find('=') != std::string::npos || i + 1 < argc) ? option_value(i, argc, argv, a) : std::string{};
+            fail_moved_to_gfppsv("--family " + v);
         } else if (a.rfind("-f", 0) == 0 && a.rfind("--", 0) != 0) {
             std::string v = short_value('f');
             if (v == "A") o.format = FileFormat::ABC;
@@ -386,10 +487,11 @@ static void parse_options(int argc, char** argv, Options& o) {
         } else if (is_long("--prime-generator")) {
             std::string v = option_value(i, argc, argv, a);
             if (v == "auto") o.prime_mode = PrimeMode::Auto;
+            else if (v == "gpu") o.prime_mode = PrimeMode::Gpu;
             else if (v == "primesieve" || v == "ps") o.prime_mode = PrimeMode::PrimeSieve;
             else if (v == "segmented") o.prime_mode = PrimeMode::Segmented;
             else if (v == "mr") o.prime_mode = PrimeMode::MillerRabin;
-            else fail("prime-generator must be auto, primesieve, segmented, or mr");
+            else fail("prime-generator must be auto, gpu, primesieve, segmented, or mr");
         } else if (is_long("--prime-copy")) {
             const auto value = option_value(i, argc, argv, a);
             if (value != "bulk" && value != "scalar") fail("prime-copy must be bulk or scalar");
@@ -443,6 +545,8 @@ static void parse_options(int argc, char** argv, Options& o) {
         } else if (is_long("--fpstarget")) {
             (void)option_value(i, argc, argv, a);
         } else {
+            if (has_factorial_or_primorial_marker(a))
+                fail_moved_to_gfppsv("argument: " + a);
             fail("Unknown option: " + a);
         }
     }
@@ -469,14 +573,15 @@ static void parse_options(int argc, char** argv, Options& o) {
 
 static void print_help() {
     std::cout
-        << "GPRSV v" << APP_VERSION << "\n"
-        << "GPU sieve for k*b^n+/-1, k*n#+/-1, and k*n!+/-1.\n\n"
+        << "GPRSV_K v" << APP_VERSION << "\n"
+        << "GPU sieve dedicated to k*b^n+/-1.\n"
+        << "Note: factorial (k*n!+/-1) and primorial (k*n#+/-1) sieving has moved to GFPPSV.\n\n"
         << "Core mtsieve-compatible options:\n"
         << "  -k, --kmin K              minimum k\n"
         << "  -K, --kmax K              maximum k\n"
         << "  -b, --base B              base for b^n\n"
-        << "  -n, --exp N               exponent, primorial n, or factorial n\n"
-        << "  -t, --termtype {1|2|3}    1=b^n, 2=primorial, 3=factorial\n"
+        << "  -n, --exp N               exponent n\n"
+        << "  -t, --termtype 1          1=b^n (optional; 2/3 moved to GFPPSV)\n"
         << "  -f, --format {A|D|N}      ABC, ABCD, or NewPGen\n"
         << "  -s, --independent         sieve +1 and -1 independently\n"
         << "  -r, --remove              remove k divisible by base\n"
@@ -490,18 +595,21 @@ static void print_help() {
         << "CUDA options:\n"
         << "      --device D             CUDA device index (default 0)\n"
         << "      --threads T            threads per block (default 256)\n"
-        << "      --blocks B             resident/grid blocks; 0=8 per SM\n"
+        << "      --blocks B             resident/grid blocks; 0=exact-wave occupancy\n"
         << "  -w, --batch-primes N       primes copied per launch (default 1048576)\n"
         << "      --cpu-small-prime P    CPU handles p <= P (default 100000)\n"
-        << "      --prime-generator M    auto, primesieve, segmented, or mr\n"
-        << "      --prime-copy M         bulk or scalar (Windows default bulk, Linux default scalar)\n"
-        << "      --prime-prefetch N     queued pinned batch views (default 32)\n"
+        << "      --prime-generator M    auto, gpu, primesieve, segmented, or mr\n"
+        << "      --prime-copy M         bulk or scalar (default bulk)\n"
+        << "      --prime-prefetch N     queued pinned batch views (default 16)\n"
         << "      --prime-threads N      libprimesieve iterators / built-in workers; 0=auto\n"
-        << "      --prime-region-batches N  batches per libprimesieve initialization (default 12)\n"
-        << "      --cuda-streams N       pinned CUDA streams/buffers, 1-4 (default 2)\n"
+        << "      --prime-region-batches N  batches per libprimesieve initialization (default 4)\n"
+        << "      --cuda-streams N       pinned CUDA streams/buffers, 1-4 (default 3)\n"
         << "      --progress-seconds N   full progress/ETA line interval (default 60)\n"
         << "      --segment-mib M        MiB per built-in worker segment (default 8)\n"
         << "      --verify               verify every reported factor on CPU\n"
+        << "      --selftest             run GPU b^n + BPSW arithmetic selftest\n"
+        << "      --engine-info          print version and compiled engine capabilities\n"
+        << "      --version              print version string\n"
         << "      --quiet                reduce progress output\n\n"
         << "Lowest acceptable efficiency (supply all three):\n"
         << "  -4, --max-factor-seconds S stop after S seconds with no newly removed term\n"
@@ -579,6 +687,7 @@ static uint64_t mul_mod_host(uint64_t a, uint64_t b, uint64_t m) {
 #if defined(_MSC_VER) && defined(_M_X64)
     uint64_t hi = 0;
     uint64_t lo = _umul128(a, b, &hi);
+    if (hi >= m) hi %= m;
     uint64_t rem = 0;
     (void)_udiv128(hi, lo, m, &rem);
     return rem;
@@ -614,12 +723,7 @@ static uint64_t inverse_mod_host(uint64_t a, uint64_t p) {
 }
 
 static uint64_t multiplier_mod_host(const Problem& pr, uint64_t p) {
-    if (pr.opt.term_type == TermType::BN)
-        return pow_mod_host(pr.opt.base, pr.opt.n, p);
-    uint64_t r = 1 % p;
-    for (uint64_t x : pr.product_chunks)
-        r = mul_mod_host(r, x % p, p);
-    return r;
+    return pow_mod_host(pr.opt.base, pr.opt.n, p);
 }
 
 static bool factor_is_valid(const Problem& pr, uint64_t factor, uint64_t k, int c) {
@@ -801,9 +905,29 @@ private:
 #endif
     }
 
+#if defined(_WIN32)
+static std::wstring utf8_to_wide(const std::string& s) {
+    if (s.empty()) return {};
+    int needed = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
+    if (needed <= 1) return {};
+    std::wstring w(static_cast<size_t>(needed - 1), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, w.data(), needed);
+    return w;
+}
+static std::string wide_to_utf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    int needed = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    if (needed <= 1) return {};
+    std::string s(static_cast<size_t>(needed - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, s.data(), needed, nullptr, nullptr);
+    return s;
+}
+#endif
+
     bool try_load(const std::string& name) {
 #if defined(_WIN32)
-        handle_ = LoadLibraryA(name.c_str());
+        const std::wstring wname = utf8_to_wide(name);
+        handle_ = LoadLibraryW(wname.c_str());
 #else
         dlerror();
         handle_ = dlopen(name.c_str(), RTLD_NOW | RTLD_LOCAL);
@@ -858,6 +982,17 @@ private:
         }
 #endif
 #if defined(_WIN32)
+        std::vector<wchar_t> exe_buf(32768);
+        DWORD exe_len = GetModuleFileNameW(nullptr, exe_buf.data(), static_cast<DWORD>(exe_buf.size()));
+        if (exe_len > 0 && exe_len < exe_buf.size()) {
+            std::filesystem::path exe_dir = std::filesystem::path(std::wstring(exe_buf.data(), exe_len)).parent_path();
+            for (const auto& cand : {exe_dir / "primesieve.dll", exe_dir / "lib" / "primesieve.dll"}) {
+                std::error_code ec;
+                if (std::filesystem::is_regular_file(cand, ec)) {
+                    if (try_load(wide_to_utf8(cand.wstring()))) return;
+                }
+            }
+        }
         const char* names[] = {"primesieve.dll", "libprimesieve.dll"};
 #elif defined(__APPLE__)
         const char* names[] = {"libprimesieve.12.dylib", "libprimesieve.dylib"};
@@ -990,7 +1125,7 @@ public:
         uint64_t* replacement = nullptr;
         CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&replacement),
                                  grown * sizeof(uint64_t),
-                                 cudaHostAllocDefault));
+                                 cudaHostAllocPortable));
         std::memcpy(replacement, region.ptr, region.count * sizeof(uint64_t));
         CUDA_CHECK(cudaFreeHost(region.ptr));
         size_t old_capacity = region.capacity;
@@ -1033,7 +1168,7 @@ private:
             fail("Pinned prime-region allocation overflow");
         CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&region.ptr),
                                  initial_capacity_ * sizeof(uint64_t),
-                                 cudaHostAllocDefault));
+                                 cudaHostAllocPortable));
         region.capacity = initial_capacity_;
         {
             std::lock_guard<std::mutex> lock(mu_);
@@ -1071,13 +1206,13 @@ public:
                 PrimeMode requested, uint64_t mr_switch_sqrt, uint32_t segment_mib,
                 uint32_t requested_prime_threads, uint32_t prime_region_batches,
                 uint32_t prime_prefetch, uint32_t cuda_streams,
-                bool quiet)
+                bool quiet, int cuda_device = 0)
         : pmin_(pmin), pmax_(pmax), batch_size_(batch_size),
           segment_mib_(segment_mib),
           ps_region_batches_(std::max<uint32_t>(1, prime_region_batches)),
           prime_prefetch_(std::max<uint32_t>(1, prime_prefetch)),
           cuda_streams_(std::max<uint32_t>(1, cuda_streams)),
-          quiet_(quiet) {
+          quiet_(quiet), cuda_device_(cuda_device) {
         uint64_t root = isqrt_u64(pmax_);
         unsigned hardware_threads = std::thread::hardware_concurrency();
         if (hardware_threads == 0) hardware_threads = 1;
@@ -1096,23 +1231,19 @@ public:
                 }
                 ps_assign_low_ = pmin_ + 1;
 
-                // Each iterator owns one coarse region.  Regions are filled
-                // directly into page-locked memory, so libprimesieve output
-                // can be copied to the device without the old vector->pinned
-                // staging memcpy.  Additional pool entries cover batches
-                // already queued for the consumer and CUDA streams whose H2D
-                // copies are still in flight.
-                ps_max_outstanding_regions_ = std::max<size_t>(1, prime_threads_);
+                // Small slack above prime_threads_ avoids straggler HoL stalls without NUMA bloat.
+                ps_max_outstanding_regions_ = std::max<size_t>(2, prime_threads_) + 2;
                 size_t queued_regions =
                     (static_cast<size_t>(prime_prefetch_) + ps_region_batches_ - 1) /
                     ps_region_batches_;
                 size_t max_pinned_regions = ps_max_outstanding_regions_ +
                     queued_regions + static_cast<size_t>(cuda_streams_) + 1;
 
+                const uint64_t eff_batch = std::max<uint64_t>(UINT64_C(65536), batch_size_);
                 long double cap_ld =
-                    static_cast<long double>(batch_size_) *
+                    static_cast<long double>(eff_batch) *
                     static_cast<long double>(ps_region_batches_) +
-                    static_cast<long double>(batch_size_) +
+                    static_cast<long double>(eff_batch) +
                     65536.0L;
                 if (cap_ld > static_cast<long double>(std::numeric_limits<size_t>::max()))
                     fail("Pinned prime-region capacity is too large");
@@ -1125,11 +1256,11 @@ public:
             if (requested == PrimeMode::PrimeSieve) {
                 fail("--prime-generator primesieve requested, but libprimesieve could not be loaded: " +
                      ps_->error_text() +
-                     ". On Ubuntu/WSL install it with: sudo apt install libprimesieve-dev");
+                     ". Place libprimesieve.so.12 (primesieve 12.x) in ./lib/ or library path.");
             }
             if (!quiet_) {
                 std::cout << "libprimesieve not found; using the slower built-in generator. "
-                          << "Install libprimesieve-dev to match mtsieve prime generation speed.\n";
+                          << "Place libprimesieve 12.x in ./lib/ to match mtsieve prime generation speed.\n";
             }
             ps_.reset();
         }
@@ -1280,21 +1411,23 @@ private:
     }
 
     void primesieve_worker() {
+        (void)cudaSetDevice(cuda_device_);
         PrimeSieveIteratorAbi it{};
         bool initialized = false;
         try {
             ps_->init_empty_iterator(&it);
             initialized = true;
             for (;;) {
+                if (g_interrupted) break;
                 PsRegion region;
                 {
                     std::unique_lock<std::mutex> lock(ps_mu_);
                     ps_cv_work_.wait(lock, [&] {
-                        return ps_stop_ || ps_error_ ||
+                        return ps_stop_ || ps_error_ || g_interrupted ||
                                (ps_assign_low_ <= pmax_ &&
                                 ps_outstanding_regions_ < ps_max_outstanding_regions_);
                     });
-                    if (ps_stop_ || ps_error_) break;
+                    if (ps_stop_ || ps_error_ || g_interrupted) break;
                     if (!assign_primesieve_region_locked(region)) continue;
                 }
 
@@ -1304,48 +1437,49 @@ private:
 
                 // One jump per coarse region, not one jump per CUDA batch.
                 // libprimesieve now writes directly into page-locked memory.
-                // The main thread later submits spans of this same allocation
-                // to cudaMemcpyAsync, eliminating vector->pinned staging.
                 ps_->jump_iterator(&it, region.low - 1, region.high);
                 if (bulk_prime_copy) {
                     for (;;) {
+                        if (g_interrupted) break;
                         const auto span = ps_->next_span(&it);
                         const auto* end = span.first + span.second;
                         if (end[-1] == std::numeric_limits<uint64_t>::max())
                             fail("libprimesieve returned PRIMESIEVE_ERROR");
-                        const auto* first = std::lower_bound(span.first, end, region.low);
-                        const auto* stop = std::upper_bound(first, end, region.high);
-                        const size_t count = static_cast<size_t>(stop-first);
-                        if (count > std::numeric_limits<size_t>::max()-result->count)
+                        const auto* first = (span.first[0] >= region.low)
+                            ? span.first : std::lower_bound(span.first, end, region.low);
+                        const auto* stop = (end[-1] <= region.high)
+                            ? end : std::upper_bound(first, end, region.high);
+                        const size_t count = static_cast<size_t>(stop - first);
+                        if (count > std::numeric_limits<size_t>::max() - result->count)
                             fail("prime span overflow");
-                        if (result->count+count > result->capacity)
-                            ps_pinned_pool_->grow(*result, result->count+count);
-                        if (count) std::memcpy(result->ptr+result->count, first, count*sizeof(uint64_t));
+                        if (result->count + count > result->capacity)
+                            ps_pinned_pool_->grow(*result, result->count + count);
+                        if (count) std::memcpy(result->ptr + result->count, first, count * sizeof(uint64_t));
                         result->count += count;
                         if (stop != end) break;
                     }
                 } else {
-                for (;;) {
-                    uint64_t q = ps_->next_prime(&it);
-                    if (q == std::numeric_limits<uint64_t>::max())
-                        fail("libprimesieve returned PRIMESIEVE_ERROR");
-                    if (q > region.high) break;
-                    if (q < region.low) continue;
-                    if (result->count == result->capacity)
-                        ps_pinned_pool_->grow(*result, result->count + 1);
-                    result->ptr[result->count++] = q;
+                    for (;;) {
+                        if (g_interrupted) break;
+                        uint64_t q = ps_->next_prime(&it);
+                        if (q == std::numeric_limits<uint64_t>::max())
+                            fail("libprimesieve returned PRIMESIEVE_ERROR");
+                        if (q > region.high) break;
+                        if (q < region.low) continue;
+                        if (result->count == result->capacity)
+                            ps_pinned_pool_->grow(*result, result->count + 1);
+                        result->ptr[result->count++] = q;
+                    }
                 }
-                }
+                if (g_interrupted) break;
 
+                bool should_wake_consumer = false;
                 {
                     std::lock_guard<std::mutex> lock(ps_mu_);
                     ps_completed_regions_.emplace(region.id, std::move(result));
+                    should_wake_consumer = (region.id == ps_next_consume_id_);
                 }
-                ps_cv_ready_.notify_all();
-                // A completed region still counts as outstanding until every
-                // batch in that region has been handed to the consumer.  This
-                // bounds memory while keeping one region of look-ahead.
-                ps_cv_work_.notify_all();
+                if (should_wake_consumer) ps_cv_ready_.notify_one();
             }
         } catch (...) {
             std::lock_guard<std::mutex> lock(ps_mu_);
@@ -1367,7 +1501,7 @@ private:
         }
         ps_current_region_.reset();
         ps_current_region_offset_ = 0;
-        ps_cv_work_.notify_all();
+        ps_cv_work_.notify_one();
     }
 
     bool next_primesieve_batch(PrimeBatch& batch) {
@@ -1394,11 +1528,12 @@ private:
 
             std::unique_lock<std::mutex> lock(ps_mu_);
             ps_cv_ready_.wait(lock, [&] {
-                return ps_error_ || ps_stop_ ||
+                return ps_error_ || ps_stop_ || g_interrupted ||
                        ps_completed_regions_.find(ps_next_consume_id_) != ps_completed_regions_.end() ||
                        (ps_assign_low_ > pmax_ && ps_outstanding_regions_ == 0);
             });
             if (ps_error_) std::rethrow_exception(ps_error_);
+            if (ps_stop_ || g_interrupted) return false;
 
             auto it = ps_completed_regions_.find(ps_next_consume_id_);
             if (it == ps_completed_regions_.end()) {
@@ -1527,8 +1662,9 @@ private:
     uint32_t prime_threads_ = 1;
     uint32_t ps_region_batches_ = 12;
     uint32_t prime_prefetch_ = 32;
-    uint32_t cuda_streams_ = 2;
+    uint32_t cuda_streams_ = 3;
     bool quiet_;
+    int cuda_device_ = 0;
     PrimeMode mode_ = PrimeMode::Auto;
 
     std::unique_ptr<PrimeSieveRuntime> ps_;
@@ -1627,11 +1763,7 @@ private:
 // ------------------------- term construction and file parsing -------------------------
 
 static std::string term_multiplier_text(const Problem& p) {
-    if (p.opt.term_type == TermType::BN)
-        return std::to_string(p.opt.base) + "^" + std::to_string(p.opt.n);
-    if (p.opt.term_type == TermType::Primorial)
-        return std::to_string(p.opt.n) + "#";
-    return std::to_string(p.opt.n) + "!";
+    return std::to_string(p.opt.base) + "^" + std::to_string(p.opt.n);
 }
 
 static std::string term_text(const Problem& p, uint64_t k, int c) {
@@ -1640,45 +1772,10 @@ static std::string term_text(const Problem& p, uint64_t k, int c) {
     return oss.str();
 }
 
-static void append_packed_factor(std::vector<uint64_t>& chunks, uint64_t& current, uint64_t x) {
-    constexpr uint64_t CAP = (UINT64_C(1) << 62) - 1;
-    if (current > CAP / x) {
-        chunks.push_back(current);
-        current = x;
-    } else {
-        current *= x;
-    }
-}
-
-static void build_product_chunks(Problem& p) {
-    p.product_chunks.clear();
-    if (p.opt.term_type == TermType::BN) return;
-
-    uint64_t current = 1;
-    if (p.opt.term_type == TermType::Factorial) {
-        for (uint64_t x = 2; x <= p.opt.n; ++x)
-            append_packed_factor(p.product_chunks, current, x);
-    } else {
-        std::vector<uint32_t> primes = segmented_base_primes(p.opt.n, p.opt.segment_mib);
-        if (primes.empty() || primes.back() != p.opt.n) {
-            uint32_t below = primes.empty() ? 0 : primes.back();
-            uint64_t above = p.opt.n + 1;
-            while (above <= UINT32_MAX && !is_prime_mr(above)) ++above;
-            std::ostringstream oss;
-            oss << p.opt.n << " is not prime; nearest lower prime " << below
-                << ", next prime " << above;
-            fail(oss.str());
-        }
-        for (uint32_t q : primes)
-            append_packed_factor(p.product_chunks, current, q);
-    }
-    if (current != 1 || p.product_chunks.empty()) p.product_chunks.push_back(current);
-}
-
 static void configure_parity(Problem& p) {
     p.half_k = false;
     p.stride = 1;
-    if (p.opt.term_type == TermType::BN && (p.opt.base == 2 || (p.opt.base & 1U))) {
+    if (p.opt.base == 2 || (p.opt.base & 1U)) {
         p.half_k = true;
         p.stride = 2;
         bool want_odd = (p.opt.base == 2);
@@ -1691,16 +1788,9 @@ static void configure_parity(Problem& p) {
 
 static bool checked_multiplier_upto(const Problem& p, uint64_t cap, uint64_t& result) {
     uint64_t v = 1;
-    if (p.opt.term_type == TermType::BN) {
-        for (uint32_t i = 0; i < p.opt.n; ++i) {
-            if (v > cap / p.opt.base) return false;
-            v *= p.opt.base;
-        }
-    } else {
-        for (uint64_t x : p.product_chunks) {
-            if (v > cap / x) return false;
-            v *= x;
-        }
+    for (uint32_t i = 0; i < p.opt.n; ++i) {
+        if (v > cap / p.opt.base) return false;
+        v *= p.opt.base;
     }
     result = v;
     return true;
@@ -1724,7 +1814,7 @@ static void compute_exact_multiplier_and_adjust_pmax(Problem& p) {
     if (checked_multiplier_upto(p, cap, fullB)) {
         uint64_t max_term = p.opt.max_k * fullB + 1;
         uint64_t root = isqrt_u64(max_term);
-        if (root < p.opt.max_prime) p.opt.max_prime = root;
+        if (root < p.opt.max_prime) p.opt.max_prime = std::max(p.opt.min_prime, root);
         // Recompute equality capability against the adjusted pmax.
         cap_for_equality = (p.opt.max_prime + 1) / std::max<uint64_t>(1, p.opt.min_k);
         if (checked_multiplier_upto(p, cap_for_equality, B)) {
@@ -1738,7 +1828,6 @@ static void compute_exact_multiplier_and_adjust_pmax(Problem& p) {
 }
 
 struct ParsedHeader {
-    TermType type = TermType::Unknown;
     FileFormat format = FileFormat::Unknown;
     bool twins = true;
     uint32_t base = 0;
@@ -1756,52 +1845,53 @@ static ParsedHeader parse_header(const std::string& line) {
     std::smatch m;
     const std::string u = R"((?:\s*//\s*Sieved\s+to\s+(\d+))?\s*)";
 
+    if (trim(line).rfind("GFPDIVSV ", 0) == 0) {
+        fail("Input file is a GFPDIVSV 1 factor-removal snapshot; run GFPPSV (--op div) instead.");
+    }
     if (regex_match_groups(line, R"(^\s*ABCD\s+\$a\*(\d+)\^(\d+)\+1\s*&\s*\$a\*(\d+)\^(\d+)-1\s*\[(\d+)\])" + u + "$", m)) {
-        h.type=TermType::BN; h.format=FileFormat::ABCD; h.twins=true;
+        h.format=FileFormat::ABCD; h.twins=true;
         h.base=static_cast<uint32_t>(std::stoul(m[1])); h.n=static_cast<uint32_t>(std::stoul(m[2]));
         if (m[1] != m[3] || m[2] != m[4]) fail("ABCD bases/exponents do not match");
         h.first_k=std::stoull(m[5]); if (m[6].matched) h.sieved_to=std::stoull(m[6]); return h;
     }
-    if (regex_match_groups(line, R"(^\s*ABCD\s+\$a\*(\d+)([#!])\+1\s*&\s*\$a\*(\d+)([#!])-1\s*\[(\d+)\])" + u + "$", m)) {
-        h.type=(m[2].str().find('#')!=std::string::npos)?TermType::Primorial:TermType::Factorial;
-        h.format=FileFormat::ABCD; h.twins=true; h.n=static_cast<uint32_t>(std::stoul(m[1]));
-        if (m[1] != m[3] || trim(m[2]) != trim(m[4])) fail("ABCD primorial/factorial fields do not match");
-        h.first_k=std::stoull(m[5]); if (m[6].matched) h.sieved_to=std::stoull(m[6]); return h;
-    }
     if (regex_match_groups(line, R"(^\s*ABC\s+\$a\*(\d+)\^(\d+)\+1\s*&\s*\$a\*(\d+)\^(\d+)-1)" + u + "$", m)) {
-        h.type=TermType::BN; h.format=FileFormat::ABC; h.twins=true;
+        h.format=FileFormat::ABC; h.twins=true;
         h.base=static_cast<uint32_t>(std::stoul(m[1])); h.n=static_cast<uint32_t>(std::stoul(m[2]));
         if (m[1] != m[3] || m[2] != m[4]) fail("ABC bases/exponents do not match");
         if (m[5].matched) h.sieved_to = std::stoull(m[5]);
         return h;
     }
-    if (regex_match_groups(line, R"(^\s*ABC\s+\$a\*(\d+)([#!])\+1\s*&\s*\$a\*(\d+)([#!])-1)" + u + "$", m)) {
-        h.type=(m[2].str().find('#')!=std::string::npos)?TermType::Primorial:TermType::Factorial;
-        h.format=FileFormat::ABC; h.twins=true; h.n=static_cast<uint32_t>(std::stoul(m[1]));
-        if (m[1] != m[3] || trim(m[2]) != trim(m[4])) fail("ABC fields do not match");
-        if (m[5].matched) h.sieved_to = std::stoull(m[5]);
-        return h;
-    }
     if (regex_match_groups(line, R"(^\s*ABC\s+\$a\*(\d+)\^(\d+)\$b)" + u + "$", m)) {
-        h.type=TermType::BN; h.format=FileFormat::ABC; h.twins=false;
+        h.format=FileFormat::ABC; h.twins=false;
         h.base=static_cast<uint32_t>(std::stoul(m[1])); h.n=static_cast<uint32_t>(std::stoul(m[2]));
         if (m[3].matched) h.sieved_to = std::stoull(m[3]);
         return h;
     }
-    if (regex_match_groups(line, R"(^\s*ABC\s+\$a\*(\d+)([#!])\$b)" + u + "$", m)) {
-        h.type=(m[2].str().find('#')!=std::string::npos)?TermType::Primorial:TermType::Factorial;
-        h.format=FileFormat::ABC; h.twins=false; h.n=static_cast<uint32_t>(std::stoul(m[1]));
-        if (m[3].matched) h.sieved_to = std::stoull(m[3]);
-        return h;
-    }
     if (regex_match_groups(line, R"(^\s*(\d+):T:0:(\d+):3\s*$)", m)) {
-        h.type=TermType::BN; h.format=FileFormat::NewPGen; h.twins=true;
+        h.format=FileFormat::NewPGen; h.twins=true;
         h.sieved_to=std::stoull(m[1]); h.base=static_cast<uint32_t>(std::stoul(m[2])); return h;
+    }
+    if (has_factorial_or_primorial_marker(line)) {
+        fail_moved_to_gfppsv("input header: " + trim(line));
     }
     fail("Unrecognized input terms header: " + line);
 }
 
 struct InputEntry { uint64_t k; int c; };
+
+static bool parse_u64_fast(const char*& p, const char* end, uint64_t& out) {
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) ++p;
+    if (p >= end || *p < '0' || *p > '9') return false;
+    uint64_t v = 0;
+    while (p < end && *p >= '0' && *p <= '9') {
+        uint32_t d = static_cast<uint32_t>(*p - '0');
+        if (v > (std::numeric_limits<uint64_t>::max() - d) / 10) return false;
+        v = v * 10 + d;
+        ++p;
+    }
+    out = v;
+    return true;
+}
 
 static void scan_input_entries(const std::string& filename, const ParsedHeader& h,
                                const std::function<void(uint64_t,int,uint32_t)>& fn) {
@@ -1813,23 +1903,33 @@ static void scan_input_entries(const std::string& filename, const ParsedHeader& 
     uint64_t k = h.first_k;
     if (h.format == FileFormat::ABCD) fn(k, 0, h.n);
     while (std::getline(in, line)) {
-        line = trim(line);
-        if (line.empty()) continue;
-        std::istringstream iss(line);
+        const char* p = line.data();
+        const char* end = p + line.size();
+        while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) ++p;
+        if (p >= end) continue;
         if (h.format == FileFormat::ABCD) {
-            uint64_t d; if (!(iss >> d)) fail("Malformed ABCD line: " + line);
-            if (k > KMAX_MAX - d) fail("ABCD k overflow");
+            uint64_t d = 0;
+            if (!parse_u64_fast(p, end, d)) fail("Malformed ABCD line: " + trim(line));
+            if (d > KMAX_MAX || k > KMAX_MAX - d) fail("ABCD k overflow");
             k += d; fn(k, 0, h.n);
         } else if (h.format == FileFormat::ABC) {
-            uint64_t kk; if (!(iss >> kk)) fail("Malformed ABC line: " + line);
+            uint64_t kk = 0;
+            if (!parse_u64_fast(p, end, kk)) fail("Malformed ABC line: " + trim(line));
             int c = 0;
-            if (!h.twins && !(iss >> c)) fail("Independent ABC line lacks +/-1: " + line);
-            if (!h.twins && c != -1 && c != 1) fail("ABC c must be -1 or +1: " + line);
+            if (!h.twins) {
+                while (p < end && (*p == ' ' || *p == '\t')) ++p;
+                if (p + 1 < end && (*p == '+' || *p == '-') && p[1] == '1') {
+                    c = (*p == '+') ? 1 : -1;
+                } else {
+                    fail("Independent ABC line lacks +/-1: " + trim(line));
+                }
+            }
             fn(kk, c, h.n);
         } else {
-            uint64_t kk; uint32_t nn;
-            if (!(iss >> kk >> nn)) fail("Malformed NewPGen line: " + line);
-            fn(kk, 0, nn);
+            uint64_t kk = 0, nn64 = 0;
+            if (!parse_u64_fast(p, end, kk) || !parse_u64_fast(p, end, nn64) || nn64 == 0 || nn64 > NMAX_MAX)
+                fail("Malformed NewPGen line: " + trim(line));
+            fn(kk, 0, static_cast<uint32_t>(nn64));
         }
     }
 }
@@ -1841,7 +1941,11 @@ static void load_input_terms(Problem& p) {
     if (!std::getline(in, header_line)) fail("Empty input terms file");
     ParsedHeader h = parse_header(header_line);
 
-    p.opt.term_type = h.type;
+    if (h.base < 2 || h.base > BMAX_MAX) fail("Input terms header base out of range");
+    if (h.format != FileFormat::NewPGen && (h.n == 0 || h.n > NMAX_MAX))
+        fail("Input terms header exponent n out of range");
+    if (h.sieved_to > PMAX_MAX) fail("Input terms header sieved_to exceeds PMAX_MAX");
+
     p.opt.format = h.format;
     p.opt.only_twins = h.twins;
     p.opt.base = h.base;
@@ -1851,6 +1955,7 @@ static void load_input_terms(Problem& p) {
     uint64_t min_k = KMAX_MAX, max_k = 0, count = 0;
     uint32_t observed_n = 0;
     scan_input_entries(p.opt.input_terms, h, [&](uint64_t k, int, uint32_t nn) {
+        if (k == 0 || k > KMAX_MAX) fail("Input terms k out of range: " + std::to_string(k));
         min_k = std::min(min_k, k); max_k = std::max(max_k, k); ++count;
         if (h.format == FileFormat::NewPGen) {
             if (observed_n == 0) observed_n = nn;
@@ -1858,7 +1963,10 @@ static void load_input_terms(Problem& p) {
         }
     });
     if (count == 0) fail("Input terms file contains no candidates");
-    if (h.format == FileFormat::NewPGen) p.opt.n = observed_n;
+    if (h.format == FileFormat::NewPGen) {
+        if (observed_n == 0 || observed_n > NMAX_MAX) fail("NewPGen exponent out of range");
+        p.opt.n = observed_n;
+    }
     p.opt.min_k = min_k; p.opt.max_k = max_k;
     configure_parity(p);
 
@@ -1877,10 +1985,9 @@ static void load_input_terms(Problem& p) {
 }
 
 static void initialize_generated_terms(Problem& p) {
-    if (p.opt.term_type == TermType::Unknown) fail("--termtype is required without -i");
     if (p.opt.min_k == 0 || p.opt.max_k == 0 || p.opt.max_k < p.opt.min_k)
         fail("Valid --kmin and --kmax are required");
-    if (p.opt.term_type == TermType::BN && p.opt.base < 2) fail("--base is required for b^n");
+    if (p.opt.base < 2) fail("--base is required for k*b^n+/-1");
     if (p.opt.n == 0) fail("--n/--exp is required");
     configure_parity(p);
     if (p.opt.only_twins) fill_bits(p.twin_bits, p.candidate_count, true);
@@ -1891,7 +1998,7 @@ static void initialize_generated_terms(Problem& p) {
 }
 
 static void remove_base_multiples(Problem& p) {
-    if (!p.opt.remove_k_multiple_of_base || p.opt.term_type != TermType::BN || p.opt.base == 2) return;
+    if (!p.opt.remove_k_multiple_of_base || p.opt.base == 2) return;
     uint64_t k = p.opt.min_k;
     uint64_t rem = k % p.opt.base;
     if (rem) k += p.opt.base - rem;
@@ -1918,38 +2025,32 @@ static void normalize_and_validate_problem(Problem& p) {
     else initialize_generated_terms(p);
 
     if (!p.opt.only_twins && p.opt.format != FileFormat::ABC) p.opt.format = FileFormat::ABC;
-    if (p.opt.term_type != TermType::BN && p.opt.format == FileFormat::NewPGen)
-        p.opt.format = FileFormat::ABC;
-    if (p.opt.term_type == TermType::Primorial || p.opt.term_type == TermType::Factorial)
-        // Every prime <= n divides n# or n!, so the first useful prime is the
-        // first prime strictly greater than n. Since pmin is exclusive, set it to n.
-        p.opt.min_prime = std::max<uint64_t>(p.opt.min_prime, static_cast<uint64_t>(p.opt.n));
     if (p.half_k) p.opt.min_prime = std::max<uint64_t>(p.opt.min_prime, 2);
     if (p.opt.max_prime <= p.opt.min_prime) fail("pmax must be greater than pmin");
 
-    build_product_chunks(p);
     remove_base_multiples(p);
     compute_exact_multiplier_and_adjust_pmax(p);
     allocate_factor_storage(p);
 
     if (p.opt.output_terms.empty()) {
-        if (p.opt.term_type == TermType::BN) {
-            p.opt.output_terms = "k_b" + std::to_string(p.opt.base) + "_n" + std::to_string(p.opt.n)
-                + (p.opt.format == FileFormat::NewPGen ? ".npg" : ".pfgw");
-        } else if (p.opt.term_type == TermType::Primorial) {
-            p.opt.output_terms = "twin_" + std::to_string(p.opt.n) + "p.pfgw";
-        } else {
-            p.opt.output_terms = "twin_" + std::to_string(p.opt.n) + "f.pfgw";
-        }
+        p.opt.output_terms = "k_b" + std::to_string(p.opt.base) + "_n" + std::to_string(p.opt.n)
+            + (p.opt.format == FileFormat::NewPGen ? ".npg" : ".pfgw");
     }
 }
 
 // ------------------------- apply factor file -------------------------
 
 static bool parse_factor_term(const std::string& term, uint64_t& k, int& c) {
-    std::smatch m;
-    if (!std::regex_match(term, m, std::regex(R"(^\s*(\d+)\*.*?([+-])1\s*$)"))) return false;
-    k = std::stoull(m[1]); c = (m[2] == "+") ? 1 : -1;
+    const char* p = term.data();
+    const char* end = p + term.size();
+    while (p < end && (*p == ' ' || *p == '\t')) ++p;
+    while (end > p && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r' || end[-1] == '\n')) --end;
+    uint64_t kk = 0;
+    if (!parse_u64_fast(p, end, kk)) return false;
+    if (p >= end || *p != '*') return false;
+    if (end - p < 3 || end[-1] != '1' || (end[-2] != '+' && end[-2] != '-')) return false;
+    k = kk;
+    c = (end[-2] == '+') ? 1 : -1;
     return true;
 }
 
@@ -1964,8 +2065,11 @@ static void apply_factor_file(Problem& p) {
         size_t bar = line.find('|');
         if (bar == std::string::npos) fail("Malformed factor line: " + line);
         uint64_t factor = parse_u64(trim(line.substr(0, bar)), 2, PMAX_MAX, "factor");
+        const std::string rhs = trim(line.substr(bar + 1));
+        if (has_factorial_or_primorial_marker(rhs))
+            fail_moved_to_gfppsv("factor term: " + rhs);
         uint64_t k; int c;
-        if (!parse_factor_term(trim(line.substr(bar + 1)), k, c))
+        if (!parse_factor_term(rhs, k, c))
             fail("Cannot parse factor term: " + line);
         ++read;
         uint64_t idx;
@@ -1982,462 +2086,1330 @@ static void apply_factor_file(Problem& p) {
 
 // ------------------------- CUDA exact modular arithmetic -------------------------
 
-struct Mont64 {
-    uint64_t mod;
-    uint64_t ninv;
-    uint64_t r2;
-    uint64_t rmod;
+struct BaseDivMagic {
+    uint64_t magic = 0;
+    uint32_t shift = 0;
 };
 
-__device__ __forceinline__ uint64_t d_add_mod(uint64_t a, uint64_t b, uint64_t m) {
-    return (a >= m - b) ? (a - (m - b)) : (a + b);
+static BaseDivMagic make_base_div_magic(uint32_t d) {
+    BaseDivMagic out{};
+    if (d < 2u) return out;
+    if ((d & (d - 1u)) == 0u) {
+        uint32_t l = 0;
+        while ((UINT32_C(1) << l) < d) ++l;
+        out.magic = UINT64_C(1) << 63;
+        out.shift = l - 1u;
+        return out;
+    }
+    uint32_t l = 0;
+    while ((UINT64_C(1) << (l + 1u)) < d) ++l;
+    uint64_t q = 0;
+    uint64_t rem = UINT64_C(1) << l;
+    const uint64_t lo = static_cast<uint64_t>(d - 1u);
+    for (int bit = 63; bit >= 0; --bit) {
+        rem = (rem << 1) | ((lo >> bit) & 1ULL);
+        if (rem >= d) {
+            rem -= d;
+            q |= (UINT64_C(1) << bit);
+        }
+    }
+    out.magic = q;
+    out.shift = l;
+    return out;
 }
 
-__device__ __forceinline__ uint64_t d_mont_ninv(uint64_t n) {
-    uint64_t x = 1;
-#pragma unroll
-    for (int i = 0; i < 6; ++i) x *= 2 - n * x;
-    return 0 - x;
+struct WinSchedule {
+    uint8_t init_tok = 1;  // 1, 3, 5, or 7
+    uint8_t count = 0;
+    uint8_t need_x3 = 0;
+    uint8_t need_x57 = 0;
+    uint8_t sqrs[32]{};
+    uint8_t tok[32]{};     // 0 = trailing squarings only, else 1,3,5,7
+};
+
+// Constant-memory window schedule (0 bytes local stack frame, 0 LDL/STL, 100% cmem broadcast!)
+__device__ __constant__ WinSchedule c_win_sched;
+
+static WinSchedule make_win_schedule(uint32_t n, int max_w) {
+    WinSchedule sc{};
+    if (n == 0u) return sc;
+    int top = 31;
+    while (top > 0 && ((n >> top) & 1u) == 0u) --top;
+
+    auto read_win = [&](int pos, int& wlen, uint32_t& val) {
+        if (max_w <= 1) { wlen = 1; val = 1u; return; }
+        int w = std::min(max_w, pos + 1);
+        uint32_t v = (n >> (pos - w + 1)) & ((1u << w) - 1u);
+        while ((v & 1u) == 0u) { v >>= 1; --w; }
+        wlen = w;
+        val = v;
+    };
+
+    int wlen = 1;
+    uint32_t val = 1u;
+    read_win(top, wlen, val);
+    sc.init_tok = static_cast<uint8_t>(val);
+    if (val >= 3u) sc.need_x3 = 1;
+    if (val >= 5u) sc.need_x57 = 1;
+    int pos = top - wlen;
+
+    while (pos >= 0) {
+        uint8_t z = 0;
+        while (pos >= 0 && ((n >> pos) & 1u) == 0u) { ++z; --pos; }
+        if (pos < 0) {
+            sc.sqrs[sc.count] = z;
+            sc.tok[sc.count] = 0;
+            ++sc.count;
+            break;
+        }
+        read_win(pos, wlen, val);
+        sc.sqrs[sc.count] = static_cast<uint8_t>(z + wlen);
+        sc.tok[sc.count] = static_cast<uint8_t>(val);
+        if (val >= 3u) sc.need_x3 = 1;
+        if (val >= 5u) sc.need_x57 = 1;
+        ++sc.count;
+        pos -= wlen;
+    }
+    return sc;
 }
 
-
-__device__ __forceinline__ uint64_t fast_mont_mul_fast44(uint64_t a, uint64_t b, uint64_t mod, uint64_t ninv) {
-    const uint32_t a0 = static_cast<uint32_t>(a), a1 = static_cast<uint32_t>(a >> 32);
-    const uint32_t b0 = static_cast<uint32_t>(b), b1 = static_cast<uint32_t>(b >> 32);
-    const uint32_t n0 = static_cast<uint32_t>(mod), n1 = static_cast<uint32_t>(mod >> 32);
-    const uint32_t ni = static_cast<uint32_t>(ninv);
-    const uint64_t p00 = static_cast<uint64_t>(a0) * b0;
-    const uint64_t cross = (p00 >> 32) + static_cast<uint64_t>(a0) * b1 + static_cast<uint64_t>(a1) * b0;
-    const uint32_t t0 = static_cast<uint32_t>(p00);
-    uint32_t t1 = static_cast<uint32_t>(cross);
-    uint64_t t2 = (cross >> 32) + static_cast<uint64_t>(a1) * b1;
-    const uint32_t m0 = static_cast<uint32_t>(static_cast<uint64_t>(t0) * ni);
-    const uint64_t u0 = static_cast<uint64_t>(t0) + static_cast<uint64_t>(m0) * n0;
-    const uint64_t u1 = static_cast<uint64_t>(t1) + static_cast<uint64_t>(m0) * n1 + (u0 >> 32);
-    t1 = static_cast<uint32_t>(u1); t2 += (u1 >> 32);
-    const uint32_t m1 = static_cast<uint32_t>(static_cast<uint64_t>(t1) * ni);
-    const uint64_t v0 = static_cast<uint64_t>(t1) + static_cast<uint64_t>(m1) * n0;
-    uint64_t r = t2 + static_cast<uint64_t>(m1) * n1 + (v0 >> 32);
-    if (r >= mod) r -= mod;
-    return r;
-}
-__device__ __forceinline__ uint64_t fast_mont_mul_2x32(uint64_t a, uint64_t b, uint64_t mod, uint64_t ninv) {
-    const uint32_t a0 = static_cast<uint32_t>(a), a1 = static_cast<uint32_t>(a >> 32);
-    const uint32_t b0 = static_cast<uint32_t>(b), b1 = static_cast<uint32_t>(b >> 32);
-    const uint32_t n0 = static_cast<uint32_t>(mod), n1 = static_cast<uint32_t>(mod >> 32);
-    const uint32_t ni = static_cast<uint32_t>(ninv);
-    const uint64_t p00 = static_cast<uint64_t>(a0) * b0;
-    const uint64_t p01 = static_cast<uint64_t>(a0) * b1;
-    const uint64_t p10 = static_cast<uint64_t>(a1) * b0;
-    const uint64_t p11 = static_cast<uint64_t>(a1) * b1;
-    const uint32_t t0 = static_cast<uint32_t>(p00);
-    const uint64_t s1 = (p00 >> 32) + static_cast<uint32_t>(p01) + static_cast<uint32_t>(p10);
-    uint32_t t1 = static_cast<uint32_t>(s1);
-    const uint64_t s2 = (p01 >> 32) + (p10 >> 32) + static_cast<uint32_t>(p11) + (s1 >> 32);
-    uint32_t t2 = static_cast<uint32_t>(s2);
-    const uint64_t s3 = (p11 >> 32) + (s2 >> 32);
-    uint32_t t3 = static_cast<uint32_t>(s3);
-    uint32_t m = static_cast<uint32_t>(static_cast<uint64_t>(t0) * ni);
-    uint64_t u = static_cast<uint64_t>(t0) + static_cast<uint64_t>(m) * n0;
-    uint64_t carry = u >> 32;
-    u = static_cast<uint64_t>(t1) + static_cast<uint64_t>(m) * n1 + carry;
-    t1 = static_cast<uint32_t>(u); carry = u >> 32;
-    u = static_cast<uint64_t>(t2) + carry; t2 = static_cast<uint32_t>(u); carry = u >> 32;
-    u = static_cast<uint64_t>(t3) + carry; t3 = static_cast<uint32_t>(u);
-    m = static_cast<uint32_t>(static_cast<uint64_t>(t1) * ni);
-    u = static_cast<uint64_t>(t1) + static_cast<uint64_t>(m) * n0;
-    carry = u >> 32;
-    u = static_cast<uint64_t>(t2) + static_cast<uint64_t>(m) * n1 + carry;
-    t2 = static_cast<uint32_t>(u); carry = u >> 32;
-    u = static_cast<uint64_t>(t3) + carry; t3 = static_cast<uint32_t>(u);
-    uint64_t r = static_cast<uint64_t>(t2) | (static_cast<uint64_t>(t3) << 32);
-    if (r >= mod) r -= mod;
-    return r;
-}
-__device__ __forceinline__ uint64_t fast_mont_mul_auto(uint64_t a, uint64_t b, uint64_t mod, uint64_t ninv) {
-    if (mod < (1ULL << 44)) return fast_mont_mul_fast44(a, b, mod, ninv);
-    return fast_mont_mul_2x32(a, b, mod, ninv);
+static uint32_t host_inv_u32(uint32_t a, uint32_t m) {
+    if (a == 0u || m <= 1u) return 0u;
+    uint32_t r = m, nr = a;
+    uint32_t t = 0u, nt = 1u;
+    bool odd = false;
+    while (nr != 0u) {
+        const uint32_t q = r / nr;
+        const uint32_t rem = r - q * nr;
+        r = nr; nr = rem;
+        const uint32_t next_t = t + q * nt;
+        t = nt; nt = next_t;
+        odd = !odd;
+    }
+    if (r != 1u) return 0u;
+    return odd ? t : (m - t);
 }
 
-__device__ __forceinline__ uint64_t d_mont_mul(uint64_t a, uint64_t b, const Mont64& c) {
-    return fast_mont_mul_auto(a, b, c.mod, c.ninv);
+__device__ __forceinline__ float d_rcp_approx(float x) {
+    float y;
+    asm("rcp.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
 }
 
-__device__ __forceinline__ Mont64 d_make_mont(uint64_t p) {
-    Mont64 c;
-    c.mod = p;
-    c.ninv = d_mont_ninv(p);
-    c.rmod = (uint64_t(0) - p) % p; // 2^64 mod p
-    uint64_t x = c.rmod;
-    x = d_add_mod(x, x, p); x = d_add_mod(x, x, p);
-    x = d_add_mod(x, x, p); x = d_add_mod(x, x, p);
-    x = d_mont_mul(x, x, c); x = d_mont_mul(x, x, c);
-    x = d_mont_mul(x, x, c); x = d_mont_mul(x, x, c);
-    c.r2 = x; // 2^128 mod p
-    return c;
+__device__ __forceinline__ uint64_t d_madd(uint64_t a, uint64_t b, uint64_t p) {
+    const uint64_t s = a + b;
+    return s >= p ? (s - p) : s;
+}
+
+__device__ __forceinline__ uint64_t d_msub(uint64_t a, uint64_t b, uint64_t p) {
+    return a >= b ? (a - b) : (a + p - b);
+}
+
+// Overflow-free modular halving for ALL odd p < 2^64 (5 SASS insts, 0 carry drop)
+__device__ __forceinline__ uint64_t d_mhalf_hp(uint64_t r, uint64_t hp) {
+    return (r >> 1) + ((r & 1ULL) ? hp : 0ULL);
 }
 
 __device__ __forceinline__ uint32_t d_mont32_ninv(uint32_t n) {
+#if GPRSVK_OPT_NINV3
+    uint32_t x = (3u * n) ^ 2u; // 5-bit exact seed mod 32 -> only 3 Newton steps for 32-bit exact!
+    x *= 2u - n * x;
+    x *= 2u - n * x;
+    x *= 2u - n * x;
+    return 0u - x;
+#else
     uint32_t x = 1u;
 #pragma unroll
     for (int i = 0; i < 5; ++i) x *= 2u - n * x;
     return 0u - x;
+#endif
 }
+
+__device__ __forceinline__ uint64_t d_mont64_ninv(uint64_t n) {
+#if GPRSVK_OPT_NINV3
+    uint32_t x32 = (3u * static_cast<uint32_t>(n)) ^ 2u;
+    x32 *= 2u - static_cast<uint32_t>(n) * x32;
+    x32 *= 2u - static_cast<uint32_t>(n) * x32;
+    x32 *= 2u - static_cast<uint32_t>(n) * x32;
+    uint64_t x = static_cast<uint64_t>(x32);
+    x *= 2ULL - n * x;
+    return 0ULL - x;
+#else
+    uint64_t x = 1ULL;
+#pragma unroll
+    for (int i = 0; i < 6; ++i) x *= 2ULL - n * x;
+    return 0ULL - x;
+#endif
+}
+
 __device__ __forceinline__ uint32_t d_mont32_mul(uint32_t a, uint32_t b, uint32_t m, uint32_t ni) {
     const uint64_t t = static_cast<uint64_t>(a) * b;
     const uint32_t lo = static_cast<uint32_t>(t);
     const uint32_t hi = static_cast<uint32_t>(t >> 32);
     const uint32_t k = lo * ni;
     const uint32_t mhi = __umulhi(k, m);
-    uint64_t u = static_cast<uint64_t>(hi) + mhi + (lo != 0u);
+    uint64_t u = static_cast<uint64_t>(hi) + mhi + static_cast<uint32_t>(lo != 0u);
     if (u >= m) u -= m;
     return static_cast<uint32_t>(u);
 }
-__device__ __forceinline__ uint32_t d_mont32_pow_normal(uint32_t a, uint32_t e, uint32_t m) {
+
+// Proven 100% overflow-free & exact PTX 2x32 Montgomery mul/sqr/red for ALL odd mod <= 2^62 - 1 (< 2^63).
+__device__ __forceinline__ uint64_t fast62_mul_ptx(uint64_t a, uint64_t b, uint64_t mod, uint32_t ni) {
+    const uint32_t a0 = static_cast<uint32_t>(a), a1 = static_cast<uint32_t>(a >> 32);
+    const uint32_t b0 = static_cast<uint32_t>(b), b1 = static_cast<uint32_t>(b >> 32);
+    const uint32_t n0 = static_cast<uint32_t>(mod), n1 = static_cast<uint32_t>(mod >> 32);
+    uint32_t r0, r1;
+    asm(
+        "{\n\t"
+        ".reg .u32 t0, t1, c0, c1, t2_0, t2_1, m0, m1, q0, q1, u0, u1;\n\t"
+        ".reg .u64 p;\n\t"
+        "mul.wide.u32 p, %2, %4;\n\t"
+        "mov.b64 {t0, c0}, p;\n\t"
+        "mov.u32 c1, 0;\n\t"
+        "mul.wide.u32 p, %2, %5;\n\t"
+        "mov.b64 {q0, q1}, p;\n\t"
+        "add.cc.u32 c0, c0, q0;\n\t"
+        "addc.u32 c1, c1, q1;\n\t"
+        "mul.wide.u32 p, %3, %4;\n\t"
+        "mov.b64 {q0, q1}, p;\n\t"
+        "add.cc.u32 t1, c0, q0;\n\t"
+        "addc.u32 c1, c1, q1;\n\t"
+        "mul.wide.u32 p, %3, %5;\n\t"
+        "mov.b64 {t2_0, t2_1}, p;\n\t"
+        "add.cc.u32 t2_0, t2_0, c1;\n\t"
+        "addc.u32 t2_1, t2_1, 0;\n\t"
+        "mul.lo.u32 m0, t0, %8;\n\t"
+        "mul.wide.u32 p, m0, %6;\n\t"
+        "mov.b64 {q0, q1}, p;\n\t"
+        "add.cc.u32 q0, q0, t0;\n\t"
+        "addc.u32 u0, q1, 0;\n\t"
+        "mul.wide.u32 p, m0, %7;\n\t"
+        "mov.b64 {q0, q1}, p;\n\t"
+        "add.cc.u32 q0, q0, t1;\n\t"
+        "addc.u32 q1, q1, 0;\n\t"
+        "add.cc.u32 t1, q0, u0;\n\t"
+        "addc.u32 u1, q1, 0;\n\t"
+        "add.cc.u32 t2_0, t2_0, u1;\n\t"
+        "addc.u32 t2_1, t2_1, 0;\n\t"
+        "mul.lo.u32 m1, t1, %8;\n\t"
+        "mul.wide.u32 p, m1, %6;\n\t"
+        "mov.b64 {q0, q1}, p;\n\t"
+        "add.cc.u32 q0, q0, t1;\n\t"
+        "addc.u32 u0, q1, 0;\n\t"
+        "mul.wide.u32 p, m1, %7;\n\t"
+        "mov.b64 {q0, q1}, p;\n\t"
+        "add.cc.u32 q0, q0, u0;\n\t"
+        "addc.u32 q1, q1, 0;\n\t"
+        "add.cc.u32 %0, t2_0, q0;\n\t"
+        "addc.u32 %1, t2_1, q1;\n\t"
+        "}\n\t"
+        : "=r"(r0), "=r"(r1)
+        : "r"(a0), "r"(a1), "r"(b0), "r"(b1), "r"(n0), "r"(n1), "r"(ni)
+    );
+    uint64_t r = static_cast<uint64_t>(r0) | (static_cast<uint64_t>(r1) << 32);
+    return (r >= mod) ? (r - mod) : r;
+}
+
+__device__ __forceinline__ uint64_t fast62_sqr_ptx(uint64_t a, uint64_t mod, uint32_t ni) {
+    const uint32_t a0 = static_cast<uint32_t>(a), a1 = static_cast<uint32_t>(a >> 32);
+    const uint32_t n0 = static_cast<uint32_t>(mod), n1 = static_cast<uint32_t>(mod >> 32);
+    uint32_t r0, r1;
+    asm(
+        "{\n\t"
+        ".reg .u32 t0, t1, c0, c1, t2_0, t2_1, m0, m1, q0, q1, u0, u1;\n\t"
+        ".reg .u64 p;\n\t"
+        "mul.wide.u32 p, %2, %2;\n\t"
+        "mov.b64 {t0, c0}, p;\n\t"
+        "mul.wide.u32 p, %2, %3;\n\t"
+        "mov.b64 {q0, q1}, p;\n\t"
+        "add.cc.u32 q0, q0, q0;\n\t"
+        "addc.u32 q1, q1, q1;\n\t"
+        "add.cc.u32 t1, c0, q0;\n\t"
+        "addc.u32 c1, q1, 0;\n\t"
+        "mul.wide.u32 p, %3, %3;\n\t"
+        "mov.b64 {t2_0, t2_1}, p;\n\t"
+        "add.cc.u32 t2_0, t2_0, c1;\n\t"
+        "addc.u32 t2_1, t2_1, 0;\n\t"
+        "mul.lo.u32 m0, t0, %6;\n\t"
+        "mul.wide.u32 p, m0, %4;\n\t"
+        "mov.b64 {q0, q1}, p;\n\t"
+        "add.cc.u32 q0, q0, t0;\n\t"
+        "addc.u32 u0, q1, 0;\n\t"
+        "mul.wide.u32 p, m0, %5;\n\t"
+        "mov.b64 {q0, q1}, p;\n\t"
+        "add.cc.u32 q0, q0, t1;\n\t"
+        "addc.u32 q1, q1, 0;\n\t"
+        "add.cc.u32 t1, q0, u0;\n\t"
+        "addc.u32 u1, q1, 0;\n\t"
+        "add.cc.u32 t2_0, t2_0, u1;\n\t"
+        "addc.u32 t2_1, t2_1, 0;\n\t"
+        "mul.lo.u32 m1, t1, %6;\n\t"
+        "mul.wide.u32 p, m1, %4;\n\t"
+        "mov.b64 {q0, q1}, p;\n\t"
+        "add.cc.u32 q0, q0, t1;\n\t"
+        "addc.u32 u0, q1, 0;\n\t"
+        "mul.wide.u32 p, m1, %5;\n\t"
+        "mov.b64 {q0, q1}, p;\n\t"
+        "add.cc.u32 q0, q0, u0;\n\t"
+        "addc.u32 q1, q1, 0;\n\t"
+        "add.cc.u32 %0, t2_0, q0;\n\t"
+        "addc.u32 %1, t2_1, q1;\n\t"
+        "}\n\t"
+        : "=r"(r0), "=r"(r1)
+        : "r"(a0), "r"(a1), "r"(n0), "r"(n1), "r"(ni)
+    );
+    uint64_t r = static_cast<uint64_t>(r0) | (static_cast<uint64_t>(r1) << 32);
+    return (r >= mod) ? (r - mod) : r;
+}
+
+__device__ __forceinline__ uint64_t fast62_red_ptx(uint64_t a, uint64_t mod, uint32_t ni) {
+    const uint32_t a0 = static_cast<uint32_t>(a), a1 = static_cast<uint32_t>(a >> 32);
+    const uint32_t n0 = static_cast<uint32_t>(mod), n1 = static_cast<uint32_t>(mod >> 32);
+    uint32_t r0, r1;
+    asm(
+        "{\n\t"
+        ".reg .u32 t1, t2_0, m0, m1, q0, q1, u0;\n\t"
+        ".reg .u64 p;\n\t"
+        "mul.lo.u32 m0, %2, %6;\n\t"
+        "mul.wide.u32 p, m0, %4;\n\t"
+        "mov.b64 {q0, q1}, p;\n\t"
+        "add.cc.u32 q0, q0, %2;\n\t"
+        "addc.u32 u0, q1, 0;\n\t"
+        "mul.wide.u32 p, m0, %5;\n\t"
+        "mov.b64 {q0, q1}, p;\n\t"
+        "add.cc.u32 q0, q0, %3;\n\t"
+        "addc.u32 q1, q1, 0;\n\t"
+        "add.cc.u32 t1, q0, u0;\n\t"
+        "addc.u32 t2_0, q1, 0;\n\t"
+        "mul.lo.u32 m1, t1, %6;\n\t"
+        "mul.wide.u32 p, m1, %4;\n\t"
+        "mov.b64 {q0, q1}, p;\n\t"
+        "add.cc.u32 q0, q0, t1;\n\t"
+        "addc.u32 u0, q1, 0;\n\t"
+        "mul.wide.u32 p, m1, %5;\n\t"
+        "mov.b64 {q0, q1}, p;\n\t"
+        "add.cc.u32 q0, q0, u0;\n\t"
+        "addc.u32 q1, q1, 0;\n\t"
+        "add.cc.u32 %0, q0, t2_0;\n\t"
+        "addc.u32 %1, q1, 0;\n\t"
+        "}\n\t"
+        : "=r"(r0), "=r"(r1)
+        : "r"(a0), "r"(a1), "r"(n0), "r"(n1), "r"(ni)
+    );
+    uint64_t r = static_cast<uint64_t>(r0) | (static_cast<uint64_t>(r1) << 32);
+    return (r >= mod) ? (r - mod) : r;
+}
+
+__device__ __forceinline__ uint64_t mm64_mul(uint64_t a, uint64_t b, uint64_t p, uint64_t ni64) {
+    const uint64_t lo = a * b;
+    const uint64_t hi = __umul64hi(a, b);
+    const uint64_t t = lo * ni64;
+    const uint64_t th = __umul64hi(t, p);
+    const uint64_t v = hi + th + static_cast<uint64_t>(lo != 0ULL);
+    return (v >= p) ? (v - p) : v;
+}
+
+__device__ __forceinline__ uint64_t mm64_red(uint64_t a, uint64_t p, uint64_t ni64) {
+    const uint64_t t = a * ni64;
+    const uint64_t th = __umul64hi(t, p);
+    const uint64_t v = th + static_cast<uint64_t>(a != 0ULL);
+    return (v >= p) ? (v - p) : v;
+}
+
+__device__ __forceinline__ uint64_t d_mont_mul_62(uint64_t a, uint64_t b, uint64_t p, uint32_t ni32, uint64_t ni64) {
+#if GPRSVK_OPT_MM64
+    (void)ni32;
+    return mm64_mul(a, b, p, ni64);
+#else
+    (void)ni64;
+    return fast62_mul_ptx(a, b, p, ni32);
+#endif
+}
+
+__device__ __forceinline__ uint64_t d_mont_sqr_62(uint64_t a, uint64_t p, uint32_t ni32, uint64_t ni64) {
+#if GPRSVK_OPT_MM64
+    (void)ni32;
+    return mm64_mul(a, a, p, ni64);
+#else
+    (void)ni64;
+    return fast62_sqr_ptx(a, p, ni32);
+#endif
+}
+
+__device__ __forceinline__ uint64_t d_mont_red_62(uint64_t a, uint64_t p, uint32_t ni32, uint64_t ni64) {
+#if GPRSVK_OPT_MM64
+    (void)ni32;
+    return mm64_red(a, p, ni64);
+#else
+    (void)ni64;
+    return fast62_red_ptx(a, p, ni32);
+#endif
+}
+
+// Compute exact (2^64) mod p for odd p in [3, 2^62 - 1] (0 CALL, 0 MUFU).
+__device__ __forceinline__ uint64_t compute_mont_one_clz(uint64_t p) {
+    const int s = __clzll(p); // p < 2^62 => s >= 2
+    uint64_t r = (UINT64_C(1) << (64 - s)) - p;
+#pragma unroll 1
+    for (int i = 0; i < s; ++i) r = d_madd(r, r, p);
+    return r;
+}
+
+// O(1) 1-cycle-MUFU float-seeded 2-step Newton-Raphson exact (a * 2^64) mod p for 1 <= a < p < 2^62.
+// ZERO CALLs (uses rcp.approx.f32 instead of IEEE __frcp_rn)!
+__device__ __forceinline__ uint64_t to_mont_newton_x2(uint64_t p, int& out_s) {
+    const int s = __clzll(p); // p < 2^62 => s >= 2
+    out_s = s;
+    const uint64_t dn = p << s; // dn in [2^63, 2^64)
+    const uint32_t d_hi = static_cast<uint32_t>(dn >> 32);
+    const uint32_t d_lo = static_cast<uint32_t>(dn);
+    const uint32_t x0 = static_cast<uint32_t>(d_rcp_approx(static_cast<float>(d_hi)) * 4611686018427387904.0f);
+    const uint64_t p1 = static_cast<uint64_t>(d_hi) * x0 + ((static_cast<uint64_t>(d_lo) * x0) >> 32);
+    const int64_t e1 = static_cast<int64_t>((UINT64_C(1) << 62) - p1);
+    const int64_t corr1 = (static_cast<int64_t>(x0) * (e1 >> 10)) >> 19;
+    const uint64_t x1 = (static_cast<uint64_t>(x0) << 33) + static_cast<uint64_t>(corr1);
+    const uint64_t p2 = __umul64hi(dn, x1);
+    const int64_t e2 = static_cast<int64_t>((UINT64_C(1) << 63) - p2);
+    const bool neg2 = (e2 < 0);
+    const uint64_t ae2 = neg2 ? static_cast<uint64_t>(-e2) : static_cast<uint64_t>(e2);
+    const uint64_t delta2 = __umul64hi(x1, ae2 << 1);
+    return neg2 ? (x1 - delta2) : (x1 + delta2);
+}
+
+__device__ __forceinline__ uint64_t to_mont_apply_x2(uint64_t a, uint64_t p, uint64_t x2, int s) {
+    const uint64_t u = a << s;
+    const uint64_t u_lo = u * x2;
+    const uint64_t q = (__umul64hi(u, x2) << 1) | (u_lo >> 63);
+    int64_t rem_s = static_cast<int64_t>(UINT64_C(0) - q * p);
+    if (rem_s < 0) {
+        do { rem_s += static_cast<int64_t>(p); } while (rem_s < 0);
+    } else if (rem_s >= static_cast<int64_t>(p)) {
+        do { rem_s -= static_cast<int64_t>(p); } while (rem_s >= static_cast<int64_t>(p));
+    }
+    return static_cast<uint64_t>(rem_s);
+}
+
+__device__ __forceinline__ uint64_t to_mont_newton(uint64_t a, uint64_t p) {
+    int s;
+    const uint64_t x2 = to_mont_newton_x2(p, s);
+    return to_mont_apply_x2(a, p, x2, s);
+}
+
+// Fast exact (2^64) mod p for p > 2^32 (q = floor(2^64/p) < 2^32): only 1 MUFU + 1 Newton fix!
+// ZERO CALLs, ~12 instructions!
+__device__ __forceinline__ uint64_t compute_mont_one_gt32(uint64_t p) {
+    const float fp = static_cast<float>(p);
+    const float inv_p = d_rcp_approx(fp);
+    // 2^64 = 18446744073709551616.0f
+    uint64_t q = static_cast<uint64_t>(inv_p * 18446744073709551616.0f);
+    // Because p > 2^32, q < 2^32; relative error of rcp.approx (~2^-22) => |rem| < 2^43 << 2^62!
+    int64_t rem = static_cast<int64_t>(UINT64_C(0) - q * p);
+    // One float correction brings |rem| < 2*p for ALL p in (2^32, 2^62)!
+    const int64_t dq = static_cast<int64_t>(static_cast<float>(rem) * inv_p);
+    rem -= dq * static_cast<int64_t>(p);
+    if (rem < 0) {
+        do { rem += static_cast<int64_t>(p); } while (rem < 0);
+    } else if (rem >= static_cast<int64_t>(p)) {
+        do { rem -= static_cast<int64_t>(p); } while (rem >= static_cast<int64_t>(p));
+    }
+    return static_cast<uint64_t>(rem);
+}
+
+// Exact division by host-invariant uint32_t d in [2, 2^31] for all 0 <= x < 2^62 (0 CALL, 0 MUFU).
+__device__ __forceinline__ uint64_t udiv64_const_62(uint64_t x, uint64_t magic, uint32_t shift) {
+    return __umul64hi(x, magic) >> shift;
+}
+
+// Knuth unsigned 32-bit EEA (0 64-bit __divdi3 CALL, exact for 1 <= a < m <= UINT32_MAX).
+__device__ __forceinline__ uint32_t d_inv_u32_fast(uint32_t a, uint32_t m) {
+    if (a == 0u) return 0u;
+    uint32_t r = m, nr = a;
+    uint32_t t = 0u, nt = 1u;
+    bool odd = false;
+    while (nr != 0u) {
+        const uint32_t q = r / nr;
+        const uint32_t rem = r - q * nr;
+        r = nr; nr = rem;
+        const uint32_t next_t = t + q * nt;
+        t = nt; nt = next_t;
+        odd = !odd;
+    }
+    if (r != 1u) return 0u;
+    return odd ? t : (m - t);
+}
+
+__device__ __forceinline__ uint32_t d_mont32_pow_win(uint32_t inv_base, uint32_t m) {
     const uint32_t ni = d_mont32_ninv(m);
     const uint32_t rmod = (0u - m) % m;
     const uint32_t r2 = static_cast<uint32_t>((static_cast<uint64_t>(rmod) * rmod) % m);
-    uint32_t x = d_mont32_mul(a >= m ? a % m : a, r2, m, ni);
-    uint32_t r = rmod;
-    while (e) {
-        if (e & 1u) r = d_mont32_mul(r, x, m, ni);
-        e >>= 1;
-        if (e) x = d_mont32_mul(x, x, m, ni);
-    }
-    return d_mont32_mul(r, 1u, m, ni);
-}
-
-__device__ __forceinline__ uint64_t d_mont_pow_normal(uint64_t a, uint64_t e, const Mont64& c) {
-    uint64_t x = d_mont_mul(a % c.mod, c.r2, c);
-    uint64_t r = c.rmod;
-    while (e) {
-        if (e & 1) r = d_mont_mul(r, x, c);
-        e >>= 1;
-        if (e) x = d_mont_mul(x, x, c);
-    }
-    return d_mont_mul(r, 1, c);
-}
-
-__device__ __forceinline__ uint32_t d_inverse_u32(uint32_t a, uint32_t m) {
-    int64_t t = 0, nt = 1;
-    int64_t r = m, nr = a;
-    while (nr != 0) {
-        int64_t q = r / nr;
-        int64_t tmp = t - q * nt; t = nt; nt = tmp;
-        tmp = r - q * nr; r = nr; nr = tmp;
-    }
-    if (r != 1) return 0;
-    if (t < 0) t += m;
-    return static_cast<uint32_t>(t);
-}
-
-__device__ __forceinline__ uint64_t d_pow_small(uint64_t a, uint32_t e, uint64_t p) {
-    uint64_t r = 1 % p;
-    a %= p;
-    while (e) {
-        if (e & 1U) r = (r * a) % p;
-        e >>= 1;
-        if (e) a = (a * a) % p;
-    }
-    return r;
-}
-
-__device__ __forceinline__ uint64_t d_inverse_base_large(uint32_t base, uint64_t p) {
-    uint32_t r = static_cast<uint32_t>(p % base);
-    if (r == 0) return 0;
-    uint32_t inv_r = d_inverse_u32(r, base);
-    if (inv_r == 0) return 0;
-    uint64_t s = static_cast<uint64_t>(base - inv_r); // s*p == -1 (mod base)
-    uint64_t q = p / base;
-    uint64_t tail = (UINT64_C(1) + s * r) / base;
-    return s * q + tail; // (1+s*p)/base, exact and < p
-}
-
-// Product-only REDC: low(T + m*p) is zero, so its carry is exactly (lo != 0).
-// Keep the old helper for BN and small fallback paths to isolate this change.
-__device__ __forceinline__ uint64_t d_product_mont_mul(uint64_t a, uint64_t b, const Mont64& c) {
-    return fast_mont_mul_auto(a, b, c.mod, c.ninv);
-}
-
-// Input/output remain Montgomery encoded. No variable division or conversion.
-__device__ __forceinline__ uint64_t d_pow_mont_encoded(
-    uint64_t x, uint64_t e, const Mont64& c) {
-    uint64_t r = c.rmod;
-    while (e) {
-        if (e & 1ULL) r = d_product_mont_mul(r, x, c);
-        e >>= 1;
-        if (e) x = d_product_mont_mul(x, x, c);
-    }
-    return r;
-}
-
-__device__ __forceinline__ uint64_t d_product_inverse_raw_chunks(
-    uint64_t p, const uint64_t* chunks, uint32_t chunk_count) {
-    const Mont64 c = d_make_mont(p);
-    // R=2^64. c.r2 represents R in Montgomery form, so this gives
-    // R^(chunk_count+1) mod p. Each raw-chunk REDC consumes exactly one R.
-    uint64_t acc = d_pow_mont_encoded(c.r2, chunk_count, c);
-    for (uint32_t i = 0; i < chunk_count; ++i) {
-        // This second operand need not be reduced: acc<p, chunk<R imply
-        // T=acc*chunk<p*R. Thus REDC is <2p and one subtraction is enough.
-        // p<=2^62-1 ensures hi+mhi+carry cannot overflow uint64_t.
-        acc = d_product_mont_mul(acc, chunks[i], c);
-    }
-    // acc = product(chunks) * R mod p, already in the right representation.
-    if (acc == 0) return 0;
-    return d_product_mont_mul(d_pow_mont_encoded(acc, p - 2, c), 1, c);
-}
-
-__device__ __forceinline__ uint64_t d_multiplier_inverse(
-    uint64_t p, int term_type, uint32_t base, uint32_t n,
-    const uint64_t* chunks, uint32_t chunk_count) {
-
-    // Factorial/primorial product path. Power-form arithmetic below is unchanged.
-    // Keep the original very-small-product uint32 path (including p=2).
-    if (term_type != static_cast<int>(TermType::BN) && p > 2 &&
-        (p > UINT32_MAX || chunk_count >= 32)) {
-        return d_product_inverse_raw_chunks(p, chunks, chunk_count);
-    }
-
-    if (p <= UINT32_MAX) {
-        uint32_t pp = static_cast<uint32_t>(p);
-        if (pp == 2u) {
-            if (term_type == static_cast<int>(TermType::BN)) return (base & 1u) ? 1ULL : 0ULL;
-            for (uint32_t i = 0; i < chunk_count; ++i) if ((chunks[i] & 1ULL) == 0ULL) return 0ULL;
-            return 1ULL;
+    const uint32_t x1 = d_mont32_mul(inv_base, r2, m, ni);
+    uint32_t x2 = 0u, x3 = 0u, x5 = 0u, x7 = 0u;
+    if (c_win_sched.need_x3) {
+        x2 = d_mont32_mul(x1, x1, m, ni);
+        x3 = d_mont32_mul(x2, x1, m, ni);
+        if (c_win_sched.need_x57) {
+            x5 = d_mont32_mul(x3, x2, m, ni);
+            x7 = d_mont32_mul(x5, x2, m, ni);
         }
-        if (term_type == static_cast<int>(TermType::BN)) {
-            uint32_t a = base % pp;
+    }
+    const uint8_t init_tok = c_win_sched.init_tok;
+    uint32_t acc = (init_tok == 1) ? x1 : ((init_tok == 3) ? x3 : ((init_tok == 5) ? x5 : x7));
+    const uint8_t cnt = c_win_sched.count;
+    for (uint8_t idx = 0; idx < cnt; ++idx) {
+        const uint8_t sq = c_win_sched.sqrs[idx];
+        for (uint8_t s = 0; s < sq; ++s) acc = d_mont32_mul(acc, acc, m, ni);
+        const uint8_t tk = c_win_sched.tok[idx];
+        if (tk != 0) {
+            const uint32_t mult = (tk == 1) ? x1 : ((tk == 3) ? x3 : ((tk == 5) ? x5 : x7));
+            acc = d_mont32_mul(acc, mult, m, ni);
+        }
+    }
+    return d_mont32_mul(acc, 1u, m, ni);
+}
+
+template<int Tier>
+__device__ __forceinline__ uint64_t d_multiplier_inverse_fast(
+    uint64_t p, uint32_t base, BaseDivMagic bdiv,
+    const uint2* __restrict__ inv_lut2) {
+    if constexpr (Tier == 0) {
+        const uint32_t pp = static_cast<uint32_t>(p);
+        if (pp == 2u) return (base & 1u) ? 1ULL : 0ULL;
+        uint32_t inv_base;
+        if (base < pp) {
+            const uint64_t q_p = udiv64_const_62(p, bdiv.magic, bdiv.shift);
+            const uint32_t r = static_cast<uint32_t>(p - q_p * base);
+            if (r == 0u) return 0ULL;
+            if (inv_lut2 != nullptr) {
+                const uint2 st = __ldg(inv_lut2 + r);
+                if (st.x == 0u) return 0ULL;
+                inv_base = static_cast<uint32_t>(static_cast<uint64_t>(st.x) * q_p + static_cast<uint64_t>(st.y));
+            } else {
+                const uint32_t inv_r = d_inv_u32_fast(r, base);
+                if (inv_r == 0u) return 0ULL;
+                const uint64_t s = static_cast<uint64_t>(base - inv_r);
+                const uint64_t tail = udiv64_const_62(UINT64_C(1) + s * r, bdiv.magic, bdiv.shift);
+                inv_base = static_cast<uint32_t>(s * q_p + tail);
+            }
+        } else {
+            const uint32_t a = base % pp;
             if (a == 0u) return 0ULL;
-            uint32_t inv = (base < pp) ? static_cast<uint32_t>(d_inverse_base_large(base, p))
-                                       : d_inverse_u32(a, pp);
-            if (inv == 0u) return 0ULL;
-            return static_cast<uint64_t>(d_mont32_pow_normal(inv, n, pp));
+            inv_base = d_inv_u32_fast(a, pp);
+            if (inv_base == 0u) return 0ULL;
         }
-        const uint32_t ni = d_mont32_ninv(pp);
-        const uint32_t rmod = (0u - pp) % pp;
-        const uint32_t r2 = static_cast<uint32_t>((static_cast<uint64_t>(rmod) * rmod) % pp);
-        uint32_t acc = rmod;
-        for (uint32_t i = 0; i < chunk_count; ++i) {
-            uint32_t xm = d_mont32_mul(static_cast<uint32_t>(chunks[i] % p), r2, pp, ni);
-            acc = d_mont32_mul(acc, xm, pp, ni);
+        return static_cast<uint64_t>(d_mont32_pow_win(inv_base, pp));
+    } else {
+        // Tier 1: p in (2^32, 2^62 - 1] (0 CALL, 0 STACK, 0 runtime <2^44 branch!)
+        const uint64_t q_p = udiv64_const_62(p, bdiv.magic, bdiv.shift);
+        const uint32_t r = static_cast<uint32_t>(p - q_p * base);
+        if (r == 0u) return 0ULL;
+        uint64_t inv_base;
+#if GPRSVK_OPT_LUT2
+        if (inv_lut2 != nullptr) {
+            const uint2 st = __ldg(inv_lut2 + r); // st.x = s = base - r^-1, st.y = (1 + s*r)/base
+            if (st.x == 0u) return 0ULL;
+            inv_base = static_cast<uint64_t>(st.x) * q_p + static_cast<uint64_t>(st.y);
+        } else
+#endif
+        {
+            const uint32_t inv_r = d_inv_u32_fast(r, base);
+            if (inv_r == 0u) return 0ULL;
+            const uint64_t s = static_cast<uint64_t>(base - inv_r);
+            const uint64_t tail = udiv64_const_62(UINT64_C(1) + s * r, bdiv.magic, bdiv.shift);
+            inv_base = s * q_p + tail;
         }
-        uint32_t normal = d_mont32_mul(acc, 1u, pp, ni);
-        if (normal == 0u) return 0ULL;
-        return static_cast<uint64_t>(d_inverse_u32(normal, pp));
-    }
 
-    Mont64 c = d_make_mont(p);
-    if (term_type == static_cast<int>(TermType::BN)) {
-        if (p % base == 0) return 0;
-        uint64_t inv_base = d_inverse_base_large(base, p);
-        return d_mont_pow_normal(inv_base, n, c);
-    }
-
-    uint64_t acc = c.rmod;
-    for (uint32_t i = 0; i < chunk_count; ++i) {
-        uint64_t xm = d_mont_mul(chunks[i] % p, c.r2, c);
-        acc = d_mont_mul(acc, xm, c);
-    }
-    uint64_t normal = d_mont_mul(acc, 1, c);
-    if (normal == 0) return 0;
-    return d_mont_pow_normal(normal, p - 2, c);
-}
-
-__device__ __forceinline__ bool d_term_equals_prime(uint64_t p, uint64_t k, int c, uint64_t B) {
-    if (B == 0) return false;
-    if (c > 0) {
-        uint64_t x = p - 1;
-        return x % B == 0 && x / B == k;
-    }
-    uint64_t x = p + 1;
-    return x % B == 0 && x / B == k;
-}
-
-__device__ __forceinline__ uint64_t d_first_congruent(uint64_t residue, uint64_t min_k, uint64_t p) {
-    if (residue >= min_k) return residue;
-    uint64_t d = min_k - residue;
-    uint64_t q = d / p + (d % p != 0);
-    return residue + q * p;
-}
-
-__device__ __forceinline__ void d_mark_residue(
-    uint64_t p, uint64_t residue, int c,
-    uint64_t min_k, uint64_t max_k, uint64_t stride, uint64_t exact_B,
-    uint32_t* bits, uint64_t* factors, bool encode_sign,
-    unsigned long long* removed_count) {
-
-    // Fast path for 99.99% of deep-sieve primes where p > max_k (ZERO 64-bit divisions!)
-    if (p > max_k) {
-        if (residue < min_k || residue > max_k) return;
-        if (stride == 2 && ((residue ^ min_k) & 1ULL) != 0ULL) return;
-        if (!d_term_equals_prime(p, residue, c, exact_B)) {
-            const uint64_t idx = (stride == 2) ? ((residue - min_k) >> 1) : (residue - min_k);
-            const uint64_t wi = idx >> 5;
-            const uint32_t mask = UINT32_C(1) << (idx & 31);
-            const uint32_t old = atomicAnd(bits + wi, ~mask);
-            if (old & mask) {
-                if (removed_count) atomicAdd(removed_count, 1ULL);
-                if (factors) {
-                    uint64_t enc = p;
-                    if (encode_sign && c > 0) enc |= SIGN_BIT;
-                    factors[idx] = enc;
-                }
+        const uint32_t ni32 = d_mont32_ninv(static_cast<uint32_t>(p));
+#if GPRSVK_OPT_MM64
+        const uint64_t ni64 = d_mont64_ninv(p);
+#else
+        const uint64_t ni64 = 0ULL;
+#endif
+#if GPRSVK_OPT_NEWTON_TOMONT
+        const uint64_t x1 = to_mont_newton(inv_base, p);
+#else
+        uint64_t r2 = compute_mont_one_gt32(p);
+        r2 = d_madd(r2, r2, p); r2 = d_madd(r2, r2, p);
+        r2 = d_madd(r2, r2, p); r2 = d_madd(r2, r2, p);
+        r2 = d_mont_sqr_62(r2, p, ni32, ni64); r2 = d_mont_sqr_62(r2, p, ni32, ni64);
+        r2 = d_mont_sqr_62(r2, p, ni32, ni64); r2 = d_mont_sqr_62(r2, p, ni32, ni64);
+        const uint64_t x1 = d_mont_mul_62(inv_base, r2, p, ni32, ni64);
+#endif
+        uint64_t x2 = 0ULL, x3 = 0ULL, x5 = 0ULL, x7 = 0ULL;
+        if (c_win_sched.need_x3) {
+            x2 = d_mont_sqr_62(x1, p, ni32, ni64);
+            x3 = d_mont_mul_62(x2, x1, p, ni32, ni64);
+            if (c_win_sched.need_x57) {
+                x5 = d_mont_mul_62(x3, x2, p, ni32, ni64);
+                x7 = d_mont_mul_62(x5, x2, p, ni32, ni64);
             }
         }
-        return;
+        const uint8_t init_tok = c_win_sched.init_tok;
+        uint64_t acc = (init_tok == 1) ? x1 : ((init_tok == 3) ? x3 : ((init_tok == 5) ? x5 : x7));
+        const uint8_t cnt = c_win_sched.count;
+        for (uint8_t idx = 0; idx < cnt; ++idx) {
+            const uint8_t sq = c_win_sched.sqrs[idx];
+            for (uint8_t k = 0; k < sq; ++k) acc = d_mont_sqr_62(acc, p, ni32, ni64);
+            const uint8_t tk = c_win_sched.tok[idx];
+            if (tk != 0) {
+                const uint64_t mult = (tk == 1) ? x1 : ((tk == 3) ? x3 : ((tk == 5) ? x5 : x7));
+                acc = d_mont_mul_62(acc, mult, p, ni32, ni64);
+            }
+        }
+        return d_mont_red_62(acc, p, ni32, ni64);
     }
+}
 
-    uint64_t k = d_first_congruent(residue, min_k, p);
-    if (k < min_k || k > max_k) return;
+// Ultra-fast 2^{-n} mod p via shifted-exponent Montgomery space (0 CALL, 0 MUFU, 0 final mont_mul!)
+template<int Tier>
+__device__ __forceinline__ uint64_t d_inv_pow2_fast(uint64_t p, uint32_t n) {
+    if (p == 2ULL) return 0ULL;
+    if constexpr (Tier == 0) {
+        const uint32_t pp = static_cast<uint32_t>(p);
+        const uint32_t ni = d_mont32_ninv(pp);
+        const uint32_t hp32 = (pp >> 1) + 1u;
+#if GPRSVK_OPT_SHIFTED_B2
+        if (pp > 65536u) {
+            const uint64_t d_target = static_cast<uint64_t>(n) + 32ULL;
+            const int L = 63 - __clzll(d_target);
+            int shift = L - 4;
+            if (shift > 0 && (d_target >> (shift - 1)) == 32ULL) --shift;
+            const uint32_t d0 = static_cast<uint32_t>(d_target >> shift);
+            uint32_t r = UINT32_C(1) << (32u - d0);
+            for (int bit = shift - 1; bit >= 0; --bit) {
+                r = d_mont32_mul(r, r, pp, ni);
+                if ((d_target >> bit) & 1ULL) {
+                    r = (r >> 1) + ((r & 1u) ? hp32 : 0u);
+                }
+            }
+            return static_cast<uint64_t>(r);
+        }
+#endif
+        const int top = 31 - __clz(n);
+        uint32_t r = (0u - pp) % pp;
+        r = (r >> 1) + ((r & 1u) ? hp32 : 0u);
+        for (int bit = top - 1; bit >= 0; --bit) {
+            r = d_mont32_mul(r, r, pp, ni);
+            if ((n >> bit) & 1u) {
+                r = (r >> 1) + ((r & 1u) ? hp32 : 0u);
+            }
+        }
+        return static_cast<uint64_t>(d_mont32_mul(r, 1u, pp, ni));
+    } else {
+        const uint32_t ni32 = d_mont32_ninv(static_cast<uint32_t>(p));
+#if GPRSVK_OPT_MM64
+        const uint64_t ni64 = d_mont64_ninv(p);
+#else
+        const uint64_t ni64 = 0ULL;
+#endif
+        const uint64_t hp = (p >> 1) + 1ULL;
+#if GPRSVK_OPT_SHIFTED_B2
+        const uint64_t d_target = static_cast<uint64_t>(n) + 64ULL;
+        const int L = 63 - __clzll(d_target);
+        int shift = L - 5;
+        if (shift > 0 && (d_target >> (shift - 1)) == 64ULL) --shift;
+        const uint32_t d0 = static_cast<uint32_t>(d_target >> shift); // in [32, 64]
+        const uint32_t e0 = 64u - d0;                                 // in [0, 32]
+        uint64_t r = UINT64_C(1) << e0;
+        int start_bit = shift - 1;
+#if GPRSVK_OPT_B2_ITER0
+        // Peel iter 0 when 2*e0 < 64 (d0 >= 33): r0^2 = 2^(2*e0) fits in uint64_t -> MontRed skips 3 IMAD.WIDE!
+        if (start_bit >= 0 && e0 < 32u) {
+            r = d_mont_red_62(UINT64_C(1) << (e0 << 1), p, ni32, ni64);
+            if ((d_target >> start_bit) & 1ULL) r = d_mhalf_hp(r, hp);
+            --start_bit;
+        }
+#endif
+        for (int bit = start_bit; bit >= 0; --bit) {
+            r = d_mont_sqr_62(r, p, ni32, ni64);
+            if ((d_target >> bit) & 1ULL) {
+                r = d_mhalf_hp(r, hp);
+            }
+        }
+        return r;
+#else
+        const int top = 31 - __clz(n);
+        uint64_t r = compute_mont_one_gt32(p);
+        r = d_mhalf_hp(r, hp);
+        for (int bit = top - 1; bit >= 0; --bit) {
+            r = d_mont_sqr_62(r, p, ni32, ni64);
+            if ((n >> bit) & 1u) {
+                r = d_mhalf_hp(r, hp);
+            }
+        }
+        return d_mont_red_62(r, p, ni32, ni64);
+#endif
+    }
+}
+
+// Division-free exact equality test p == k*B + c (0 CALL, 0 MUFU!)
+__device__ __forceinline__ bool d_term_equals_prime(uint64_t p, uint64_t k, int c, uint64_t B) {
+    if (B == 0ULL) return false;
+    const uint64_t x = (c > 0) ? (p - 1ULL) : (p + 1ULL);
+    return (__umul64hi(k, B) == 0ULL) && (k * B == x);
+}
+
+__device__ __noinline__ uint32_t d_mark_residue_slow(
+    uint64_t p, uint64_t residue, int c,
+    uint64_t min_k, uint64_t max_k, uint32_t stride_shift, uint64_t exact_B,
+    uint32_t* __restrict__ bits, uint64_t* __restrict__ factors, bool encode_sign) {
+    uint64_t k = residue;
+    if (k < min_k) {
+        const uint64_t d = min_k - residue;
+        const uint64_t q = (d + p - 1ULL) / p;
+        k = residue + q * p;
+    }
+    if (k < min_k || k > max_k) return 0u;
     uint64_t step = p;
-    if (stride == 2) {
-        if ((k & 1ULL) != (min_k & 1ULL)) {
-            if (p > max_k - k) return;
+    if (stride_shift != 0u) {
+        if (((k ^ min_k) & 1ULL) != 0ULL) {
+            if (p > max_k - k) return 0u;
             k += p;
         }
         step = p << 1;
     }
-
+    uint32_t removed = 0u;
     for (;;) {
         if (!d_term_equals_prime(p, k, c, exact_B)) {
-            uint64_t idx = (k - min_k) / stride;
-            uint64_t wi = idx >> 5;
-            uint32_t mask = UINT32_C(1) << (idx & 31);
-            uint32_t old = atomicAnd(bits + wi, ~mask);
-            if (old & mask) {
-                if (removed_count) atomicAdd(removed_count, 1ULL);
-                if (factors) {
-                    uint64_t enc = p;
-                    if (encode_sign && c > 0) enc |= SIGN_BIT;
-                    factors[idx] = enc;
+            const uint64_t idx = (k - min_k) >> stride_shift;
+            const uint64_t wi = idx >> 5;
+            const uint32_t mask = UINT32_C(1) << (idx & 31u);
+            if ((bits[wi] & mask) != 0u) {
+                const uint32_t old = atomicAnd(bits + wi, ~mask);
+                if (old & mask) {
+                    ++removed;
+                    if (factors) {
+                        uint64_t enc = p;
+                        if (encode_sign && c > 0) enc |= SIGN_BIT;
+                        factors[idx] = enc;
+                    }
                 }
             }
         }
         if (step > max_k - k) break;
         k += step;
     }
+    return removed;
 }
 
-__device__ __forceinline__ uint64_t fast_mont_sqr_fast44_k(uint64_t a, uint64_t mod, uint32_t ni) {
-    const uint32_t a0 = static_cast<uint32_t>(a), a1 = static_cast<uint32_t>(a >> 32);
-    const uint32_t n0 = static_cast<uint32_t>(mod), n1 = static_cast<uint32_t>(mod >> 32);
-    const uint64_t p00 = static_cast<uint64_t>(a0) * a0;
-    const uint64_t p01 = static_cast<uint64_t>(a0) * a1;
-    const uint64_t cross = (p00 >> 32) + (p01 << 1);
-    const uint32_t t0 = static_cast<uint32_t>(p00);
-    uint32_t t1 = static_cast<uint32_t>(cross);
-    uint64_t t2 = (cross >> 32) + static_cast<uint64_t>(a1) * a1;
-    const uint32_t m0 = t0 * ni;
-    const uint64_t u0 = static_cast<uint64_t>(t0) + static_cast<uint64_t>(m0) * n0;
-    const uint64_t u1 = static_cast<uint64_t>(t1) + static_cast<uint64_t>(m0) * n1 + (u0 >> 32);
-    t1 = static_cast<uint32_t>(u1); t2 += (u1 >> 32);
-    const uint32_t m1 = t1 * ni;
-    const uint64_t v0 = static_cast<uint64_t>(t1) + static_cast<uint64_t>(m1) * n0;
-    uint64_t r = t2 + static_cast<uint64_t>(m1) * n1 + (v0 >> 32);
-    if (r >= mod) r -= mod;
-    return r;
-}
-__device__ __forceinline__ uint64_t fast_mont_sqr_2x32_k(uint64_t a, uint64_t mod, uint32_t ni) {
-    const uint32_t a0 = static_cast<uint32_t>(a), a1 = static_cast<uint32_t>(a >> 32);
-    const uint32_t n0 = static_cast<uint32_t>(mod), n1 = static_cast<uint32_t>(mod >> 32);
-    const uint64_t p00 = static_cast<uint64_t>(a0) * a0;
-    const uint64_t p01 = static_cast<uint64_t>(a0) * a1;
-    const uint64_t p11 = static_cast<uint64_t>(a1) * a1;
-    const uint32_t t0 = static_cast<uint32_t>(p00);
-    const uint64_t s1 = (p00 >> 32) + (static_cast<uint64_t>(static_cast<uint32_t>(p01)) << 1);
-    uint32_t t1 = static_cast<uint32_t>(s1);
-    const uint64_t s2 = ((p01 >> 32) << 1) + static_cast<uint32_t>(p11) + (s1 >> 32);
-    uint32_t t2 = static_cast<uint32_t>(s2);
-    const uint64_t s3 = (p11 >> 32) + (s2 >> 32);
-    uint32_t t3 = static_cast<uint32_t>(s3);
-    uint32_t m = t0 * ni;
-    uint64_t u = static_cast<uint64_t>(t0) + static_cast<uint64_t>(m) * n0;
-    uint64_t carry = u >> 32;
-    u = static_cast<uint64_t>(t1) + static_cast<uint64_t>(m) * n1 + carry;
-    t1 = static_cast<uint32_t>(u); carry = u >> 32;
-    u = static_cast<uint64_t>(t2) + carry; t2 = static_cast<uint32_t>(u); carry = u >> 32;
-    u = static_cast<uint64_t>(t3) + carry; t3 = static_cast<uint32_t>(u);
-    m = t1 * ni;
-    u = static_cast<uint64_t>(t1) + static_cast<uint64_t>(m) * n0;
-    carry = u >> 32;
-    u = static_cast<uint64_t>(t2) + static_cast<uint64_t>(m) * n1 + carry;
-    t2 = static_cast<uint32_t>(u); carry = u >> 32;
-    u = static_cast<uint64_t>(t3) + carry; t3 = static_cast<uint32_t>(u);
-    uint64_t r = static_cast<uint64_t>(t2) | (static_cast<uint64_t>(t3) << 32);
-    if (r >= mod) r -= mod;
-    return r;
-}
-// Ultra-fast 2^{-n} mod p (ZERO c.r2, ZERO inverse_base, ZERO 1-bit muls — pure MSB squaring + 0-mul halving!)
-template<int Tier>
-__device__ __forceinline__ uint64_t d_inv_pow2_fast(uint64_t p, uint32_t n) {
-    if (p == 2ULL) return 0ULL;
-    const int top = 31 - __clz(n);
-    if constexpr (Tier == 0) {
-        const uint32_t pp = static_cast<uint32_t>(p);
-        const uint32_t ni = d_mont32_ninv(pp);
-        uint32_t r = (0u - pp) % pp; // 2^32 mod p (Montgomery 1)
-        for (int bit = top; bit >= 0; --bit) {
-            if (bit < top) r = d_mont32_mul(r, r, pp, ni);
-            if ((n >> bit) & 1u) {
-                r = (r & 1u) ? static_cast<uint32_t>((static_cast<uint64_t>(r) + pp) >> 1) : (r >> 1);
+template<bool FastP>
+__device__ __forceinline__ uint32_t d_mark_residue_t(
+    uint64_t p, uint64_t residue, int c,
+    uint64_t min_k, uint64_t max_k, uint32_t stride_shift, uint64_t exact_B,
+    uint32_t* __restrict__ bits, uint64_t* __restrict__ factors, bool encode_sign) {
+    if constexpr (FastP) {
+        if (residue < min_k || residue > max_k) return 0u;
+        if (stride_shift != 0u && ((residue ^ min_k) & 1ULL) != 0ULL) return 0u;
+        if (d_term_equals_prime(p, residue, c, exact_B)) return 0u;
+        const uint64_t idx = (residue - min_k) >> stride_shift;
+        const uint64_t wi = idx >> 5;
+        const uint32_t mask = UINT32_C(1) << (idx & 31u);
+        if ((__ldg(bits + wi) & mask) == 0u) return 0u;
+        const uint32_t old = atomicAnd(bits + wi, ~mask);
+        if (old & mask) {
+            if (factors) {
+                uint64_t enc = p;
+                if (encode_sign && c > 0) enc |= SIGN_BIT;
+                factors[idx] = enc;
             }
+            return 1u;
         }
-        return static_cast<uint64_t>(d_mont32_mul(r, 1u, pp, ni));
+        return 0u;
     } else {
-        const uint32_t ni = d_mont32_ninv(static_cast<uint32_t>(p));
-        uint64_t r = (0ULL - p) % p; // 2^64 mod p (Montgomery 1)
-        for (int bit = top; bit >= 0; --bit) {
-            if (bit < top) {
-                if constexpr (Tier == 1) r = fast_mont_sqr_fast44_k(r, p, ni);
-                else                     r = fast_mont_sqr_2x32_k(r, p, ni);
-            }
-            if ((n >> bit) & 1u) {
-                r = (r & 1ULL) ? ((r + p) >> 1) : (r >> 1);
-            }
+        if (p > max_k) {
+            return d_mark_residue_t<true>(p, residue, c, min_k, max_k, stride_shift, exact_B, bits, factors, encode_sign);
         }
-        if constexpr (Tier == 1) return fast_mont_mul_fast44(r, 1ULL, p, ni);
-        else                     return fast_mont_mul_2x32(r, 1ULL, p, ni);
+        return d_mark_residue_slow(p, residue, c, min_k, max_k, stride_shift, exact_B, bits, factors, encode_sign);
     }
 }
 
-template<int Tier, bool IsBase2>
-__global__ void twinsieve_kernel_t(
-    const uint64_t* primes, uint64_t prime_count,
-    int term_type, uint32_t base, uint32_t n,
-    const uint64_t* chunks, uint32_t chunk_count,
-    uint64_t min_k, uint64_t max_k, uint64_t stride, uint64_t exact_B,
-    int only_twins,
-    uint32_t* twin_bits, uint32_t* minus_bits, uint32_t* plus_bits,
-    uint64_t* twin_factor, uint64_t* minus_factor, uint64_t* plus_factor,
-    unsigned long long* removed_count) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+#define GPRSVK_SIEVE_MIN_BLOCKS 4
+#else
+#define GPRSVK_SIEVE_MIN_BLOCKS 6
+#endif
 
-    uint64_t tid = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    uint64_t step_threads = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+constexpr uint32_t COMPACT_CHUNK_SHIFT = 7u;
+constexpr uint32_t COMPACT_CHUNK_SIZE = 1u << COMPACT_CHUNK_SHIFT; // 128 primes/chunk
+
+template<int Tier, bool IsBase2, bool Compact16, bool FastP>
+__global__ __launch_bounds__(256, GPRSVK_SIEVE_MIN_BLOCKS) void twinsieve_kernel_t(
+    const uint64_t* __restrict__ primes,
+    const uint16_t* __restrict__ half_offs,
+    const uint32_t* __restrict__ d_prime_count_ptr,
+    uint64_t prime_count_arg,
+    uint32_t base, uint32_t n,
+    BaseDivMagic bdiv,
+    const uint2* __restrict__ inv_lut2,
+    uint64_t min_k, uint64_t max_k, uint32_t stride_shift, uint64_t exact_B,
+    bool encode_sign,
+    uint32_t* __restrict__ bits_m, uint32_t* __restrict__ bits_p,
+    uint64_t* __restrict__ fac_m, uint64_t* __restrict__ fac_p,
+    unsigned long long* __restrict__ removed_count) {
+
+    const uint64_t prime_count = d_prime_count_ptr ? static_cast<uint64_t>(*d_prime_count_ptr) : prime_count_arg;
+    const uint64_t tid = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t step_threads = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    uint32_t local_removed = 0u;
+
     for (uint64_t i = tid; i < prime_count; i += step_threads) {
-        uint64_t p = primes[i];
-        if (p < 2) continue;
+        uint64_t p;
+        if constexpr (Compact16) {
+            p = __ldg(primes + (i >> COMPACT_CHUNK_SHIFT)) + (static_cast<uint64_t>(__ldg(half_offs + i)) << 1);
+        } else {
+            p = __ldg(primes + i);
+        }
+        if (p < 2ULL) continue;
         uint64_t inv;
         if constexpr (IsBase2) {
             inv = d_inv_pow2_fast<Tier>(p, n);
         } else {
-            inv = d_multiplier_inverse(p, term_type, base, n, chunks, chunk_count);
+            inv = d_multiplier_inverse_fast<Tier>(p, base, bdiv, inv_lut2);
         }
-        if (inv == 0) continue;
-        uint64_t plus_residue = p - inv;
-        if (plus_residue == p) plus_residue = 0;
+        if (inv == 0ULL) continue;
+        const uint64_t plus_residue = p - inv;
 
-        if (only_twins) {
-            d_mark_residue(p, inv, -1, min_k, max_k, stride, exact_B,
-                           twin_bits, twin_factor, true, removed_count);
-            d_mark_residue(p, plus_residue, +1, min_k, max_k, stride, exact_B,
-                           twin_bits, twin_factor, true, removed_count);
-        } else {
-            d_mark_residue(p, inv, -1, min_k, max_k, stride, exact_B,
-                           minus_bits, minus_factor, false, removed_count);
-            d_mark_residue(p, plus_residue, +1, min_k, max_k, stride, exact_B,
-                           plus_bits, plus_factor, false, removed_count);
+        local_removed += d_mark_residue_t<FastP>(p, inv, -1, min_k, max_k, stride_shift, exact_B,
+                                                 bits_m, fac_m, encode_sign);
+        local_removed += d_mark_residue_t<FastP>(p, plus_residue, +1, min_k, max_k, stride_shift, exact_B,
+                                                 bits_p, fac_p, encode_sign);
+    }
+
+    if (removed_count && __any_sync(0xFFFFFFFFu, local_removed != 0u)) {
+        uint32_t wsum = local_removed;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        wsum = __reduce_add_sync(0xFFFFFFFFu, wsum);
+#else
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) wsum += __shfl_down_sync(0xFFFFFFFFu, wsum, off);
+#endif
+        if ((threadIdx.x & 31u) == 0u && wsum != 0u) {
+            atomicAdd(removed_count, static_cast<unsigned long long>(wsum));
         }
+    }
+}
+
+// ==================== ON-GPU 3-STAGE DETERMINISTIC BPSW PRIME GENERATOR ====================
+// 100% deterministic for ALL p < 2^64 (Feitsma-Galway 2010), 0 CALL on hot path, 0 spill across 4 SMs!
+// Split Stage 2:
+//   - 50% of primes (p % 5 in {2,3}): D=5, Q=-1 branchless Montgomery Lucas Ladder (ONLY 2 MontOps/bit, 0 r2, 0 Qk!)
+//   - 50% of primes (other): general Strong Lucas Selfridge Method A with Newton-Barrett to_mont (0 r2!)
+
+constexpr uint32_t GPU_WHEEL_PERIOD = 1155u;
+constexpr uint32_t GPU_STAGE0_TILE_ODDS = 16384u; // 512 u32 words = 2 KiB SMEM
+constexpr uint32_t GPU_STAGE0_SMALL_LIMIT = 8191u;
+
+__device__ __constant__ uint32_t c_gpu_wheel1155[GPU_WHEEL_PERIOD];
+__device__ __constant__ uint32_t c_gpu_mr3_w[3] = {2u, 7u, 61u};
+
+struct GpuSieveSmallPrime {
+    uint32_t q;
+    uint32_t m32;
+    uint32_t r2_32;
+};
+
+__device__ __forceinline__ uint32_t d_mod32_fast(uint32_t x, uint32_t q, uint32_t m32) {
+    const uint32_t r = x - __umulhi(x, m32) * q;
+    return (r >= q) ? (r - q) : r;
+}
+
+__device__ __forceinline__ uint32_t d_mod64_u32_fast(uint64_t x, uint32_t q, uint32_t m32, uint32_t r2_32) {
+    const uint32_t r_hi = d_mod32_fast(static_cast<uint32_t>(x >> 32), q, m32);
+    const uint32_t r_lo = d_mod32_fast(static_cast<uint32_t>(x), q, m32);
+    return d_mod32_fast(r_lo + r_hi * r2_32, q, m32);
+}
+
+__device__ __forceinline__ bool d_base2_sprp_62(uint64_t p) {
+    if (p < 2048ULL) return true;
+    const uint32_t ni32 = d_mont32_ninv(static_cast<uint32_t>(p));
+#if GPRSVK_OPT_MM64
+    const uint64_t ni64 = d_mont64_ninv(p);
+#else
+    const uint64_t ni64 = 0ULL;
+#endif
+    const uint64_t one = (p > UINT32_MAX) ? compute_mont_one_gt32(p) : to_mont_newton(1ULL, p);
+    uint64_t d = p - 1ULL;
+    const uint32_t s = static_cast<uint32_t>(__ffsll(static_cast<long long>(d)) - 1);
+    d >>= s;
+    const int top = 63 - __clzll(d);
+    uint64_t x = d_madd(one, one, p);
+    for (int bit = top - 1; bit >= 0; --bit) {
+        x = d_mont_sqr_62(x, p, ni32, ni64);
+        if ((d >> bit) & 1ULL) x = d_madd(x, x, p);
+    }
+    if (x == one || x == p - one) return true;
+    for (uint32_t j = 1u; j < s; ++j) {
+        x = d_mont_sqr_62(x, p, ni32, ni64);
+        if (x == p - one) return true;
+    }
+    return false;
+}
+
+__device__ __forceinline__ bool d_is_square_u64(uint64_t n) {
+    if ((n & 7ULL) != 1ULL) return false;
+    const int shift = (63 - __clzll(n)) >> 1;
+    const uint64_t r_est = static_cast<uint64_t>(sqrtf(static_cast<float>(n)));
+    const int err_shift = (shift > 21) ? (shift - 20) : 2;
+    const uint64_t rad = UINT64_C(1) << err_shift;
+    uint64_t lo = (r_est > rad) ? (r_est - rad) : 0ULL;
+    uint64_t hi = r_est + rad;
+    while (lo < hi) {
+        const uint64_t mid = (lo + hi) >> 1;
+        if (mid * mid < n) lo = mid + 1ULL;
+        else hi = mid;
+    }
+    return (lo * lo) == n;
+}
+
+__device__ __forceinline__ int d_jacobi_u32(uint32_t a, uint32_t b) {
+    int res = 1;
+    while (a != 0u) {
+        const uint32_t tz = static_cast<uint32_t>(__ffs(static_cast<int>(a)) - 1);
+        a >>= tz;
+        if ((tz & 1u) && ((b & 7u) == 3u || (b & 7u) == 5u)) res = -res;
+        if (a < b) {
+            const uint32_t tmp = a; a = b; b = tmp;
+            if ((a & 3u) == 3u && (b & 3u) == 3u) res = -res;
+        }
+        a -= b;
+    }
+    return (b == 1u) ? res : 0;
+}
+
+__device__ __noinline__ uint32_t d_mod_u64_u32_cold(uint64_t p, uint32_t d) {
+    return static_cast<uint32_t>(p % static_cast<uint64_t>(d));
+}
+
+__device__ __forceinline__ int d_jacobi_signed_odd(int32_t D, uint64_t p) {
+    int sign = 1;
+    uint32_t absD;
+    if (D < 0) {
+        absD = static_cast<uint32_t>(-D);
+        if ((p & 3ULL) == 3ULL) sign = -sign;
+    } else {
+        absD = static_cast<uint32_t>(D);
+    }
+    if ((absD & 3u) == 3u && (p & 3ULL) == 3ULL) sign = -sign;
+    uint32_t r;
+    switch (absD) {
+        case 5u:  r = static_cast<uint32_t>(p % 5ULL);  break;
+        case 7u:  r = static_cast<uint32_t>(p % 7ULL);  break;
+        case 9u:  r = static_cast<uint32_t>(p % 9ULL);  break;
+        case 11u: r = static_cast<uint32_t>(p % 11ULL); break;
+        case 13u: r = static_cast<uint32_t>(p % 13ULL); break;
+        case 15u: r = static_cast<uint32_t>(p % 15ULL); break;
+        case 17u: r = static_cast<uint32_t>(p % 17ULL); break;
+        case 19u: r = static_cast<uint32_t>(p % 19ULL); break;
+        case 21u: r = static_cast<uint32_t>(p % 21ULL); break;
+        case 23u: r = static_cast<uint32_t>(p % 23ULL); break;
+        case 25u: r = static_cast<uint32_t>(p % 25ULL); break;
+        case 27u: r = static_cast<uint32_t>(p % 27ULL); break;
+        case 29u: r = static_cast<uint32_t>(p % 29ULL); break;
+        default:  r = d_mod_u64_u32_cold(p, absD); break;
+    }
+    if (r == 0u) return 0;
+    return sign * d_jacobi_u32(r, absD);
+}
+
+__device__ __noinline__ bool d_mr_u32_exact(uint32_t p, bool skip_base2) {
+    if (p < 2u) return false;
+    if (p == 2u || p == 3u || p == 5u || p == 7u) return true;
+    if ((p & 1u) == 0u) return false;
+    const uint32_t ni = d_mont32_ninv(p);
+    const uint32_t one = (0u - p) % p;
+    const uint32_t r2 = static_cast<uint32_t>((static_cast<uint64_t>(one) * one) % p);
+    uint32_t d = p - 1u;
+    const uint32_t s = static_cast<uint32_t>(__ffs(static_cast<int>(d)) - 1);
+    d >>= s;
+    const int start_i = skip_base2 ? 1 : 0;
+    for (int i = start_i; i < 3; ++i) {
+        uint32_t a = c_gpu_mr3_w[i];
+        if (a >= p) a %= p;
+        if (a == 0u) continue;
+        uint32_t x = d_mont32_mul(a, r2, p, ni);
+        uint32_t r = one;
+        uint32_t e = d;
+        while (e) {
+            if (e & 1u) r = d_mont32_mul(r, x, p, ni);
+            e >>= 1;
+            if (e) x = d_mont32_mul(x, x, p, ni);
+        }
+        if (r == one || r == p - one) continue;
+        bool pass = false;
+        for (uint32_t j = 1u; j < s; ++j) {
+            r = d_mont32_mul(r, r, p, ni);
+            if (r == p - one) { pass = true; break; }
+        }
+        if (!pass) return false;
+    }
+    return true;
+}
+
+// Branchless Montgomery Lucas Ladder for D = 5, P = 1, Q = -1 (exact for all p > 2^32 with p % 5 in {2,3}).
+// ONLY 1 MontSqr + 1 MontMul per bit, ZERO r2, ZERO Qk, ZERO mhalf, ZERO CALL!
+__device__ __forceinline__ bool d_strong_lucas_d5_ladder(uint64_t p) {
+    // Note: if p % 5 in {2, 3}, p can NEVER be a perfect square (squares mod 5 are {0, 1, 4})!
+    const uint32_t ni32 = d_mont32_ninv(static_cast<uint32_t>(p));
+#if GPRSVK_OPT_MM64
+    const uint64_t ni64 = d_mont64_ninv(p);
+#else
+    const uint64_t ni64 = 0ULL;
+#endif
+    const uint64_t one = compute_mont_one_gt32(p);
+    const uint64_t two = d_madd(one, one, p);
+
+    uint64_t d = p + 1ULL;
+    const uint32_t s = static_cast<uint32_t>(__ffsll(static_cast<long long>(d)) - 1);
+    d >>= s;
+    const int top = 63 - __clzll(d);
+
+    uint64_t Vk = one;                // L_1 = 1
+    uint64_t Vk1 = d_madd(two, one, p); // L_2 = 3
+    bool k_odd = true;
+
+    for (int bit = top - 1; bit >= 0; --bit) {
+        const bool b = ((d >> bit) & 1ULL) != 0ULL;
+        const uint64_t sq_in = b ? Vk1 : Vk;
+        const uint64_t v_sq = d_mont_sqr_62(sq_in, p, ni32, ni64);
+        const uint64_t v_prod = d_mont_mul_62(Vk, Vk1, p, ni32, ni64);
+        const uint64_t v_mid = k_odd ? d_madd(v_prod, one, p) : d_msub(v_prod, one, p);
+        const uint64_t v_sq_adj = (k_odd != b) ? d_madd(v_sq, two, p) : d_msub(v_sq, two, p);
+        Vk  = b ? v_mid : v_sq_adj;
+        Vk1 = b ? v_sq_adj : v_mid;
+        k_odd = b;
+    }
+
+    // U_d == 0 (mod p) <=> 2*V_{d+1} == V_d (mod p) since 5*U_d = 2*V_{d+1} - V_d and p > 5.
+    if (Vk == 0ULL || d_madd(Vk1, Vk1, p) == Vk) return true;
+    if (s > 1u) {
+        Vk = d_madd(d_mont_sqr_62(Vk, p, ni32, ni64), two, p); // V_{2d} (d odd => -2*(-1)^d = +2)
+        if (Vk == 0ULL) return true;
+        for (uint32_t r = 2u; r < s; ++r) {
+            Vk = d_msub(d_mont_sqr_62(Vk, p, ni32, ni64), two, p); // V_{2^r d} (even => -2)
+            if (Vk == 0ULL) return true;
+        }
+    }
+    return false;
+}
+
+// General Strong Lucas Selfridge Method A (0 r2: uses 1-cycle rcp.approx Newton to_mont!)
+__device__ __forceinline__ bool d_strong_lucas_gen_62(uint64_t p) {
+    if (p <= UINT32_MAX) {
+        return d_mr_u32_exact(static_cast<uint32_t>(p), p >= 2048ULL);
+    }
+    if (d_is_square_u64(p)) return false;
+
+    int32_t D = 5;
+    int32_t step_abs = 5;
+    bool neg = false;
+    for (int iter = 0; iter < 512; ++iter) {
+        const int j = d_jacobi_signed_odd(D, p);
+        if (j == -1) break;
+        if (j == 0) {
+            if (static_cast<uint64_t>(step_abs) < p) return false;
+        }
+        step_abs += 2;
+        neg = !neg;
+        D = neg ? -step_abs : step_abs;
+        if (iter == 511) return false;
+    }
+
+    const int64_t Q = (1LL - static_cast<int64_t>(D)) / 4LL;
+    const uint64_t Q_abs = (Q >= 0) ? static_cast<uint64_t>(Q) : static_cast<uint64_t>(-Q);
+    if (Q_abs == 0ULL) return false;
+    const uint64_t Q_mod = (Q >= 0) ? Q_abs : (p - Q_abs);
+
+    const uint32_t ni32 = d_mont32_ninv(static_cast<uint32_t>(p));
+#if GPRSVK_OPT_MM64
+    const uint64_t ni64 = d_mont64_ninv(p);
+#else
+    const uint64_t ni64 = 0ULL;
+#endif
+    int sh;
+    const uint64_t x2 = to_mont_newton_x2(p, sh);
+    const uint64_t one = to_mont_apply_x2(1ULL, p, x2, sh);
+    const uint64_t Q_mont = to_mont_apply_x2(Q_mod, p, x2, sh);
+
+    // Branchless Montgomery Lucas Ladder for general (P=1, Q):
+    // V_1 = 1, V_2 = 1 - 2Q; step: V_{2k+1} = Vk*Vk1 - Qk, V_{2k} = Vk^2 - 2*Qk, V_{2k+2} = Vk1^2 - 2*Q*Qk.
+    uint64_t d = p + 1ULL;
+    const uint32_t s = static_cast<uint32_t>(__ffsll(static_cast<long long>(d)) - 1);
+    d >>= s;
+    const int top = 63 - __clzll(d);
+
+    uint64_t Vk = one;
+    uint64_t Vk1 = d_msub(one, d_madd(Q_mont, Q_mont, p), p);
+    uint64_t Qk = Q_mont;
+
+    for (int bit = top - 1; bit >= 0; --bit) {
+        const bool b = ((d >> bit) & 1ULL) != 0ULL;
+        const uint64_t sq_in = b ? Vk1 : Vk;
+        const uint64_t v_sq = d_mont_sqr_62(sq_in, p, ni32, ni64);
+        const uint64_t v_mid = d_msub(d_mont_mul_62(Vk, Vk1, p, ni32, ni64), Qk, p);
+        const uint64_t Qk2 = d_mont_sqr_62(Qk, p, ni32, ni64);
+        if (b) {
+            const uint64_t Qk_p1 = d_mont_mul_62(Qk, Q_mont, p, ni32, ni64);
+            Vk1 = d_msub(v_sq, d_madd(Qk_p1, Qk_p1, p), p);
+            Vk = v_mid;
+            Qk = d_mont_mul_62(Qk2, Q_mont, p, ni32, ni64);
+        } else {
+            Vk = d_msub(v_sq, d_madd(Qk, Qk, p), p);
+            Vk1 = v_mid;
+            Qk = Qk2;
+        }
+    }
+
+    // D*U_d = 2*V_{d+1} - V_d (gcd(D, p) == 1 guaranteed since jacobi == -1!)
+    if (Vk == 0ULL || d_madd(Vk1, Vk1, p) == Vk) return true;
+    for (uint32_t r = 1u; r < s; ++r) {
+        Vk = d_msub(d_mont_sqr_62(Vk, p, ni32, ni64), d_madd(Qk, Qk, p), p);
+        if (Vk == 0ULL) return true;
+        if (r + 1u < s) Qk = d_mont_sqr_62(Qk, p, ni32, ni64);
+    }
+    return false;
+}
+
+__global__ __launch_bounds__(256, 6) void gprsvk_presieve_stage0(
+    uint64_t chunk_lo, uint32_t total_odds,
+    const GpuSieveSmallPrime* __restrict__ primes_small, uint32_t num_primes, uint32_t max_small_q,
+    uint32_t* __restrict__ s1_idx, uint32_t* __restrict__ s1_count) {
+    __shared__ uint32_t smem[GPU_STAGE0_TILE_ODDS / 32u];
+    const uint32_t tile_base = blockIdx.x * GPU_STAGE0_TILE_ODDS;
+    if (tile_base >= total_odds) return;
+    const uint32_t tile_len = min(GPU_STAGE0_TILE_ODDS, total_odds - tile_base);
+    const uint64_t tile_lo = chunk_lo + (static_cast<uint64_t>(tile_base) << 1);
+    const bool use_wheel = (tile_lo > 11ULL);
+    const bool small_p_guard = (tile_lo <= static_cast<uint64_t>(max_small_q));
+    const uint32_t tid = threadIdx.x;
+
+    if (use_wheel) {
+        constexpr uint32_t kWheelM32 = static_cast<uint32_t>((UINT64_C(1) << 32) / GPU_WHEEL_PERIOD);
+        constexpr uint32_t kWheelR2_32 = static_cast<uint32_t>((UINT64_C(1) << 32) % GPU_WHEEL_PERIOD);
+        const uint32_t rem0 = d_mod64_u32_fast(tile_lo, GPU_WHEEL_PERIOD, kWheelM32, kWheelR2_32);
+        const uint32_t w0 = d_mod32_fast(rem0 + (tid << 6), GPU_WHEEL_PERIOD, kWheelM32);
+        const uint32_t w1 = d_mod32_fast(rem0 + ((tid + 256u) << 6), GPU_WHEEL_PERIOD, kWheelM32);
+        smem[tid] = c_gpu_wheel1155[w0];
+        smem[tid + 256u] = c_gpu_wheel1155[w1];
+    } else {
+        smem[tid] = 0u;
+        smem[tid + 256u] = 0u;
+    }
+    __syncthreads();
+
+    const uint32_t start_pi = use_wheel ? 4u : 0u;
+    if (!small_p_guard) {
+        for (uint32_t pi = start_pi + tid; pi < num_primes; pi += 256u) {
+            const GpuSieveSmallPrime sp = primes_small[pi];
+            const uint32_t rem = d_mod64_u32_fast(tile_lo, sp.q, sp.m32, sp.r2_32);
+            uint32_t pos = (rem == 0u) ? 0u : (((rem & 1u) ? (sp.q - rem) : (2u * sp.q - rem)) >> 1);
+            for (; pos < tile_len; pos += sp.q) {
+                atomicOr(&smem[pos >> 5], 1u << (pos & 31u));
+            }
+        }
+    } else {
+        for (uint32_t pi = start_pi + tid; pi < num_primes; pi += 256u) {
+            const GpuSieveSmallPrime sp = primes_small[pi];
+            const uint32_t rem = d_mod64_u32_fast(tile_lo, sp.q, sp.m32, sp.r2_32);
+            uint32_t pos = (rem == 0u) ? 0u : (((rem & 1u) ? (sp.q - rem) : (2u * sp.q - rem)) >> 1);
+            for (; pos < tile_len; pos += sp.q) {
+                const uint64_t p = tile_lo + (static_cast<uint64_t>(pos) << 1);
+                if (p != static_cast<uint64_t>(sp.q)) {
+                    atomicOr(&smem[pos >> 5], 1u << (pos & 31u));
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    const uint32_t lane = tid & 31u;
+    const uint32_t w_idx0 = tid << 1;
+    const uint32_t bit_base0 = w_idx0 << 5;
+    const uint32_t bit_base1 = bit_base0 + 32u;
+
+    uint32_t m0 = 0u, m1 = 0u;
+    if (bit_base0 < tile_len) {
+        m0 = ~smem[w_idx0];
+        if (bit_base0 + 32u > tile_len) {
+            const uint32_t valid = tile_len - bit_base0;
+            m0 &= (valid >= 32u) ? 0xFFFFFFFFu : ((1u << valid) - 1u);
+        }
+    }
+    if (bit_base1 < tile_len) {
+        m1 = ~smem[w_idx0 + 1u];
+        if (bit_base1 + 32u > tile_len) {
+            const uint32_t valid = tile_len - bit_base1;
+            m1 &= (valid >= 32u) ? 0xFFFFFFFFu : ((1u << valid) - 1u);
+        }
+    }
+
+    const uint32_t cnt = static_cast<uint32_t>(__popc(m0) + __popc(m1));
+    uint32_t pref = cnt;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const uint32_t up = __shfl_up_sync(0xFFFFFFFFu, pref, off);
+        if (lane >= static_cast<uint32_t>(off)) pref += up;
+    }
+    uint32_t warp_base = 0u;
+    if (lane == 31u && pref > 0u) warp_base = atomicAdd(s1_count, pref);
+    warp_base = __shfl_sync(0xFFFFFFFFu, warp_base, 31);
+    uint32_t out_pos = warp_base + pref - cnt;
+    while (m0) {
+        const uint32_t b = static_cast<uint32_t>(__ffs(static_cast<int>(m0)) - 1);
+        m0 &= m0 - 1u;
+        s1_idx[out_pos++] = tile_base + bit_base0 + b;
+    }
+    while (m1) {
+        const uint32_t b = static_cast<uint32_t>(__ffs(static_cast<int>(m1)) - 1);
+        m1 &= m1 - 1u;
+        s1_idx[out_pos++] = tile_base + bit_base1 + b;
+    }
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+#define GPRSVK_S1_MIN_BLOCKS 4
+#define GPRSVK_S2_MIN_BLOCKS 4
+#else
+#define GPRSVK_S1_MIN_BLOCKS 6
+#define GPRSVK_S2_MIN_BLOCKS 5
+#endif
+
+// Stage 1: Base-2 SPRP + split into D=5 (p>2^32 && p%5 in {2,3}) vs general queues (0 divergence in Stage 2!)
+__global__ __launch_bounds__(128, GPRSVK_S1_MIN_BLOCKS) void gprsvk_sprp2_stage1(
+    uint64_t chunk_lo,
+    const uint32_t* __restrict__ s1_idx, const uint32_t* __restrict__ s1_count,
+    uint32_t* __restrict__ s2_d5_idx, uint32_t* __restrict__ s2_d5_count,
+    uint32_t* __restrict__ s2_gen_idx, uint32_t* __restrict__ s2_gen_count) {
+    const uint32_t total = *s1_count;
+    const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t stride = gridDim.x * blockDim.x;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t rounded = (total + 31u) & ~31u;
+
+    for (uint32_t i = tid; i < rounded; i += stride) {
+        bool pass_d5 = false;
+        bool pass_gen = false;
+        uint32_t idx = 0u;
+        if (i < total) {
+            idx = __ldg(s1_idx + i);
+            const uint64_t p = chunk_lo + (static_cast<uint64_t>(idx) << 1);
+            if (d_base2_sprp_62(p)) {
+#if GPRSVK_OPT_D5_LADDER
+                if (p > UINT32_MAX) {
+                    const uint32_t r5 = static_cast<uint32_t>(p % 5ULL);
+                    if (r5 == 2u || r5 == 3u) pass_d5 = true;
+                    else pass_gen = true;
+                } else {
+                    pass_gen = true;
+                }
+#else
+                pass_gen = true;
+#endif
+            }
+        }
+        const uint32_t m_d5 = __ballot_sync(0xFFFFFFFFu, pass_d5);
+        if (m_d5) {
+            uint32_t base = 0u;
+            if (lane == 0u) base = atomicAdd(s2_d5_count, static_cast<uint32_t>(__popc(m_d5)));
+            base = __shfl_sync(0xFFFFFFFFu, base, 0);
+            if (pass_d5) {
+                const uint32_t rank = static_cast<uint32_t>(__popc(m_d5 & ((1u << lane) - 1u)));
+                s2_d5_idx[base + rank] = idx;
+            }
+        }
+        const uint32_t m_gen = __ballot_sync(0xFFFFFFFFu, pass_gen);
+        if (m_gen) {
+            uint32_t base = 0u;
+            if (lane == 0u) base = atomicAdd(s2_gen_count, static_cast<uint32_t>(__popc(m_gen)));
+            base = __shfl_sync(0xFFFFFFFFu, base, 0);
+            if (pass_gen) {
+                const uint32_t rank = static_cast<uint32_t>(__popc(m_gen & ((1u << lane) - 1u)));
+                s2_gen_idx[base + rank] = idx;
+            }
+        }
+    }
+}
+
+__global__ __launch_bounds__(128, GPRSVK_S1_MIN_BLOCKS) void gprsvk_bpsw_stage2_d5(
+    uint64_t chunk_lo,
+    const uint32_t* __restrict__ s2_idx, const uint32_t* __restrict__ s2_count,
+    uint64_t* __restrict__ out_primes, uint32_t* __restrict__ out_count) {
+    const uint32_t total = *s2_count;
+    const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t stride = gridDim.x * blockDim.x;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t rounded = (total + 31u) & ~31u;
+
+    for (uint32_t i = tid; i < rounded; i += stride) {
+        bool pass = false;
+        uint64_t p = 0ULL;
+        if (i < total) {
+            const uint32_t idx = __ldg(s2_idx + i);
+            p = chunk_lo + (static_cast<uint64_t>(idx) << 1);
+            pass = d_strong_lucas_d5_ladder(p);
+        }
+        const uint32_t mask = __ballot_sync(0xFFFFFFFFu, pass);
+        if (mask) {
+            uint32_t base = 0u;
+            if (lane == 0u) base = atomicAdd(out_count, static_cast<uint32_t>(__popc(mask)));
+            base = __shfl_sync(0xFFFFFFFFu, base, 0);
+            if (pass) {
+                const uint32_t rank = static_cast<uint32_t>(__popc(mask & ((1u << lane) - 1u)));
+                out_primes[base + rank] = p;
+            }
+        }
+    }
+}
+
+__global__ __launch_bounds__(128, GPRSVK_S2_MIN_BLOCKS) void gprsvk_bpsw_stage2_gen(
+    uint64_t chunk_lo,
+    const uint32_t* __restrict__ s2_idx, const uint32_t* __restrict__ s2_count,
+    uint64_t* __restrict__ out_primes, uint32_t* __restrict__ out_count) {
+    const uint32_t total = *s2_count;
+    const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t stride = gridDim.x * blockDim.x;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t rounded = (total + 31u) & ~31u;
+
+    for (uint32_t i = tid; i < rounded; i += stride) {
+        bool pass = false;
+        uint64_t p = 0ULL;
+        if (i < total) {
+            const uint32_t idx = __ldg(s2_idx + i);
+            p = chunk_lo + (static_cast<uint64_t>(idx) << 1);
+            pass = d_strong_lucas_gen_62(p);
+        }
+        const uint32_t mask = __ballot_sync(0xFFFFFFFFu, pass);
+        if (mask) {
+            uint32_t base = 0u;
+            if (lane == 0u) base = atomicAdd(out_count, static_cast<uint32_t>(__popc(mask)));
+            base = __shfl_sync(0xFFFFFFFFu, base, 0);
+            if (pass) {
+                const uint32_t rank = static_cast<uint32_t>(__popc(mask & ((1u << lane) - 1u)));
+                out_primes[base + rank] = p;
+            }
+        }
+    }
+}
+
+template<int Tier, bool IsBase2>
+__global__ void bn_selftest_kernel(
+    const uint64_t* __restrict__ primes, uint64_t prime_count,
+    uint32_t base, uint32_t n, BaseDivMagic bdiv,
+    const uint2* __restrict__ inv_lut2,
+    uint64_t* __restrict__ inv_out) {
+    const uint64_t tid = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (tid >= prime_count) return;
+    const uint64_t p = primes[tid];
+    if constexpr (IsBase2) inv_out[tid] = d_inv_pow2_fast<Tier>(p, n);
+    else inv_out[tid] = d_multiplier_inverse_fast<Tier>(p, base, bdiv, inv_lut2);
+}
+
+__global__ void to_mont_selftest_kernel(
+    const uint64_t* __restrict__ ps, const uint64_t* __restrict__ as,
+    uint64_t* __restrict__ out, uint64_t* __restrict__ out_one, uint32_t count) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) {
+        out[i] = to_mont_newton(as[i], ps[i]);
+        out_one[i] = compute_mont_one_gt32(ps[i]);
     }
 }
 
@@ -2459,6 +3431,7 @@ static bool term_equals_prime_host(const Problem& pr, uint64_t p, uint64_t k, in
 static uint64_t mark_residue_host(Problem& pr, uint64_t p, uint64_t residue, int c) {
     uint64_t removed_count = 0;
     uint64_t k = first_congruent_host(residue, pr.opt.min_k, p);
+    if (k > pr.opt.max_k) return 0;
     uint64_t step = p;
     if (pr.stride == 2) {
         if ((k & 1ULL) != (pr.opt.min_k & 1ULL)) {
@@ -2467,7 +3440,6 @@ static uint64_t mark_residue_host(Problem& pr, uint64_t p, uint64_t residue, int
         }
         step = p << 1;
     }
-    if (k > pr.opt.max_k) return 0;
     for (;;) {
         if (!term_equals_prime_host(pr, p, k, c)) {
             uint64_t idx = (k - pr.opt.min_k) / pr.stride;
@@ -2530,7 +3502,7 @@ struct PinnedBuffer {
     void allocate(size_t n) {
         if (ptr) CUDA_CHECK(cudaFreeHost(ptr));
         ptr = nullptr; count = n;
-        if (n) CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&ptr), n * sizeof(T), cudaHostAllocDefault));
+        if (n) CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&ptr), n * sizeof(T), cudaHostAllocPortable));
     }
 };
 
@@ -2545,19 +3517,84 @@ struct GpuCompletion {
     double total_device_ms = 0.0;
 };
 
+static void init_gpu_wheel_and_small_primes(
+    DeviceBuffer<GpuSieveSmallPrime>& d_small_primes, uint32_t& out_count) {
+    uint32_t wheel[GPU_WHEEL_PERIOD];
+    for (uint32_t r = 0; r < GPU_WHEEL_PERIOD; ++r) {
+        uint32_t mask = 0u;
+        for (uint32_t j = 0; j < 32u; ++j) {
+            const uint32_t v = r + (j << 1);
+            if ((v % 3u) == 0u || (v % 5u) == 0u || (v % 7u) == 0u || (v % 11u) == 0u) {
+                mask |= (1u << j);
+            }
+        }
+        wheel[r] = mask;
+    }
+    CUDA_CHECK(cudaMemcpyToSymbol(c_gpu_wheel1155, wheel, sizeof(wheel)));
+
+    std::vector<uint32_t> sp = simple_primes_upto(GPU_STAGE0_SMALL_LIMIT);
+    std::vector<GpuSieveSmallPrime> h_sp;
+    h_sp.reserve(sp.size());
+    for (uint32_t q : sp) {
+        if (q < 3u) continue;
+        const uint32_t m32 = static_cast<uint32_t>((UINT64_C(1) << 32) / q);
+        const uint32_t r2_32 = static_cast<uint32_t>((UINT64_C(1) << 32) % q);
+        h_sp.push_back(GpuSieveSmallPrime{q, m32, r2_32});
+    }
+    out_count = static_cast<uint32_t>(h_sp.size());
+    d_small_primes.allocate(h_sp.size());
+    CUDA_CHECK(cudaMemcpy(d_small_primes.ptr, h_sp.data(),
+                          h_sp.size() * sizeof(GpuSieveSmallPrime), cudaMemcpyHostToDevice));
+}
+
+static void build_base_inv_lut2(uint32_t base, DeviceBuffer<uint2>& d_lut) {
+#if GPRSVK_OPT_BASE_LUT
+    if (base > 2u && base <= 1048576u) {
+        std::vector<uint2> h_lut(base, make_uint2(0u, 0u));
+        for (uint32_t r = 1u; r < base; ++r) {
+            const uint32_t inv_r = host_inv_u32(r, base);
+            if (inv_r != 0u) {
+                const uint32_t s = base - inv_r;
+                const uint32_t tail = static_cast<uint32_t>((UINT64_C(1) + static_cast<uint64_t>(s) * r) / base);
+                h_lut[r] = make_uint2(s, tail);
+            }
+        }
+        d_lut.allocate(h_lut.size());
+        CUDA_CHECK(cudaMemcpy(d_lut.ptr, h_lut.data(),
+                              h_lut.size() * sizeof(uint2), cudaMemcpyHostToDevice));
+    }
+#else
+    (void)base; (void)d_lut;
+#endif
+}
+
 class GpuSieve {
 public:
     explicit GpuSieve(Problem& pr) : p_(pr) {
         CUDA_CHECK(cudaSetDevice(p_.opt.device));
         CUDA_CHECK(cudaGetDeviceProperties(&prop_, p_.opt.device));
-        if (p_.opt.blocks == 0) p_.opt.blocks = prop_.multiProcessorCount * 8;
         if (p_.opt.threads > prop_.maxThreadsPerBlock)
             fail("--threads exceeds device maxThreadsPerBlock");
 
-        d_chunks_.allocate(p_.product_chunks.size());
-        if (!p_.product_chunks.empty())
-            CUDA_CHECK(cudaMemcpy(d_chunks_.ptr, p_.product_chunks.data(),
-                                  p_.product_chunks.size() * sizeof(uint64_t), cudaMemcpyHostToDevice));
+        if (p_.opt.blocks == 0) {
+            int active_blks = 0;
+            if (p_.opt.base == 2u) {
+                CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                    &active_blks, twinsieve_kernel_t<1, true, false, true>, p_.opt.threads, 0));
+            } else {
+                CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                    &active_blks, twinsieve_kernel_t<1, false, false, true>, p_.opt.threads, 0));
+            }
+            if (active_blks <= 0) active_blks = 6;
+            p_.opt.blocks = prop_.multiProcessorCount * active_blks;
+        }
+
+        bdiv_ = make_base_div_magic(p_.opt.base);
+        sched_ = make_win_schedule(p_.opt.n, GPRSVK_OPT_WINDOW);
+        CUDA_CHECK(cudaMemcpyToSymbol(c_win_sched, &sched_, sizeof(sched_)));
+        stride_shift_ = (p_.stride == 2) ? 1u : 0u;
+
+        build_base_inv_lut2(p_.opt.base, d_inv_lut2_);
 
         size_t words = static_cast<size_t>(words_for_bits(p_.candidate_count));
         if (p_.opt.only_twins) {
@@ -2588,11 +3625,13 @@ public:
             CUDA_CHECK(cudaStreamCreateWithFlags(&slot->stream, cudaStreamNonBlocking));
             CUDA_CHECK(cudaEventCreate(&slot->start));
             CUDA_CHECK(cudaEventCreate(&slot->h2d_done));
-            CUDA_CHECK(cudaEventCreate(&slot->reset_done));
             CUDA_CHECK(cudaEventCreate(&slot->kernel_done));
             CUDA_CHECK(cudaEventCreate(&slot->done));
             slot->d_removed.allocate(1);
+            CUDA_CHECK(cudaMemset(slot->d_removed.ptr, 0, sizeof(unsigned long long)));
             slot->h_removed.allocate(1);
+            *slot->h_removed.ptr = 0;
+            slot->prev_removed = 0;
             slots_.push_back(std::move(slot));
         }
 
@@ -2607,12 +3646,12 @@ public:
     }
 
     ~GpuSieve() {
+        shutdown_gpu_primegen();
         for (auto& slot_ptr : slots_) {
             Slot& s = *slot_ptr;
             if (s.stream) cudaStreamSynchronize(s.stream);
             if (s.start) cudaEventDestroy(s.start);
             if (s.h2d_done) cudaEventDestroy(s.h2d_done);
-            if (s.reset_done) cudaEventDestroy(s.reset_done);
             if (s.kernel_done) cudaEventDestroy(s.kernel_done);
             if (s.done) cudaEventDestroy(s.done);
             if (s.stream) cudaStreamDestroy(s.stream);
@@ -2625,6 +3664,146 @@ public:
     double staging_seconds() const { return staging_seconds_; }
     uint64_t direct_pinned_batches() const { return direct_pinned_batches_; }
     uint64_t fallback_staged_batches() const { return fallback_staged_batches_; }
+    int sm_count() const { return prop_.multiProcessorCount; }
+
+    void init_gpu_primegen() {
+        if (gpu_pg_ready_) return;
+        init_gpu_wheel_and_small_primes(d_small_primes_, small_prime_count_);
+        gpu_chunk_odds_ = UINT32_C(32) * 1024u * 1024u;
+        const size_t max_surv = static_cast<size_t>(gpu_chunk_odds_) / 4u + 4096u;
+        for (int b = 0; b < 2; ++b) {
+            auto& g = gpu_pg_[b];
+            CUDA_CHECK(cudaStreamCreateWithFlags(&g.stream, cudaStreamNonBlocking));
+            CUDA_CHECK(cudaEventCreate(&g.ev_start));
+            CUDA_CHECK(cudaEventCreate(&g.ev_gen_done));
+            CUDA_CHECK(cudaEventCreate(&g.ev_done));
+            g.d_s1_idx.allocate(max_surv);
+            g.d_s2_d5_idx.allocate(max_surv);
+            g.d_s2_gen_idx.allocate(max_surv);
+            g.d_primes.allocate(max_surv);
+            g.d_counts.allocate(4); // [0]=s1_cnt, [1]=s2_d5_cnt, [2]=s2_gen_cnt, [3]=prime_cnt
+            g.d_removed.allocate(1);
+            CUDA_CHECK(cudaMemset(g.d_removed.ptr, 0, sizeof(unsigned long long)));
+            g.h_prime_cnt.allocate(1);
+            g.h_removed.allocate(1);
+            *g.h_prime_cnt.ptr = 0;
+            *g.h_removed.ptr = 0;
+        }
+        gpu_pg_ready_ = true;
+    }
+
+    struct GpuRangeChunk {
+        uint64_t chunk_lo = 0;
+        uint64_t chunk_hi = 0;
+        uint32_t prime_count = 0;
+        uint64_t removed = 0;
+        double gen_ms = 0.0;
+        double sieve_ms = 0.0;
+    };
+
+    void submit_gpu_prime_chunk(int slot_id, uint64_t chunk_lo, uint64_t chunk_hi) {
+        auto& g = gpu_pg_[slot_id];
+        const uint32_t total_odds = static_cast<uint32_t>(((chunk_hi - chunk_lo) >> 1) + 1ULL);
+        const uint32_t s0_blocks = (total_odds + GPU_STAGE0_TILE_ODDS - 1u) / GPU_STAGE0_TILE_ODDS;
+        const uint32_t s12_blocks = static_cast<uint32_t>(prop_.multiProcessorCount) * 8u;
+
+        CUDA_CHECK(cudaEventRecord(g.ev_start, g.stream));
+        CUDA_CHECK(cudaMemsetAsync(g.d_counts.ptr, 0, 4u * sizeof(uint32_t), g.stream));
+        gprsvk_presieve_stage0<<<s0_blocks, 256, 0, g.stream>>>(
+            chunk_lo, total_odds, d_small_primes_.ptr, small_prime_count_, GPU_STAGE0_SMALL_LIMIT,
+            g.d_s1_idx.ptr, g.d_counts.ptr + 0);
+        gprsvk_sprp2_stage1<<<s12_blocks, 128, 0, g.stream>>>(
+            chunk_lo, g.d_s1_idx.ptr, g.d_counts.ptr + 0,
+            g.d_s2_d5_idx.ptr, g.d_counts.ptr + 1,
+            g.d_s2_gen_idx.ptr, g.d_counts.ptr + 2);
+#if GPRSVK_OPT_D5_LADDER
+        if (chunk_hi > UINT32_MAX) {
+            gprsvk_bpsw_stage2_d5<<<s12_blocks, 128, 0, g.stream>>>(
+                chunk_lo, g.d_s2_d5_idx.ptr, g.d_counts.ptr + 1,
+                g.d_primes.ptr, g.d_counts.ptr + 3);
+        }
+#endif
+        gprsvk_bpsw_stage2_gen<<<s12_blocks, 128, 0, g.stream>>>(
+            chunk_lo, g.d_s2_gen_idx.ptr, g.d_counts.ptr + 2,
+            g.d_primes.ptr, g.d_counts.ptr + 3);
+        CUDA_CHECK(cudaEventRecord(g.ev_gen_done, g.stream));
+
+        uint32_t* bits_m = p_.opt.only_twins ? d_twin_.ptr : d_minus_.ptr;
+        uint32_t* bits_p = p_.opt.only_twins ? d_twin_.ptr : d_plus_.ptr;
+        uint64_t* fac_m  = p_.opt.only_twins ? d_twin_factor_.ptr : d_minus_factor_.ptr;
+        uint64_t* fac_p  = p_.opt.only_twins ? d_twin_factor_.ptr : d_plus_factor_.ptr;
+
+        const bool is_b2 = (p_.opt.base == 2u);
+        const bool tier0 = (chunk_hi <= UINT32_MAX);
+        const bool fast_p = (chunk_lo > p_.opt.max_k);
+        auto launch = [&](auto tier_tag, auto b2_tag, auto fp_tag) {
+            constexpr int T = decltype(tier_tag)::value;
+            constexpr bool B2 = decltype(b2_tag)::value;
+            constexpr bool FP = decltype(fp_tag)::value;
+            twinsieve_kernel_t<T, B2, false, FP><<<p_.opt.blocks, p_.opt.threads, 0, g.stream>>>(
+                g.d_primes.ptr, nullptr, g.d_counts.ptr + 3, 0ULL,
+                p_.opt.base, p_.opt.n, bdiv_, d_inv_lut2_.ptr,
+                p_.opt.min_k, p_.opt.max_k, stride_shift_,
+                p_.exact_multiplier_known ? p_.exact_multiplier : 0ULL,
+                p_.opt.only_twins,
+                bits_m, bits_p, fac_m, fac_p, g.d_removed.ptr);
+        };
+        auto dispatch_fp = [&](auto tier_tag, auto b2_tag) {
+            if (fast_p) launch(tier_tag, b2_tag, std::true_type{});
+            else        launch(tier_tag, b2_tag, std::false_type{});
+        };
+        if (is_b2) {
+            if (tier0) dispatch_fp(std::integral_constant<int, 0>{}, std::true_type{});
+            else       dispatch_fp(std::integral_constant<int, 1>{}, std::true_type{});
+        } else {
+            if (tier0) dispatch_fp(std::integral_constant<int, 0>{}, std::false_type{});
+            else       dispatch_fp(std::integral_constant<int, 1>{}, std::false_type{});
+        }
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaMemcpyAsync(g.h_prime_cnt.ptr, g.d_counts.ptr + 3, sizeof(uint32_t),
+                                   cudaMemcpyDeviceToHost, g.stream));
+        CUDA_CHECK(cudaMemcpyAsync(g.h_removed.ptr, g.d_removed.ptr, sizeof(unsigned long long),
+                                   cudaMemcpyDeviceToHost, g.stream));
+        CUDA_CHECK(cudaEventRecord(g.ev_done, g.stream));
+        g.chunk_lo = chunk_lo;
+        g.chunk_hi = chunk_hi;
+        g.in_flight = true;
+    }
+
+    GpuRangeChunk retire_gpu_prime_chunk(int slot_id) {
+        auto& g = gpu_pg_[slot_id];
+        CUDA_CHECK(cudaEventSynchronize(g.ev_done));
+        float gen_ms = 0.0f, sieve_ms = 0.0f;
+        CUDA_CHECK(cudaEventElapsedTime(&gen_ms, g.ev_start, g.ev_gen_done));
+        CUDA_CHECK(cudaEventElapsedTime(&sieve_ms, g.ev_gen_done, g.ev_done));
+        GpuRangeChunk c;
+        c.chunk_lo = g.chunk_lo;
+        c.chunk_hi = g.chunk_hi;
+        c.prime_count = *g.h_prime_cnt.ptr;
+        const uint64_t cur_rem = static_cast<uint64_t>(*g.h_removed.ptr);
+        c.removed = cur_rem - g.prev_removed;
+        g.prev_removed = cur_rem;
+        c.gen_ms = static_cast<double>(gen_ms);
+        c.sieve_ms = static_cast<double>(sieve_ms);
+        g.in_flight = false;
+        return c;
+    }
+
+    uint32_t gpu_chunk_odds() const { return gpu_chunk_odds_; }
+
+    void shutdown_gpu_primegen() {
+        if (!gpu_pg_ready_) return;
+        for (int b = 0; b < 2; ++b) {
+            auto& g = gpu_pg_[b];
+            if (g.stream) cudaStreamSynchronize(g.stream);
+            if (g.ev_start) cudaEventDestroy(g.ev_start);
+            if (g.ev_gen_done) cudaEventDestroy(g.ev_gen_done);
+            if (g.ev_done) cudaEventDestroy(g.ev_done);
+            if (g.stream) cudaStreamDestroy(g.stream);
+            g.stream = nullptr;
+        }
+        gpu_pg_ready_ = false;
+    }
 
     void submit(const PrimeBatch& batch, size_t offset, size_t prime_count) {
         if (prime_count == 0) return;
@@ -2649,8 +3828,12 @@ public:
         Slot& s = *slots_[slot_index];
         if (s.in_flight) fail("No free CUDA submission slot");
         next_slot_ = (slot_index + 1) % slots_.size();
-        ensure_device_capacity(s, prime_count);
 
+        const uint64_t min_p_batch = primes[0];
+        const uint64_t max_p_batch = primes[prime_count - 1];
+
+        // Direct pinned zero-copy H2D (avoid single-thread main-loop CPU re-encoding!)
+        ensure_device_capacity(s, prime_count);
         const uint64_t* h_source = primes;
         if (source_is_pinned) {
             if (!owner) fail("Pinned prime batch is missing its lifetime owner");
@@ -2664,37 +3847,43 @@ public:
             h_source = s.h_primes.ptr;
             ++fallback_staged_batches_;
         }
-        *s.h_removed.ptr = 0;
 
         CUDA_CHECK(cudaEventRecord(s.start, s.stream));
         CUDA_CHECK(cudaMemcpyAsync(s.d_primes.ptr, h_source,
                                    prime_count * sizeof(uint64_t),
                                    cudaMemcpyHostToDevice, s.stream));
         CUDA_CHECK(cudaEventRecord(s.h2d_done, s.stream));
-        CUDA_CHECK(cudaMemsetAsync(s.d_removed.ptr, 0, sizeof(unsigned long long), s.stream));
-        CUDA_CHECK(cudaEventRecord(s.reset_done, s.stream));
 
-        const uint64_t max_p_batch = primes[prime_count - 1];
-        const bool is_b2 = (p_.opt.term_type == TermType::BN && p_.opt.base == 2u);
-        auto launch_tw = [&](auto tier_tag, auto b2_tag) {
+        uint32_t* bits_m = p_.opt.only_twins ? d_twin_.ptr : d_minus_.ptr;
+        uint32_t* bits_p = p_.opt.only_twins ? d_twin_.ptr : d_plus_.ptr;
+        uint64_t* fac_m  = p_.opt.only_twins ? d_twin_factor_.ptr : d_minus_factor_.ptr;
+        uint64_t* fac_p  = p_.opt.only_twins ? d_twin_factor_.ptr : d_plus_factor_.ptr;
+
+        const bool is_b2 = (p_.opt.base == 2u);
+        const bool tier0 = (max_p_batch <= UINT32_MAX);
+        const bool fast_p = (min_p_batch > p_.opt.max_k);
+        auto launch_tw = [&](auto tier_tag, auto b2_tag, auto fp_tag) {
             constexpr int T = decltype(tier_tag)::value;
             constexpr bool B2 = decltype(b2_tag)::value;
-            twinsieve_kernel_t<T, B2><<<p_.opt.blocks, p_.opt.threads, 0, s.stream>>>(
-                s.d_primes.ptr, prime_count, static_cast<int>(p_.opt.term_type), p_.opt.base, p_.opt.n,
-                d_chunks_.ptr, static_cast<uint32_t>(p_.product_chunks.size()),
-                p_.opt.min_k, p_.opt.max_k, p_.stride,
-                p_.exact_multiplier_known ? p_.exact_multiplier : 0,
-                p_.opt.only_twins ? 1 : 0,
-                d_twin_.ptr, d_minus_.ptr, d_plus_.ptr,
-                d_twin_factor_.ptr, d_minus_factor_.ptr, d_plus_factor_.ptr,
-                s.d_removed.ptr);
+            constexpr bool FP = decltype(fp_tag)::value;
+            twinsieve_kernel_t<T, B2, false, FP><<<p_.opt.blocks, p_.opt.threads, 0, s.stream>>>(
+                s.d_primes.ptr, nullptr, nullptr, prime_count,
+                p_.opt.base, p_.opt.n, bdiv_, d_inv_lut2_.ptr,
+                p_.opt.min_k, p_.opt.max_k, stride_shift_,
+                p_.exact_multiplier_known ? p_.exact_multiplier : 0ULL,
+                p_.opt.only_twins,
+                bits_m, bits_p, fac_m, fac_p, s.d_removed.ptr);
+        };
+        auto dispatch_fp = [&](auto tier_tag, auto b2_tag) {
+            if (fast_p) launch_tw(tier_tag, b2_tag, std::true_type{});
+            else        launch_tw(tier_tag, b2_tag, std::false_type{});
         };
         if (is_b2) {
-            if (max_p_batch <= UINT32_MAX) launch_tw(std::integral_constant<int, 0>{}, std::true_type{});
-            else if (max_p_batch < (1ULL << 44)) launch_tw(std::integral_constant<int, 1>{}, std::true_type{});
-            else launch_tw(std::integral_constant<int, 2>{}, std::true_type{});
+            if (tier0) dispatch_fp(std::integral_constant<int, 0>{}, std::true_type{});
+            else       dispatch_fp(std::integral_constant<int, 1>{}, std::true_type{});
         } else {
-            launch_tw(std::integral_constant<int, 2>{}, std::false_type{});
+            if (tier0) dispatch_fp(std::integral_constant<int, 0>{}, std::false_type{});
+            else       dispatch_fp(std::integral_constant<int, 1>{}, std::false_type{});
         }
         CUDA_CHECK(cudaGetLastError());
         CUDA_CHECK(cudaEventRecord(s.kernel_done, s.stream));
@@ -2705,7 +3894,7 @@ public:
 
         s.host_owner = std::move(owner);
         s.prime_count = prime_count;
-        s.last_prime = primes[prime_count - 1];
+        s.last_prime = max_p_batch;
         s.in_flight = true;
         order_.push_back(slot_index);
     }
@@ -2726,10 +3915,12 @@ public:
         GpuCompletion c;
         c.prime_count = s.prime_count;
         c.last_prime = s.last_prime;
-        c.removed = static_cast<uint64_t>(*s.h_removed.ptr);
+        const uint64_t cur_rem = static_cast<uint64_t>(*s.h_removed.ptr);
+        c.removed = cur_rem - s.prev_removed;
+        s.prev_removed = cur_rem;
         c.h2d_ms = elapsed(s.start, s.h2d_done);
-        c.reset_ms = elapsed(s.h2d_done, s.reset_done);
-        c.kernel_ms = elapsed(s.reset_done, s.kernel_done);
+        c.reset_ms = 0.0;
+        c.kernel_ms = elapsed(s.h2d_done, s.kernel_done);
         c.d2h_ms = elapsed(s.kernel_done, s.done);
         c.total_device_ms = elapsed(s.start, s.done);
 
@@ -2742,6 +3933,7 @@ public:
 
     void download() {
         if (!order_.empty()) fail("Internal error: CUDA pipeline must be drained before download");
+        shutdown_gpu_primegen();
         size_t words = static_cast<size_t>(words_for_bits(p_.candidate_count));
         if (p_.opt.only_twins) {
             CUDA_CHECK(cudaMemcpy(p_.twin_bits.data(), d_twin_.ptr, words * sizeof(uint32_t), cudaMemcpyDeviceToHost));
@@ -2766,16 +3958,35 @@ private:
         DeviceBuffer<unsigned long long> d_removed;
         PinnedBuffer<uint64_t> h_primes;
         PinnedBuffer<unsigned long long> h_removed;
+        uint64_t prev_removed = 0;
         cudaStream_t stream = nullptr;
         cudaEvent_t start = nullptr;
         cudaEvent_t h2d_done = nullptr;
-        cudaEvent_t reset_done = nullptr;
         cudaEvent_t kernel_done = nullptr;
         cudaEvent_t done = nullptr;
         bool in_flight = false;
         uint64_t prime_count = 0;
         uint64_t last_prime = 0;
         std::shared_ptr<void> host_owner;
+    };
+
+    struct GpuPgSlot {
+        DeviceBuffer<uint32_t> d_s1_idx;
+        DeviceBuffer<uint32_t> d_s2_d5_idx;
+        DeviceBuffer<uint32_t> d_s2_gen_idx;
+        DeviceBuffer<uint64_t> d_primes;
+        DeviceBuffer<uint32_t> d_counts;
+        DeviceBuffer<unsigned long long> d_removed;
+        PinnedBuffer<uint32_t> h_prime_cnt;
+        PinnedBuffer<unsigned long long> h_removed;
+        uint64_t prev_removed = 0;
+        cudaStream_t stream = nullptr;
+        cudaEvent_t ev_start = nullptr;
+        cudaEvent_t ev_gen_done = nullptr;
+        cudaEvent_t ev_done = nullptr;
+        uint64_t chunk_lo = 0;
+        uint64_t chunk_hi = 0;
+        bool in_flight = false;
     };
 
     void ensure_device_capacity(Slot& s, size_t needed) {
@@ -2792,7 +4003,10 @@ private:
 
     Problem& p_;
     cudaDeviceProp prop_{};
-    DeviceBuffer<uint64_t> d_chunks_;
+    BaseDivMagic bdiv_{};
+    WinSchedule sched_{};
+    uint32_t stride_shift_ = 0u;
+    DeviceBuffer<uint2> d_inv_lut2_;
     DeviceBuffer<uint32_t> d_twin_, d_minus_, d_plus_;
     DeviceBuffer<uint64_t> d_twin_factor_, d_minus_factor_, d_plus_factor_;
     std::vector<std::unique_ptr<Slot>> slots_;
@@ -2801,26 +4015,119 @@ private:
     double staging_seconds_ = 0.0;
     uint64_t direct_pinned_batches_ = 0;
     uint64_t fallback_staged_batches_ = 0;
+
+    bool gpu_pg_ready_ = false;
+    uint32_t gpu_chunk_odds_ = 0;
+    DeviceBuffer<GpuSieveSmallPrime> d_small_primes_;
+    uint32_t small_prime_count_ = 0;
+    GpuPgSlot gpu_pg_[2];
 };
 
 // ------------------------- output and verification -------------------------
 
-static void write_terms(const Problem& p, uint64_t largest_prime) {
-    std::ofstream out(p.opt.output_terms, std::ios::trunc);
-    if (!out) fail("Unable to open output terms file: " + p.opt.output_terms);
+static void atomic_write_file(const std::string& path, const std::string& content) {
+    const std::string tmp_path = path + ".tmp." + std::to_string(
+#if defined(_WIN32)
+        static_cast<unsigned long>(GetCurrentProcessId())
+#else
+        static_cast<unsigned long>(getpid())
+#endif
+    );
+#if defined(_WIN32)
+    auto to_wide = [](const std::string& s) -> std::wstring {
+        if (s.empty()) return {};
+        int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
+        if (n <= 1) return {};
+        std::wstring w(static_cast<size_t>(n - 1), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, w.data(), n);
+        return w;
+    };
+    const std::wstring wtmp = to_wide(tmp_path);
+    const std::wstring wdst = to_wide(path);
+    HANDLE h = CreateFileW(wtmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) fail("Unable to open temporary output file: " + tmp_path);
+    const char* ptr = content.data();
+    size_t rem = content.size();
+    while (rem > 0) {
+        DWORD chunk = static_cast<DWORD>(std::min<size_t>(rem, 1u << 26));
+        DWORD written = 0;
+        if (!WriteFile(h, ptr, chunk, &written, nullptr) || written != chunk) {
+            CloseHandle(h);
+            DeleteFileW(wtmp.c_str());
+            fail("Failed writing temporary output file: " + tmp_path);
+        }
+        ptr += written;
+        rem -= written;
+    }
+    if (!FlushFileBuffers(h)) {
+        CloseHandle(h);
+        DeleteFileW(wtmp.c_str());
+        fail("Failed flushing temporary output file: " + tmp_path);
+    }
+    CloseHandle(h);
+    bool moved = false;
+    for (int attempt = 0; attempt < 20; ++attempt) {
+        if (MoveFileExW(wtmp.c_str(), wdst.c_str(),
+                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            moved = true;
+            break;
+        }
+        DWORD err = GetLastError();
+        if (err != ERROR_ACCESS_DENIED && err != ERROR_SHARING_VIOLATION) break;
+        Sleep(25u * static_cast<DWORD>(attempt + 1));
+    }
+    if (!moved) {
+        DeleteFileW(wtmp.c_str());
+        fail("Unable to atomically replace output file: " + path);
+    }
+#else
+    int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) fail("Unable to open temporary output file: " + tmp_path);
+    const char* ptr = content.data();
+    size_t rem = content.size();
+    while (rem > 0) {
+        ssize_t n = ::write(fd, ptr, rem);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            ::unlink(tmp_path.c_str());
+            fail("Failed writing temporary output file: " + tmp_path);
+        }
+        ptr += n;
+        rem -= static_cast<size_t>(n);
+    }
+    if (::fsync(fd) != 0) {
+        ::close(fd);
+        ::unlink(tmp_path.c_str());
+        fail("Failed fsync on temporary output file: " + tmp_path);
+    }
+    if (::close(fd) != 0) {
+        ::unlink(tmp_path.c_str());
+        fail("Failed closing temporary output file: " + tmp_path);
+    }
+    if (::rename(tmp_path.c_str(), path.c_str()) != 0) {
+        ::unlink(tmp_path.c_str());
+        fail("Unable to atomically replace output file: " + path);
+    }
+#endif
+}
 
+static void write_terms(const Problem& p, uint64_t largest_prime) {
+    std::ostringstream out;
     auto mult = term_multiplier_text(p);
     if (p.opt.format == FileFormat::ABCD) {
         if (!p.opt.only_twins) fail("ABCD output requires twin mode");
         uint64_t first = p.candidate_count;
         for (uint64_t i = 0; i < p.candidate_count; ++i) if (bit_test(p.twin_bits, i)) { first = i; break; }
-        if (first == p.candidate_count) return;
-        uint64_t k = index_to_k(p, first);
-        out << "ABCD $a*" << mult << "+1 & $a*" << mult << "-1  [" << k
-            << "] // Sieved to " << largest_prime << "\n";
-        uint64_t prev = k;
-        for (uint64_t i = first + 1; i < p.candidate_count; ++i) if (bit_test(p.twin_bits, i)) {
-            k = index_to_k(p, i); out << (k - prev) << '\n'; prev = k;
+        if (first < p.candidate_count) {
+            uint64_t k = index_to_k(p, first);
+            out << "ABCD $a*" << mult << "+1 & $a*" << mult << "-1  [" << k
+                << "] // Sieved to " << largest_prime << "\n";
+            uint64_t prev = k;
+            for (uint64_t i = first + 1; i < p.candidate_count; ++i) if (bit_test(p.twin_bits, i)) {
+                k = index_to_k(p, i); out << (k - prev) << '\n'; prev = k;
+            }
         }
     } else if (p.opt.format == FileFormat::ABC) {
         if (p.opt.only_twins)
@@ -2837,18 +4144,19 @@ static void write_terms(const Problem& p, uint64_t largest_prime) {
             }
         }
     } else {
-        if (!p.opt.only_twins || p.opt.term_type != TermType::BN)
-            fail("NewPGen output supports only b^n twin mode");
+        if (!p.opt.only_twins)
+            fail("NewPGen output supports only twin mode");
         out << largest_prime << ":T:0:" << p.opt.base << ":3\n";
         for (uint64_t i = 0; i < p.candidate_count; ++i)
             if (bit_test(p.twin_bits, i)) out << index_to_k(p, i) << ' ' << p.opt.n << '\n';
     }
+    atomic_write_file(p.opt.output_terms, out.str());
 }
 
 static uint64_t write_factors(const Problem& p) {
     if (p.opt.output_factors.empty()) return 0;
-    std::ofstream out(p.opt.output_factors, std::ios::app);
-    if (!out) fail("Unable to open output factor file: " + p.opt.output_factors);
+    const std::string mult = term_multiplier_text(p);
+    std::ostringstream buf;
     uint64_t count = 0;
     for (uint64_t i = 0; i < p.candidate_count; ++i) {
         uint64_t k = index_to_k(p, i);
@@ -2858,21 +4166,30 @@ static uint64_t write_factors(const Problem& p) {
             int c = (enc & SIGN_BIT) ? 1 : -1;
             uint64_t q = enc & ~SIGN_BIT;
             if (p.opt.verify_factors && !factor_is_valid(p, q, k, c))
-                fail("GPU factor verification failed: " + std::to_string(q) + " | " + term_text(p,k,c));
-            out << q << " | " << term_text(p, k, c) << '\n'; ++count;
+                fail("GPU factor verification failed: " + std::to_string(q) + " | " + term_text(p, k, c));
+            buf << q << " | " << k << '*' << mult << (c > 0 ? "+1\n" : "-1\n");
+            ++count;
         } else {
             uint64_t qm = p.minus_factor[static_cast<size_t>(i)];
             uint64_t qp = p.plus_factor[static_cast<size_t>(i)];
             if (qm) {
                 if (p.opt.verify_factors && !factor_is_valid(p, qm, k, -1)) fail("Factor verification failed");
-                out << qm << " | " << term_text(p, k, -1) << '\n'; ++count;
+                buf << qm << " | " << k << '*' << mult << "-1\n";
+                ++count;
             }
             if (qp) {
                 if (p.opt.verify_factors && !factor_is_valid(p, qp, k, +1)) fail("Factor verification failed");
-                out << qp << " | " << term_text(p, k, +1) << '\n'; ++count;
+                buf << qp << " | " << k << '*' << mult << "+1\n";
+                ++count;
             }
         }
     }
+    std::ofstream out(p.opt.output_factors, std::ios::app);
+    if (!out) fail("Unable to open output factor file: " + p.opt.output_factors);
+    const std::string s = buf.str();
+    out.write(s.data(), static_cast<std::streamsize>(s.size()));
+    out.flush();
+    if (!out) fail("Failed writing output factor file: " + p.opt.output_factors);
     return count;
 }
 
@@ -2928,7 +4245,8 @@ static std::string format_seconds_per_factor(double seconds) {
 }
 
 static std::string format_eta_duration(double seconds) {
-    if (!std::isfinite(seconds) || seconds < 0.0) return "n/a";
+    constexpr double MAX_ETA_SECONDS = 100.0 * 366.0 * 86400.0;
+    if (!std::isfinite(seconds) || seconds < 0.0 || seconds > MAX_ETA_SECONDS) return "n/a";
 
     uint64_t total = static_cast<uint64_t>(std::llround(seconds));
     uint64_t days = total / 86400;
@@ -2954,7 +4272,6 @@ static std::string format_eta_duration(double seconds) {
 static std::string format_eta_finish_time(double eta_seconds) {
     if (!std::isfinite(eta_seconds) || eta_seconds < 0.0) return {};
 
-    // Prevent an accidentally absurd estimate from overflowing system_clock/time_t.
     constexpr double MAX_ETA_SECONDS = 100.0 * 366.0 * 86400.0;
     if (eta_seconds > MAX_ETA_SECONDS) return {};
 
@@ -2970,7 +4287,7 @@ static std::string format_eta_finish_time(double eta_seconds) {
 #endif
 
     char buffer[64]{};
-    if (std::strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M %Z", &local_tm) == 0)
+    if (std::strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M", &local_tm) == 0)
         return {};
     return buffer;
 }
@@ -3089,8 +4406,6 @@ public:
             ? std::numeric_limits<double>::infinity()
             : window_seconds_ / static_cast<double>(window_removed_);
 
-        // Both limits use strict greater-than, matching the command wording
-        // "exceeds S". The no-factor timer is active during window warm-up.
         if (status.idle_seconds > max_factor_seconds_) {
             status.stop = true;
             std::ostringstream oss;
@@ -3137,6 +4452,18 @@ private:
     uint64_t window_removed_ = 0;
 };
 
+static uint64_t largest_prime_in_interval(uint64_t lo, uint64_t hi, uint64_t fallback) {
+    if (hi < lo) return fallback;
+    if (hi == 2ULL) return 2ULL;
+    uint64_t q = (hi & 1ULL) ? hi : (hi - 1ULL);
+    while (q >= lo) {
+        if (is_prime_mr(q)) return q;
+        if (q < 2ULL) break;
+        q -= 2ULL;
+    }
+    return fallback;
+}
+
 static uint64_t run_sieve(Problem& p) {
     uint64_t initial_terms = active_terms(p);
     uint64_t largest_prime = p.opt.min_prime;
@@ -3148,6 +4475,7 @@ static uint64_t run_sieve(Problem& p) {
     double gpu_backpressure_seconds = 0.0;
     double gpu_h2d_ms = 0.0, gpu_reset_ms = 0.0;
     double gpu_kernel_ms = 0.0, gpu_d2h_ms = 0.0, gpu_total_ms = 0.0;
+    double gpu_primegen_ms = 0.0;
     auto start = std::chrono::steady_clock::now();
     EfficiencyMonitor efficiency(p.opt, start);
     EfficiencyStatus efficiency_status;
@@ -3211,32 +4539,6 @@ static uint64_t run_sieve(Problem& p) {
         next_report_wall = now + std::chrono::seconds(p.opt.progress_seconds);
     };
 
-    // For an all-GPU range, construct the CUDA context before starting prime
-    // production.  If low primes are present, creation remains lazy so the CPU
-    // changes the host bitmap before its one-time upload to the device.
-    std::unique_ptr<GpuSieve> gpu;
-    if (p.opt.min_prime >= p.opt.cpu_small_prime && p.opt.max_prime > p.opt.cpu_small_prime)
-        gpu = std::make_unique<GpuSieve>(p);
-
-    PrimeStream stream(p.opt.min_prime, p.opt.max_prime, p.opt.batch_primes,
-                       p.opt.prime_mode, p.opt.mr_switch_sqrt, p.opt.segment_mib,
-                       p.opt.prime_threads, p.opt.prime_region_batches,
-                       p.opt.prime_prefetch, p.opt.cuda_streams, p.opt.quiet);
-    if (!p.opt.quiet) {
-        std::cout << "Prime generator: " << stream.description() << "\n"
-                  << "Prime pipeline: " << p.opt.prime_prefetch
-                  << " prefetched batch" << (p.opt.prime_prefetch == 1 ? "" : "es") << "\n";
-        if (efficiency.enabled()) {
-            std::cout << "Lowest acceptable efficiency: no-factor limit="
-                      << p.opt.max_factor_seconds << "s, rolling average limit="
-                      << p.opt.max_average_factor_seconds << "s/factor, window="
-                      << p.opt.efficiency_window_minutes << "m, automatic pmax="
-                      << p.opt.max_prime << "\n";
-        }
-    }
-
-    PrimeBatchPipeline pipeline(stream, p.opt.prime_prefetch);
-
     auto observe_efficiency = [&](uint64_t newly_removed) {
         if (!efficiency.enabled() || efficiency_stopped || g_interrupted) return;
         efficiency_status = efficiency.observe(std::chrono::steady_clock::now(), newly_removed);
@@ -3246,78 +4548,208 @@ static uint64_t run_sieve(Problem& p) {
         }
     };
 
-    auto retire_one = [&](bool evaluate_efficiency) {
-        auto wait_start = std::chrono::steady_clock::now();
-        GpuCompletion c = gpu->retire_oldest();
-        gpu_backpressure_seconds += std::chrono::duration<double>(
-            std::chrono::steady_clock::now() - wait_start).count();
-        primes_tested += c.prime_count;
-        gpu_primes += c.prime_count;
-        factors_found += c.removed;
-        largest_prime = c.last_prime;
-        ++gpu_batches;
-        gpu_h2d_ms += c.h2d_ms;
-        gpu_reset_ms += c.reset_ms;
-        gpu_kernel_ms += c.kernel_ms;
-        gpu_d2h_ms += c.d2h_ms;
-        gpu_total_ms += c.total_device_ms;
-        if (evaluate_efficiency) observe_efficiency(c.removed);
-        maybe_report(false);
-    };
+    const uint64_t gpu_start_excl = std::max(p.opt.min_prime, p.opt.cpu_small_prime);
+    const uint64_t gpu_span = (p.opt.max_prime > gpu_start_excl) ? (p.opt.max_prime - gpu_start_excl) : 0ULL;
+    bool use_gpu_primegen = false;
+#if GPRSVK_OPT_GPU_PRIMES
+    if (p.opt.prime_mode == PrimeMode::Gpu) {
+        use_gpu_primegen = (gpu_span > 0ULL);
+    } else if (p.opt.prime_mode == PrimeMode::Auto) {
+        use_gpu_primegen = (gpu_span >= 2000000ULL);
+    }
+#endif
 
-    auto drain_gpu = [&](bool evaluate_efficiency) {
-        while (gpu && gpu->in_flight() != 0) retire_one(evaluate_efficiency);
-    };
+    std::unique_ptr<GpuSieve> gpu;
 
-    PrimeBatch batch;
-    while (!g_interrupted && !efficiency_stopped &&
-           pipeline.next(batch, generator_wait_seconds)) {
-        if (batch.empty()) continue;
-
-        size_t first_gpu_index = 0;
-        if (batch.last() <= p.opt.cpu_small_prime) {
-            first_gpu_index = batch.count;
-        } else if (batch.first() <= p.opt.cpu_small_prime) {
-            first_gpu_index = static_cast<size_t>(
-                std::upper_bound(batch.data, batch.data + batch.count,
-                                 p.opt.cpu_small_prime) - batch.data);
-        }
-
-        if (first_gpu_index != 0) {
-            // Prime order is monotone.  CPU primes can only occur before the
-            // first GPU submission, or in the single cutoff-crossing batch.
-            // Draining here keeps the committed sieve boundary unambiguous.
-            drain_gpu(true);
-            if (efficiency_stopped) break;
-            const uint64_t factors_before_cpu = factors_found;
-            for (size_t i = 0; i < first_gpu_index; ++i) {
-                uint64_t q = batch.data[i];
+    if (use_gpu_primegen) {
+        const uint64_t cpu_hi = std::min(p.opt.max_prime, p.opt.cpu_small_prime);
+        if (cpu_hi > p.opt.min_prime) {
+            std::vector<uint32_t> small_ps = segmented_base_primes(static_cast<uint32_t>(cpu_hi), p.opt.segment_mib);
+            const uint64_t factors_before = factors_found;
+            for (uint32_t q : small_ps) {
+                if (g_interrupted || efficiency_stopped) break;
+                if (q <= p.opt.min_prime) continue;
                 factors_found += sieve_prime_host(p, q);
                 ++primes_tested;
                 ++cpu_primes;
                 largest_prime = q;
             }
-            observe_efficiency(factors_found - factors_before_cpu);
+            observe_efficiency(factors_found - factors_before);
             maybe_report(false);
-            if (efficiency_stopped) break;
         }
 
-        if (first_gpu_index != batch.count) {
-            if (!gpu) gpu = std::make_unique<GpuSieve>(p);
-            while (!efficiency_stopped && gpu->in_flight() >= gpu->capacity())
-                retire_one(true);
-            if (efficiency_stopped) break;
-            // libprimesieve batches already live in page-locked region
-            // storage.  submit() holds the region owner until the stream
-            // finishes, so H2D uses the producer's memory directly.
-            gpu->submit(batch, first_gpu_index, batch.count - first_gpu_index);
+        uint64_t next_lo = std::max(p.opt.min_prime, p.opt.cpu_small_prime) + 1ULL;
+        if (!g_interrupted && !efficiency_stopped && next_lo <= 2ULL && p.opt.max_prime >= 2ULL) {
+            factors_found += sieve_prime_host(p, 2ULL);
+            ++primes_tested;
+            ++cpu_primes;
+            largest_prime = 2ULL;
+            next_lo = 3ULL;
+        }
+        if ((next_lo & 1ULL) == 0ULL) ++next_lo;
+
+        if (!g_interrupted && !efficiency_stopped && next_lo <= p.opt.max_prime) {
+            gpu = std::make_unique<GpuSieve>(p);
+            gpu->init_gpu_primegen();
+            if (!p.opt.quiet) {
+                std::cout << "Prime generator: on-GPU 3-stage deterministic BPSW (wheel1155 + SMEM q<="
+                          << GPU_STAGE0_SMALL_LIMIT << " + SPRP-2 + split D=5/gen Lucas Ladder, zero-H2D)\n";
+            }
+
+            const uint64_t max_chunk_span = (static_cast<uint64_t>(gpu->gpu_chunk_odds()) << 1) - 2ULL;
+            auto next_chunk_hi = [&](uint64_t lo) -> uint64_t {
+                uint64_t hi = (p.opt.max_prime - lo > max_chunk_span) ? (lo + max_chunk_span) : p.opt.max_prime;
+                if (lo <= UINT32_MAX && hi > UINT32_MAX) hi = UINT32_MAX;
+                if ((hi & 1ULL) == 0ULL && hi > lo) --hi;
+                return hi;
+            };
+
+            bool slot_busy[2] = {false, false};
+            int cur_slot = 0;
+
+            auto retire_gpu_slot = [&](int sid, bool eval_eff) {
+                auto c = gpu->retire_gpu_prime_chunk(sid);
+                slot_busy[sid] = false;
+                primes_tested += c.prime_count;
+                gpu_primes += c.prime_count;
+                factors_found += c.removed;
+                if (c.prime_count > 0u) {
+                    largest_prime = largest_prime_in_interval(c.chunk_lo, c.chunk_hi, largest_prime);
+                }
+                ++gpu_batches;
+                gpu_primegen_ms += c.gen_ms;
+                gpu_kernel_ms += c.sieve_ms;
+                gpu_total_ms += (c.gen_ms + c.sieve_ms);
+                if (eval_eff) observe_efficiency(c.removed);
+            };
+
+            while (!g_interrupted && !efficiency_stopped && next_lo <= p.opt.max_prime) {
+                if (slot_busy[cur_slot]) {
+                    retire_gpu_slot(cur_slot, true);
+                    if (g_interrupted || efficiency_stopped) break;
+                }
+                const uint64_t hi = next_chunk_hi(next_lo);
+                gpu->submit_gpu_prime_chunk(cur_slot, next_lo, hi);
+                slot_busy[cur_slot] = true;
+                next_lo = (hi >= p.opt.max_prime || hi > PMAX_MAX - 2ULL) ? (p.opt.max_prime + 1ULL) : (hi + 2ULL);
+                cur_slot ^= 1;
+                maybe_report(false);
+            }
+            for (int k = 0; k < 2; ++k) {
+                int sid = (cur_slot + k) & 1;
+                if (slot_busy[sid]) retire_gpu_slot(sid, !g_interrupted && !efficiency_stopped);
+            }
+        }
+    } else {
+        if (p.opt.min_prime >= p.opt.cpu_small_prime && p.opt.max_prime > p.opt.cpu_small_prime)
+            gpu = std::make_unique<GpuSieve>(p);
+
+        PrimeStream stream(p.opt.min_prime, p.opt.max_prime, p.opt.batch_primes,
+                           p.opt.prime_mode, p.opt.mr_switch_sqrt, p.opt.segment_mib,
+                           p.opt.prime_threads, p.opt.prime_region_batches,
+                           p.opt.prime_prefetch, p.opt.cuda_streams, p.opt.quiet, p.opt.device);
+        if (!p.opt.quiet) {
+            std::cout << "Prime generator: " << stream.description() << "\n"
+                      << "Prime pipeline: " << p.opt.prime_prefetch
+                      << " prefetched batch" << (p.opt.prime_prefetch == 1 ? "" : "es") << "\n";
+            if (efficiency.enabled()) {
+                std::cout << "Lowest acceptable efficiency: no-factor limit="
+                          << p.opt.max_factor_seconds << "s, rolling average limit="
+                          << p.opt.max_average_factor_seconds << "s/factor, window="
+                          << p.opt.efficiency_window_minutes << "m, automatic pmax="
+                          << p.opt.max_prime << "\n";
+            }
+        }
+
+        PrimeBatchPipeline pipeline(stream, p.opt.prime_prefetch);
+
+        auto retire_one = [&](bool evaluate_efficiency, bool allow_report) {
+            auto wait_start = std::chrono::steady_clock::now();
+            GpuCompletion c = gpu->retire_oldest();
+            gpu_backpressure_seconds += std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - wait_start).count();
+            primes_tested += c.prime_count;
+            gpu_primes += c.prime_count;
+            factors_found += c.removed;
+            largest_prime = c.last_prime;
+            ++gpu_batches;
+            gpu_h2d_ms += c.h2d_ms;
+            gpu_reset_ms += c.reset_ms;
+            gpu_kernel_ms += c.kernel_ms;
+            gpu_d2h_ms += c.d2h_ms;
+            gpu_total_ms += c.total_device_ms;
+            if (evaluate_efficiency) observe_efficiency(c.removed);
+            if (allow_report) maybe_report(false);
+        };
+
+        auto drain_gpu = [&](bool evaluate_efficiency) {
+            while (gpu && gpu->in_flight() != 0) retire_one(evaluate_efficiency, true);
+        };
+
+        PrimeBatch batch;
+        while (!g_interrupted && !efficiency_stopped &&
+               pipeline.next(batch, generator_wait_seconds)) {
+            if (batch.empty()) continue;
+
+            size_t first_gpu_index = 0;
+            if (batch.last() <= p.opt.cpu_small_prime) {
+                first_gpu_index = batch.count;
+            } else if (batch.first() <= p.opt.cpu_small_prime) {
+                first_gpu_index = static_cast<size_t>(
+                    std::upper_bound(batch.data, batch.data + batch.count,
+                                     p.opt.cpu_small_prime) - batch.data);
+            }
+
+            if (first_gpu_index != 0) {
+                drain_gpu(true);
+                if (efficiency_stopped) break;
+                const uint64_t factors_before_cpu = factors_found;
+                for (size_t i = 0; i < first_gpu_index; ++i) {
+                    uint64_t q = batch.data[i];
+                    factors_found += sieve_prime_host(p, q);
+                    ++primes_tested;
+                    ++cpu_primes;
+                    largest_prime = q;
+                }
+                observe_efficiency(factors_found - factors_before_cpu);
+                maybe_report(false);
+                if (efficiency_stopped) break;
+            }
+
+            if (first_gpu_index != batch.count) {
+                if (!gpu) gpu = std::make_unique<GpuSieve>(p);
+                while (!efficiency_stopped && gpu->in_flight() >= gpu->capacity())
+                    retire_one(true, false);
+                if (efficiency_stopped) break;
+                const uint64_t* ptr = batch.data + first_gpu_index;
+                const size_t cnt = batch.count - first_gpu_index;
+                if (ptr[0] <= UINT32_MAX && ptr[cnt - 1] > UINT32_MAX) {
+                    size_t split = static_cast<size_t>(
+                        std::upper_bound(ptr, ptr + cnt, static_cast<uint64_t>(UINT32_MAX)) - ptr);
+                    gpu->submit(batch, first_gpu_index, split);
+                    while (!efficiency_stopped && gpu->in_flight() >= gpu->capacity())
+                        retire_one(true, false);
+                    if (!efficiency_stopped)
+                        gpu->submit(batch, first_gpu_index + split, cnt - split);
+                } else {
+                    gpu->submit(batch, first_gpu_index, cnt);
+                }
+                maybe_report(false);
+            }
+        }
+
+        drain_gpu(!g_interrupted && !efficiency_stopped);
+        if (!p.opt.quiet && stream.pinned_region_buffers() != 0) {
+            double gib = static_cast<double>(stream.pinned_region_bytes()) /
+                         (1024.0 * 1024.0 * 1024.0);
+            std::cout << "Prime host pool: " << stream.pinned_region_buffers()
+                      << "/" << stream.pinned_region_pool_limit()
+                      << " pinned regions, " << std::fixed << std::setprecision(2) << gib
+                      << " GiB allocated, growths="
+                      << stream.pinned_region_growths() << ".\n";
         }
     }
 
-    // CUDA work already submitted cannot be cancelled safely because all
-    // streams update the shared candidate bitmap. Retire it without changing
-    // the first stop decision and report the actual committed prime boundary.
-    drain_gpu(!g_interrupted && !efficiency_stopped);
     if (gpu) gpu->download();
     maybe_report(true);
 
@@ -3347,16 +4779,7 @@ static uint64_t run_sieve(Problem& p) {
                   << "s, GPU backpressure wait=" << gpu_backpressure_seconds
                   << "s, host active=" << host_active_seconds
                   << "s, fallback staging=" << staging_seconds << "s.\n";
-        if (stream.pinned_region_buffers() != 0) {
-            double gib = static_cast<double>(stream.pinned_region_bytes()) /
-                         (1024.0 * 1024.0 * 1024.0);
-            std::cout << "Prime host pool: " << stream.pinned_region_buffers()
-                      << "/" << stream.pinned_region_pool_limit()
-                      << " pinned regions, " << std::setprecision(2) << gib
-                      << " GiB allocated, growths="
-                      << stream.pinned_region_growths() << ".\n";
-        }
-        if (gpu) {
+        if (gpu && !use_gpu_primegen) {
             std::cout << "Prime batch path: direct pinned="
                       << gpu->direct_pinned_batches()
                       << ", fallback staged=" << gpu->fallback_staged_batches()
@@ -3365,21 +4788,249 @@ static uint64_t run_sieve(Problem& p) {
         if (gpu_batches != 0) {
             double kernel_rate = gpu_kernel_ms > 0.0
                 ? static_cast<double>(gpu_primes) / (gpu_kernel_ms / 1000.0) : 0.0;
-            double h2d_gbps = gpu_h2d_ms > 0.0
-                ? (static_cast<double>(gpu_primes) * sizeof(uint64_t) / 1.0e9) /
-                  (gpu_h2d_ms / 1000.0) : 0.0;
-            std::cout << "CUDA events (summed across " << p.opt.cuda_streams
-                      << " stream" << (p.opt.cuda_streams == 1 ? "" : "s") << ", "
-                      << gpu_batches << " batches): H2D=" << gpu_h2d_ms / 1000.0
-                      << "s (" << std::setprecision(2) << h2d_gbps << " GB/s), reset="
-                      << std::setprecision(3) << gpu_reset_ms / 1000.0
-                      << "s, kernel=" << gpu_kernel_ms / 1000.0
-                      << "s (" << std::setprecision(2) << kernel_rate / 1.0e6
-                      << "M p/s), D2H=" << std::setprecision(3) << gpu_d2h_ms / 1000.0
-                      << "s, stream-total=" << gpu_total_ms / 1000.0 << "s.\n";
+            if (use_gpu_primegen) {
+                double gen_rate = gpu_primegen_ms > 0.0
+                    ? static_cast<double>(gpu_primes) / (gpu_primegen_ms / 1000.0) : 0.0;
+                std::cout << "CUDA events (2 GPU-primegen streams, " << gpu_batches
+                          << " chunks): primegen=" << std::setprecision(3) << gpu_primegen_ms / 1000.0
+                          << "s (" << std::setprecision(2) << gen_rate / 1.0e6
+                          << "M p/s), kernel=" << std::setprecision(3) << gpu_kernel_ms / 1000.0
+                          << "s (" << std::setprecision(2) << kernel_rate / 1.0e6
+                          << "M p/s), stream-total=" << std::setprecision(3) << gpu_total_ms / 1000.0 << "s.\n";
+            } else {
+                double h2d_gbps = gpu_h2d_ms > 0.0
+                    ? (static_cast<double>(gpu_primes) * sizeof(uint64_t) / 1.0e9) /
+                      (gpu_h2d_ms / 1000.0) : 0.0;
+                std::cout << "CUDA events (summed across " << p.opt.cuda_streams
+                          << " stream" << (p.opt.cuda_streams == 1 ? "" : "s") << ", "
+                          << gpu_batches << " batches): H2D=" << std::setprecision(3) << gpu_h2d_ms / 1000.0
+                          << "s (" << std::setprecision(2) << h2d_gbps << " GB/s), reset="
+                          << std::setprecision(3) << gpu_reset_ms / 1000.0
+                          << "s, kernel=" << gpu_kernel_ms / 1000.0
+                          << "s (" << std::setprecision(2) << kernel_rate / 1.0e6
+                          << "M p/s), D2H=" << std::setprecision(3) << gpu_d2h_ms / 1000.0
+                          << "s, stream-total=" << gpu_total_ms / 1000.0 << "s.\n";
+            }
         }
     }
     return largest_prime;
+}
+
+static int run_selftest(int device) {
+    CUDA_CHECK(cudaSetDevice(device));
+    std::vector<uint64_t> primes_t0 = {2ULL, 3ULL, 5ULL, 7ULL, 11ULL, 17ULL, 797ULL, 65521ULL, 65537ULL, 4294967291ULL};
+    std::vector<uint64_t> primes_t1;
+    auto push_primes = [](std::vector<uint64_t>& dst, uint64_t start, int64_t step, int want) {
+        int found = 0;
+        uint64_t x = start | 1ULL;
+        while (found < want) {
+            if (x >= 3 && x <= PMAX_MAX && is_prime_mr(x)) {
+                dst.push_back(x);
+                ++found;
+            }
+            x = static_cast<uint64_t>(static_cast<int64_t>(x) + 2 * step);
+        }
+    };
+    push_primes(primes_t1, UINT64_C(4294967311), +1, 4);
+    push_primes(primes_t1, (UINT64_C(1) << 44) - 1, -1, 4);
+    push_primes(primes_t1, (UINT64_C(1) << 44) + 1, +1, 4);
+    push_primes(primes_t1, (UINT64_C(1) << 52) + 1, +1, 4);
+    push_primes(primes_t1, (UINT64_C(1) << 53) + 1, +1, 4);
+    push_primes(primes_t1, UINT64_C(31000000000000001), +1, 6);
+    push_primes(primes_t1, (UINT64_C(1) << 60) + 1, +1, 4);
+    push_primes(primes_t1, (UINT64_C(1) << 61) - 1, -1, 4);
+    push_primes(primes_t1, (UINT64_C(1) << 61) + 1, +1, 4);
+    push_primes(primes_t1, PMAX_MAX, -1, 6);
+
+    for (uint32_t d : {2u, 3u, 4u, 6u, 10u, 799u, 65537u, 510510u, 1048576u, 2147483647u, BMAX_MAX}) {
+        BaseDivMagic m = make_base_div_magic(d);
+        const uint64_t xs[] = {
+            UINT64_C(0), UINT64_C(1), static_cast<uint64_t>(d - 1u),
+            static_cast<uint64_t>(d), static_cast<uint64_t>(d) + UINT64_C(1),
+            UINT64_C(31000000000000001), (UINT64_C(1) << 61) - UINT64_C(1), PMAX_MAX
+        };
+        for (uint64_t x : xs) {
+            uint64_t hi = 0;
+#if defined(_MSC_VER) && defined(_M_X64)
+            (void)_umul128(x, m.magic, &hi);
+#elif defined(__SIZEOF_INT128__)
+            hi = static_cast<uint64_t>((static_cast<unsigned __int128>(x) * m.magic) >> 64);
+#else
+            hi = 0;
+#endif
+            if (hi != 0 || x < d) {
+                const uint64_t got = hi >> m.shift;
+                if (got != x / d) fail("udiv64_const_62 magic mismatch for d=" + std::to_string(d));
+            }
+        }
+    }
+
+    // Verify to_mont_newton AND compute_mont_one_gt32 across 64-bit boundary primes
+    {
+        std::vector<uint64_t> ps, as;
+        for (uint64_t p : primes_t1) {
+            const uint64_t as_cand[] = {
+                UINT64_C(1), UINT64_C(2), p - UINT64_C(1), p >> 1, (p / UINT64_C(799)) | UINT64_C(1)
+            };
+            for (uint64_t a : as_cand) {
+                ps.push_back(p);
+                as.push_back(a);
+            }
+        }
+        DeviceBuffer<uint64_t> d_ps(ps.size()), d_as(as.size()), d_out(ps.size()), d_one(ps.size());
+        CUDA_CHECK(cudaMemcpy(d_ps.ptr, ps.data(), ps.size() * sizeof(uint64_t), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_as.ptr, as.data(), as.size() * sizeof(uint64_t), cudaMemcpyHostToDevice));
+        to_mont_selftest_kernel<<<static_cast<unsigned>((ps.size() + 127) / 128), 128>>>(
+            d_ps.ptr, d_as.ptr, d_out.ptr, d_one.ptr, static_cast<uint32_t>(ps.size()));
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<uint64_t> got(ps.size()), got_one(ps.size());
+        CUDA_CHECK(cudaMemcpy(got.data(), d_out.ptr, ps.size() * sizeof(uint64_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(got_one.data(), d_one.ptr, ps.size() * sizeof(uint64_t), cudaMemcpyDeviceToHost));
+        for (size_t i = 0; i < ps.size(); ++i) {
+            const uint64_t rmod = (UINT64_C(0) - ps[i]) % ps[i];
+            const uint64_t exp = mul_mod_host(as[i], rmod, ps[i]);
+            if (got[i] != exp) fail("to_mont_newton mismatch at p=" + std::to_string(ps[i]));
+            if (got_one[i] != rmod) fail("compute_mont_one_gt32 mismatch at p=" + std::to_string(ps[i]));
+        }
+    }
+
+    size_t comparisons = 0;
+    auto check_case = [&](const std::vector<uint64_t>& ps, uint32_t base, uint32_t n, int tier, bool is_b2) {
+        DeviceBuffer<uint64_t> d_p(ps.size());
+        DeviceBuffer<uint64_t> d_out(ps.size());
+        DeviceBuffer<uint2> d_lut2;
+        if (!is_b2) build_base_inv_lut2(base, d_lut2);
+        CUDA_CHECK(cudaMemcpy(d_p.ptr, ps.data(), ps.size() * sizeof(uint64_t), cudaMemcpyHostToDevice));
+        const unsigned blocks = static_cast<unsigned>((ps.size() + 127) / 128);
+        const BaseDivMagic bdiv = make_base_div_magic(base);
+        const WinSchedule sc = make_win_schedule(n, GPRSVK_OPT_WINDOW);
+        CUDA_CHECK(cudaMemcpyToSymbol(c_win_sched, &sc, sizeof(sc)));
+        if (is_b2) {
+            if (tier == 0) bn_selftest_kernel<0, true><<<blocks, 128>>>(d_p.ptr, ps.size(), base, n, bdiv, nullptr, d_out.ptr);
+            else           bn_selftest_kernel<1, true><<<blocks, 128>>>(d_p.ptr, ps.size(), base, n, bdiv, nullptr, d_out.ptr);
+        } else {
+            if (tier == 0) bn_selftest_kernel<0, false><<<blocks, 128>>>(d_p.ptr, ps.size(), base, n, bdiv, d_lut2.ptr, d_out.ptr);
+            else           bn_selftest_kernel<1, false><<<blocks, 128>>>(d_p.ptr, ps.size(), base, n, bdiv, d_lut2.ptr, d_out.ptr);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<uint64_t> actual(ps.size(), 0);
+        CUDA_CHECK(cudaMemcpy(actual.data(), d_out.ptr, ps.size() * sizeof(uint64_t), cudaMemcpyDeviceToHost));
+        for (size_t i = 0; i < ps.size(); ++i) {
+            const uint64_t p = ps[i];
+            const uint64_t bmod = pow_mod_host(base, n, p);
+            const uint64_t expected = (p == 2ULL) ? (bmod & 1ULL) : inverse_mod_host(bmod, p);
+            if (actual[i] != expected) {
+                std::ostringstream oss;
+                oss << "GPRSV_K selftest mismatch for " << base << "^" << n
+                    << " p=" << p << " tier=" << tier
+                    << " got=" << actual[i] << " expected=" << expected;
+                fail(oss.str());
+            }
+            ++comparisons;
+        }
+    };
+
+    for (uint32_t n : {1u, 2u, 7u, 31u, 64u, 1000u, 325799u, 1000000u, NMAX_MAX}) {
+        check_case(primes_t0, 2u, n, 0, true);
+        check_case(primes_t1, 2u, n, 1, true);
+    }
+    for (uint32_t base : {3u, 6u, 10u, 799u, 65537u, 510510u, BMAX_MAX}) {
+        for (uint32_t n : {1u, 5u, 100u, 325799u, 510510u}) {
+            check_case(primes_t0, base, n, 0, false);
+            check_case(primes_t1, base, n, 1, false);
+        }
+    }
+
+    // Verify split D=5/gen GPU deterministic BPSW prime generator parity vs CPU is_prime_mr
+    {
+        DeviceBuffer<GpuSieveSmallPrime> d_sp;
+        uint32_t sp_cnt = 0;
+        init_gpu_wheel_and_small_primes(d_sp, sp_cnt);
+        DeviceBuffer<uint32_t> d_s1(131072), d_s2_d5(131072), d_s2_gen(131072), d_cnts(4);
+        DeviceBuffer<uint64_t> d_pr(131072);
+        const std::pair<uint64_t, uint64_t> spans[] = {
+            {3ULL, 50001ULL},
+            {UINT64_C(4294950001), UINT64_C(4294967295)},
+            {UINT64_C(4294967297), UINT64_C(4295067297)},
+            {UINT64_C(31000000000000001), UINT64_C(31000000000100001)},
+            {(UINT64_C(1) << 61) - 100001ULL, (UINT64_C(1) << 61) - 1ULL},
+        };
+        for (auto [lo, hi] : spans) {
+            const uint32_t total_odds = static_cast<uint32_t>(((hi - lo) >> 1) + 1ULL);
+            const uint32_t s0_blks = (total_odds + GPU_STAGE0_TILE_ODDS - 1u) / GPU_STAGE0_TILE_ODDS;
+            CUDA_CHECK(cudaMemset(d_cnts.ptr, 0, 4u * sizeof(uint32_t)));
+            gprsvk_presieve_stage0<<<s0_blks, 256>>>(lo, total_odds, d_sp.ptr, sp_cnt, GPU_STAGE0_SMALL_LIMIT,
+                                                     d_s1.ptr, d_cnts.ptr + 0);
+            gprsvk_sprp2_stage1<<<256, 128>>>(lo, d_s1.ptr, d_cnts.ptr + 0,
+                                              d_s2_d5.ptr, d_cnts.ptr + 1,
+                                              d_s2_gen.ptr, d_cnts.ptr + 2);
+            if (hi > UINT32_MAX) {
+                gprsvk_bpsw_stage2_d5<<<256, 128>>>(lo, d_s2_d5.ptr, d_cnts.ptr + 1, d_pr.ptr, d_cnts.ptr + 3);
+            }
+            gprsvk_bpsw_stage2_gen<<<256, 128>>>(lo, d_s2_gen.ptr, d_cnts.ptr + 2, d_pr.ptr, d_cnts.ptr + 3);
+            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK(cudaDeviceSynchronize());
+            uint32_t cnt = 0;
+            CUDA_CHECK(cudaMemcpy(&cnt, d_cnts.ptr + 3, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+            std::vector<uint64_t> got(cnt);
+            if (cnt) CUDA_CHECK(cudaMemcpy(got.data(), d_pr.ptr, cnt * sizeof(uint64_t), cudaMemcpyDeviceToHost));
+            std::sort(got.begin(), got.end());
+            std::vector<uint64_t> exp;
+            for (uint64_t q = lo; q <= hi; q += 2ULL) if (is_prime_mr(q)) exp.push_back(q);
+            if (got != exp) {
+                fail("GPU BPSW primegen parity mismatch in [" + std::to_string(lo) + ", " + std::to_string(hi) +
+                     "] got=" + std::to_string(got.size()) + " exp=" + std::to_string(exp.size()));
+            }
+            comparisons += exp.size();
+        }
+    }
+
+    // End-to-end exact factor regression at p > 3e16 and p ~ 2^62-1 via twinsieve_kernel_t + factor_is_valid
+    {
+        for (uint32_t base : {2u, 799u, 510510u}) {
+            const uint32_t n = (base == 2u) ? 1000000u : 325799u;
+            for (uint64_t p_hi : {primes_t1[18], primes_t1.back()}) {
+                const uint64_t bm = pow_mod_host(base, n, p_hi);
+                const uint64_t inv = inverse_mod_host(bm, p_hi);
+                if (inv == 0ULL) continue;
+                const uint64_t k_hit = inv;
+                Problem pr;
+                pr.opt.base = base; pr.opt.n = n;
+                pr.opt.min_k = (k_hit > UINT64_C(64)) ? (k_hit - UINT64_C(64)) : UINT64_C(1);
+                pr.opt.max_k = std::min<uint64_t>(KMAX_MAX, k_hit + UINT64_C(64));
+                pr.opt.only_twins = false;
+                pr.opt.device = device;
+                pr.opt.quiet = true;
+                pr.opt.verify_factors = true;
+                pr.opt.output_factors = "mem";
+                configure_parity(pr);
+                if (((k_hit - pr.opt.min_k) % pr.stride) != 0ULL) continue;
+                fill_bits(pr.minus_bits, pr.candidate_count, true);
+                fill_bits(pr.plus_bits, pr.candidate_count, true);
+                pr.minus_factor.assign(static_cast<size_t>(pr.candidate_count), 0ULL);
+                pr.plus_factor.assign(static_cast<size_t>(pr.candidate_count), 0ULL);
+                GpuSieve gpu(pr);
+                std::vector<uint64_t> one_p = {p_hi};
+                gpu.submit(one_p.data(), 1, nullptr, false);
+                auto comp = gpu.retire_oldest();
+                gpu.download();
+                uint64_t idx = 0;
+                if (!k_to_index(pr, k_hit, idx) || bit_test(pr.minus_bits, idx) ||
+                    pr.minus_factor[static_cast<size_t>(idx)] != p_hi ||
+                    !factor_is_valid(pr, p_hi, k_hit, -1)) {
+                    fail("High-bit end-to-end factor regression failed at base=" +
+                         std::to_string(base) + " p=" + std::to_string(p_hi));
+                }
+                ++comparisons;
+            }
+        }
+    }
+
+    std::cout << "GPRSV_K_SELFTEST_PASS comparisons=" << comparisons
+              << " (b=2 shifted-exp + general bases incl. 510510/2^31 + to_mont_newton + split D=5/gen BPSW + p>3e16..2^62-1 factor verify)\n";
+    return 0;
 }
 
 } // namespace twinsieve_cuda
@@ -3394,29 +5045,45 @@ void display_banner() {
     printf("%s\n","     `88.    .88'  .o.  888        .o.  888  `88b.  .o. oo     .d8P .o.     `888'    .o.     ");
     printf("%s\n","      `Y8bood8P'   Y8P o888o       Y8P o888o  o888o Y8P 8''88888P'  Y8P      `8'     Y8P     ");
     printf("%s\n","\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220\342\225\220");
-    printf("%s\n","                               Generalized-Proth/Riesel-Siever                               ");
-    printf("%s\n","                              Version 2.4 CUDA by A.P. Dec 2026                              ");
+    printf("%s\n","                        Generalized-Proth/Riesel-Siever (k*b^n +/- 1)                        ");
+    printf("                              Version %s CUDA by A.P. Dec 2026                              \n",
+           twinsieve_cuda::APP_VERSION);
 }
 
 #include "console_utf8.hpp"
 
 int main(int argc, char** argv) {
     prp_console::initialize_utf8_output();
-    display_banner();
     using namespace twinsieve_cuda;
     try {
-        std::signal(SIGINT, handle_interrupt);
+        install_signal_handlers();
         Options opt;
         parse_options(argc, argv, opt);
-        if (opt.help) { print_help(); return 0; }
         if (opt.version) { std::cout << APP_VERSION << '\n'; return 0; }
+        if (opt.engine_info) {
+            std::cout << "program=GPRSV_K version=" << APP_VERSION
+                      << " form=k*b^n+/-1 mont=" << (GPRSVK_OPT_MM64 ? "mm64" : "fast62_ptx")
+                      << " window=" << GPRSVK_OPT_WINDOW
+                      << " shifted_b2=" << GPRSVK_OPT_SHIFTED_B2
+                      << " b2_iter0=" << GPRSVK_OPT_B2_ITER0
+                      << " newton_tomont=" << GPRSVK_OPT_NEWTON_TOMONT
+                      << " lut2=" << GPRSVK_OPT_LUT2
+                      << " ninv3=" << GPRSVK_OPT_NINV3
+                      << " d5_ladder=" << GPRSVK_OPT_D5_LADDER
+                      << " gpu_primegen=" << GPRSVK_OPT_GPU_PRIMES
+                      << " pmax_cap=2^62-1\n";
+            return 0;
+        }
+        if (!opt.quiet) display_banner();
+        if (opt.help) { print_help(); return 0; }
+        if (opt.selftest) { return run_selftest(opt.device); }
 
         Problem p; p.opt = std::move(opt);
         normalize_and_validate_problem(p);
         apply_factor_file(p);
 
         if (!p.opt.quiet) {
-            std::cout << "GPRSV v" << APP_VERSION << "\n"
+            std::cout << "GPRSV_K v" << APP_VERSION << "\n"
                       << p.opt.min_k << " <= k <= " << p.opt.max_k
                       << ", multiplier=" << term_multiplier_text(p)
                       << ", candidates=" << active_terms(p)

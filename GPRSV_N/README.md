@@ -1,84 +1,76 @@
-# GPRSV_N
+# GPRSV_N 1.4
 
-GPRSV_N is a CUDA siever for `k*b^n - 1` and `k*b^n + 1` with a **fixed `k` and a
-variable exponent interval** `[N1, N2]`. It is the companion of
-[`GPRSV_K`](../GPRSV_K/), the original GPRSV tool, which does the opposite:
-fixed `n`, variable `k`.
+Generalized Proth/Riesel Siever，**固定 k、筛一段指数**：对 `k*b^n+1` 和 `k*b^n-1`
+（n 在 `[N1, N2]` 内）找出所有不含 `p <= pmax` 小因子的候选。
 
-The two directions are not interchangeable algorithmically:
+### 1.2 相对 1.1 的变化（RTX 4090 / 4-SM 深度优化）
 
-- **K direction.** `p | k*b^n±1` means `k ≡ ±(b^n)^-1 (mod p)`. One modular
-  inverse per prime gives both residue classes of `k`; the cost does not grow
-  with the length of the `k` interval.
-- **N direction.** `p | k*b^n±1` means `b^n ≡ ±k^-1 (mod p)`, a discrete
-  logarithm base `b`. A direct walk costs one modular multiplication per
-  `(p, n)` pair. GPRSV_N instead solves it with a baby-step/giant-step search
-  costing about `2*sqrt(length)` multiplications per prime, which is what makes
-  long exponent intervals practical on a GPU.
+- **32 素数/warp 协作并行 setup**：消除原版 lane 0 串行 setup（31/32 lane 空转），配合共享 Newton-Barrett 倒数 `x2`、`udiv64_const_62` + `uint2{s, tail}` LUT 与动态原子 work counter，彻底清除热路径 64 位软件除模 `CALL`。
+- **精确 64 位 `__umul64hi` Shoup 步进 + 32 位真单次 REDC Mode 0**：大小步全区间（`p < 2^62`）改用无进位丢失的精确 64 位 Shoup 递推；`p < 2^31` 升级纯 32 位单次 REDC Montgomery + 32 位 Shoup。
+- **2-slot 16-bit 指纹桶开放寻址（`4*m` B/warp，彻底去除 `nxt[]`）**：共享内存占用缩减 60%（默认 `--threads 128` 并开启最大 SMEM carveout），支持 `m=512/1024` 高占用运行，配合 warp 协作精验保证小阶素数（`ord_p(b)=1,2,3`）100% 无漏检。
+- **主机端与工程健壮性**：新增 `--selftest`（覆盖 `p > 3e16` 至 `2^62-1`、M61 项等素数护栏与小阶素数）与 `--engine-info`，修复非正则快速因子解析、原子落盘（POSIX `fsync+rename` / Windows `FlushFileBuffers` + 重试 `MoveFileExW`）、多卡 `cudaHostAllocPortable` 与 `SIGTERM`/`SetConsoleCtrlHandler` 信号处理。
 
-For the same candidate count and the same sieve depth, GPRSV_N is therefore
-slower than GPRSV_K. That is inherent to the problem, not an implementation
-detail; measured factors are in [Performance](#performance).
+GPRSV_K（原 GPRSV）解决的是相反方向的问题：固定 n、在 k 区间上筛。两者的差别不是界面
+问题而是算法问题：
 
-Only `k*b^n±1` is supported. `k*n!±1` and `k*n#±1` remain in GPRSV_K; passing
-`-t` to GPRSV_N is an explicit error.
+- K 方向：`p | k*b^n±1` 等价于 `k ≡ ±(b^n)^-1 (mod p)`。每个素数 p 只需要一次模逆，
+  命中位置直接算出来，代价与 k 区间长度无关。
+- N 方向：`p | k*b^n±1` 等价于 `b^n ≡ ±k^-1 (mod p)`，即对每个 p 求一个**离散对数**。
+  直接逐 n 走一遍要每个 (p,n) 一次模乘；本程序默认用大步小步（BSGS）把每个素数的代价
+  降到约 `2*sqrt(区间长度)` 次模乘。
 
-## Current version
+所以同样的候选数、同样的筛深，GPRSV_N 必然比 GPRSV_K 慢。实测差异见下文“速度”。
 
-1.1 (2026-11-16). Changes since 1.0:
+## 本机正式版本（2026-11-16）
 
-- The default sieve mode is now **independent**: `+1` and `-1` keep separate
-  bitmaps. Version 1.0 defaulted to the paired/twin mode, which for a fixed-`k`
-  exponent search almost always eliminates everything: the paired sieve keeps
-  an `n` only while both signs are free of tested factors, and whenever `3`
-  divides neither `k` nor the base, `p=3` divides one of the two signs for
-  every `n` (see [Paired mode and p=3](#paired-mode-and-p3)). Use `--paired`
-  for a twin search.
-- Paired mode now refuses to start in that situation and explains why, instead
-  of silently producing an empty survivor list.
-- The progress/ETA line no longer prints the localized timezone name, which
-  produced mojibake on Chinese Windows consoles (`%Z` returns a GBK string while
-  the console is UTF-8).
+- Windows sm_89：**1.1**，入口 `GPRSV_N.exe`；源码 `GPRSV_N_v1.1.cu`。
+- 与可执行文件同目录需有 `primesieve.dll`（12.10）。没有时回退到内置质数生成器（较慢）。
+- 只支持 `k*b^n±1`。`k*n!±1`、`k*n#±1` 仍用 GPRSV_K；传给本程序的 `-t` 会明确报错。
 
-## Usage
+### 1.1 相对 1.0 的变化
+
+- **默认改为独立模式**（`+1` 和 `-1` 各自保留）。1.0 默认是成对/孪生模式，对固定 k 的
+  指数搜索几乎总是错的：成对模式要求 `k*b^n+1` 和 `k*b^n-1` 同时没有小因子，而只要
+  `3` 不整除 k 和底数，`p=3` 就会让每个 n 的两者之一被整除（详见下节）。1.0 于是把
+  全部候选删光。现在 `-s/--independent` 仍是默认，想成对筛要用 `--paired`。
+- 成对模式启动时若 `3` 既不整除 k 也不整除底数，直接报错说明原因，不再默默筛空。
+- 进度行的预计完成时间不再带本地化时区名，修掉了中文 Windows 上的乱码
+  （`%Z` 返回 GBK 编码的时区名，而控制台是 UTF-8）。
+
+## 用法
 
 ```text
-GPRSV_N -k 12345 -b 2 -n 1000000 -N 1099999 -P 1e10
-GPRSV_N -k 12345 -b 2 -n 1000000 -N 1099999 --sign minus -P 1e11
-GPRSV_N -k 3387  -b 2 -n 1000000 -N 1099999 --paired -P 1e11
-GPRSV_N -i k12345_b2_n1000000-1099999.txt -P 1e11 -o next.txt
+GPRSV_N.exe -k 12345 -b 2 -n 1000000 -N 1099999 -P 1e10
+GPRSV_N.exe -k 12345 -b 2 -n 1000000 -N 1099999 --sign minus -P 1e11 -E cand.txt
+GPRSV_N.exe -k 12345 -b 2 -n 1000000 -N 1099999 --paired -P 1e11
+GPRSV_N.exe -i k12345_b2_n1000000-1099999.txt -P 1e11 -o next.txt
 ```
 
-| Option | Meaning |
-| --- | --- |
-| `-k, --k K` | fixed `k` |
-| `-b, --base B` | base `b` |
-| `-n, --nmin N1` | first exponent (inclusive) |
-| `-N, --nmax N2` | last exponent (inclusive) |
-| `--paired, --twin` | paired/twin sieve (both signs must survive) |
-| `-s, --independent` | independent sieve, the default |
-| `--sign both\|plus\|minus` | which signs to keep in independent mode (default `both`) |
-| `-p, --pmin P0`, `-P, --pmax P1` | test primes `P0 < p <= P1` |
-| `-i, --inputterms FILE` | resume from a GPRSV_N output file |
-| `-o, --outputterms FILE` | write remaining `n` values |
-| `-I, --inputfactors FILE` | apply existing `p \| term` factors |
-| `-O, --outputfactors FILE` | append newly found factors |
-| `-E, --expressions FILE` | also write LLR/PFGW/PRST-ready `k*b^n±1` lines |
-| `-A, --applyandexit` | apply `-I` and write output without sieving |
-| `--backend auto\|walk\|bsgs` | algorithm; `walk` is the naive one-multiply-per-`n` path |
-| `--bsgs-m M` | baby steps, power of two; 0 = automatic by interval length |
-| `-4/-5/-6` | lowest acceptable efficiency stopping (same contract as GPRSV_K) |
-| `--threads`, `--blocks`, `-w`, `--prime-*` | same meaning as GPRSV_K |
+- 默认独立模式：正负号各一张位图，分别保留；`--sign both|plus|minus` 限定正负号
+  （默认 both）。`-s` 仍接受，等价于默认。
+- `--paired/--twin`：成对（孪生）模式，只有两个符号都没有小因子时 n 才保留。孪生搜索需要
+  `3 | k`（当 `3 ∤ 底数` 时），否则 p=3 会删掉全部指数——程序会直接拒绝并说明。
+- `-p/-P`：测试的质数区间，`pmin < p <= pmax`（与 GPRSV 相同）。
+- `-i` 续筛、`-o` 输出、`-I/-O` 因子文件、`-A` 只应用因子不筛、`-E` 另写 LLR/PFGW 可读
+  的完整表达式。
+- `--backend auto|walk|bsgs`、`--bsgs-m M`：算法与大步小步参数，默认 auto 按区间长度选
+  （4096 以内 64，32768 以内 128，262144 以内 256，再往上 512）。
+- `--threads/--blocks/-w/--prime-*` 与 GPRSV 相同。`--bsgs-m 1024` 需配 `--threads 128`。
+- `-4/-5/-6` 最低效率停机与 GPRSV 相同。
+- 输出文件已存在时拒绝覆盖（`-i` 续筛到新文件名）；避免误覆盖仍需保留的筛分文件。
 
-`--cpu-small-prime` (default 1e5) selects the primes handled on the host; the
-host path mirrors the GPU algorithm and can be forced for cross-checks with
-`--cpu-small-prime 1e12`.
+一个实际例子（k=1129、b=2、n=3500000..4000000、p<=1e10，独立模式）：
+500001 个指数里保留 30889 个候选，本机用时 2.5 分钟；同一区间切出 1 万个指数
+（3500000..3509999）与 srsieve2 的 generic 逻辑逐项相同（-1 号 275 个、+1 号 317 个）。
 
-An existing output file is never overwritten unless it is also the `-i` input,
-so a checkpoint that is still needed cannot be clobbered by accident. Output is
-written to a temporary file and renamed into place.
+## 为什么 k=1129 在成对模式下会被全部筛掉
 
-## Output format
+`p=3` 时：`1129 ≡ 1`，`2 ≡ -1 (mod 3)`。于是偶数 n 有 `3 | 1129*2^n-1`，奇数 n 有
+`3 | 1129*2^n+1`——每个 n 的两个符号里恰好有一个被 3 整除。成对模式要求两者同时无因子，
+自然一个都不剩。这是正确的数学结果，不是筛错；用默认的独立模式或 `--sign` 即可。
+一般结论：成对模式下若 `3 ∤ k` 且 `3 ∤ 底数`，必然全空（程序会提前报错）。
+
+## 输出格式
 
 ```text
 ABC 12345*2^$a+1 & 12345*2^$a-1 // GPRSV_N v1.1 sieved_to=10000000019 nmin=1000000 nmax=1099999 terms=637 signs=both
@@ -87,105 +79,77 @@ ABC 12345*2^$a+1 & 12345*2^$a-1 // GPRSV_N v1.1 sieved_to=10000000019 nmin=10000
 ...
 ```
 
-Paired-mode rows carry only `n` and the header has no `signs=` field. The header
-records `k`, the base, the exponent interval and the true sieve depth, and `-i`
-resumes from the header rather than from the file name.
+成对模式的行只有 `n`，头部没有 `signs=`。头部记录了 k、底数、指数区间和真实筛深，
+`-i` 续筛以文件头为准，不按文件名猜。`-E` 输出的是 `12345*2^1000103+1` 这种整行，
+可直接喂给 LLR/PFGW/PRST。
 
-## Algorithm
+## 算法
 
-1. The exponent interval is aligned to a multiple of `m`:
-   `base_n = (nmin/m)*m`, so `b^(base_n+i*m+j) = b^base_n * (b^m)^i * b^j`.
-2. For each prime `p`, with `f = b^-m` and `c = k^-1`, a hit requires
-   `b^j = c * f^(q+i)` (and its negation for the other sign). One Fermat
-   inversion of `b^m * k` yields both `f` and `c`.
-3. Each warp handles one prime: lane 0 does the exponentiation/inversion, and
-   the 32 lanes share the baby-step table build and the giant-step walk.
-4. Table entries are 32 bits (16-bit value fingerprint plus 16-bit baby index).
-   A fingerprint hit is verified by recomputing `b^j`, so truncation can never
-   remove a candidate. Duplicate baby values (small multiplicative order) are
-   chained through `next[]`, so every `j` remains reachable.
-5. Every hit checks whether the term itself equals `p` (for example
-   `2^13-1 = 8191`); such a term is not removed.
-6. `--backend walk` is the straightforward one-multiplication-per-exponent path,
-   used for very short intervals and as a cross-check of the BSGS kernel.
+1. 指数区间对齐到 m 的整数倍：`base_n = (nmin/m)*m`，于是
+   `b^(base_n+i*m+j) = b^base_n * (b^m)^i * b^j`。
+2. 每个素数 p 上，令 `f = b^-m`、`c = k^-1`，则命中条件变成
+   `b^j = c * f^(q+i) * ±1`。程序一次批量求逆得到 `f` 和 `c`（一次费马求逆），
+   再用大步小步：小步表 `{b^j}`（m 项、开放寻址、共享内存），大步走 `g *= f^32`。
+3. 每个 warp 处理一个素数：lane 0 做模幂/求逆，32 个 lane 分摊小步建表和大步搜索。
+4. 表项是 32 位（16 位指纹 + 16 位下标），命中后用重算 `b^j` 验证，因此截断不会误删候选；
+   小步值重复（底数阶很小）时用链式下标保证每个 j 都能被找到。
+5. 每个命中都检查“项本身等于 p”的情况（例如 `2^13-1 = 8191`），这类项不删。
+6. `p <= cpu_small_prime`（默认 1e5）由 CPU 处理；CPU 端同样有大步小步实现，可用
+   `--cpu-small-prime 1e12` 强制全 CPU 跑小范围做对照。
+7. `--backend walk` 是逐 n 的朴素实现（每步一次模乘），只用于很短的区间和交叉验证。
 
-## Paired mode and p=3
+## 速度（本机 RTX 4060 Laptop，Windows，sm_89）
 
-In paired mode a candidate survives only while both `k*b^n+1` and `k*b^n-1`
-are free of tested factors. If `3 ∤ k` and `3 ∤ b` then `b^n` runs through
-`{1,2} (mod 3)` (or is constantly 1), and one of the two signs is divisible by
-3 for **every** `n`. A twin search therefore needs `3 | k`. GPRSV_N rejects
-this configuration instead of returning an empty file.
+同一批测试：k=12345、b=2、n 从 1000000 起，成对模式；K 方向是 n=1000000、k 区间
+`[1000000001, 1000199999]`（10 万候选）。表中是墙钟时间（含质数生成）。
 
-```text
-$ GPRSV_N -k 1129 -b 2 -n 3500000 -N 4000000 --paired -P 1e10
-Fatal error: paired/twin mode can never leave a candidate: 3 divides neither k
-nor the base, so for every n one of k*b^n+1 and k*b^n-1 is divisible by 3. ...
-```
+每格是 2 次运行的中位数；测量时本机 BOINC 仍占用约 20% CPU（影响 K 方向的质数生成，
+所以 K 的绝对时间比空载时高约 20%）。两轮独立测量里 N 方向的时间非常稳定（±0.2%）。
 
-## Performance
-
-Measured on an RTX 4060 Laptop (Windows, sm_89), component versions as in this
-repository. Same candidate count (100,000) and same sieve depth; K direction is
-`n = 1e6` with `k ∈ [1000000001, 1000199999]`, N direction is `k = 12345` with
-`n` starting at 1e6. Wall time includes prime generation; medians of two runs.
-
-| p <= | GPRSV_K (1e5 k) | GPRSV_N (1e4 n) | GPRSV_N (1e5 n) | GPRSV_N (1e6 n) |
-| ---: | ---: | ---: | ---: | ---: |
+| 筛深 p<= | GPRSV_K（10 万 k） | GPRSV_N（1e4 个 n） | GPRSV_N（1e5 个 n） | GPRSV_N（1e6 个 n） |
+| --- | ---: | ---: | ---: | ---: |
 | 1e9  | 0.57 s | 2.9 s  | 4.5 s   | — |
 | 1e10 | 1.75 s | 24.1 s | 37.4 s  | 165 s |
 | 1e11 | 8.0 s  | 215 s  | —       | — |
 
-- Same candidate count and depth: the N direction costs 5–8x the K direction at
-  `p <= 1e9` and 14–27x at `p >= 1e10`; the gap grows with the interval length
-  (about 95x at 1e6 exponents).
-- For reference, CPU srsieve2 1.8.8 with 16 workers needs 32.8 s for the same
-  `k`, 1e5 exponents and `p <= 1e10` on **one** sign; GPRSV_N needs 37.4 s for
-  both signs, i.e. about 1.7x faster per sign.
-- `--backend walk` needs 6.1 s where BSGS needs 2.9 s at 1e4 exponents and
-  `p <= 1e9`; walk cost grows linearly with the interval while BSGS grows with
-  its square root.
+- 同样候选数、同样筛深下，N 方向比 K 方向慢约 5～8 倍（p<=1e9）到 14～27 倍（p>=1e10）；
+  L 越大差距越大（L=1e6 时约 95 倍）。这是“每个素数求一次离散对数”与“每个素数做一次
+  模逆”的差距，不是实现细节。
+- 作为对照，CPU 版 srsieve2 v1.8.8（16 workers）在同样的 k、10 万个 n、p<=1e10 上
+  **单符号**用时 32.8 s；GPRSV_N 一次同时处理正负两个符号用时 37.4 s，
+  折算单符号约快 1.7 倍。
+- `--backend walk`（逐 n 朴素实现）在 L=1e4、p<=1e9 上 6.1 s，BSGS 2.9 s（约 2.1 倍）。
+  walk 的代价随 L 线性增长，BSGS 只随 sqrt(L) 增长，所以区间越长 BSGS 优势越大：
+  按实测的 ~8e10 次模乘/秒推算，L=1e5、p<=1e10 的 walk 约需 550 s，而 BSGS 实测 37 s。
 
-## Validation
+## 验证
 
-See [VALIDATION.md](VALIDATION.md). Summary: 11 parameter sets match an
-independent Python reference implementation exactly; `walk`/`bsgs`/different
-`--bsgs-m`/host-only paths agree byte for byte up to `p <= 1e7`; resuming in two
-stages equals one full run; every reported factor was re-verified; and a
-`k=1129`, `n=3500000..3509999`, `p <= 1e10` slice matches srsieve2 1.8.8
-`-c` (generic logic) exactly for both signs.
+`validation/` 下记录本次正式化使用的检查：
 
-Sieve survivors are not primes. A survivor still needs a probable-prime test and
-an independent primality proof.
+- 11 组与独立 Python 参考实现的逐项对照（成对/独立、k=1、k 接近 2^61、底数 2/3/4/5/10/13、
+  nmin<m 的对齐情况等），幸存者集合完全一致。
+- `walk`/`bsgs`/不同 `--bsgs-m`/纯 CPU 路径互相逐字节一致（p<=1e7）。
+- 分段续筛（先筛到 1e6 再续到 1e7）与一次筛到 1e7 的最终文件逐字节相同。
+- `-O` 输出的每个因子用 Python `pow()` 独立复算，262/262 正确；`-I/-A` 回放得到同一幸存者表。
+- 大 n 抽查：k=1129、n=3500000..3509999、p<=1e10 与 srsieve2 v1.8.8 `-c`（generic logic）
+  逐项一致（-1 号 275、+1 号 317，差集为 0）。
+- 全区间 k=1129、n=3500000..4000000、p<=1e10 得到 30889 个候选（独立模式）。
 
-## Building
+## 限制
+
+- 只支持 `k*b^n±1`；不支持 `n!`/`n#`（用 GPRSV_K）。
+- 不支持多个 k 同时筛；每个 k 单独跑。
+- 不做代数因子分解（例如 k 是完全幂次时的代数因子），这类合数会留到 PRP 阶段被剔除，
+  不影响正确性，只多花一点检验时间。
+- 所有输出都是“未被 p<=pmax 整除的候选”，不是质数；PRP/证明仍由 GPRSV/GFPS/LLR/PFGW 完成。
+
+## 构建
 
 ```text
-GPRSV_N/scripts/build-linux.sh build/linux sm_89
-GPRSV_N\scripts\build-windows.bat build\windows sm_89
+nvcc -O3 -std=c++17 -arch=sm_89 --default-stream per-thread ^
+     -Xcompiler=/utf-8 -Xcompiler=/Zc:preprocessor -Xcompiler=/wd4038 ^
+     -o GPRSV_N.exe GPRSV_N_v1.1.cu
 ```
 
-Both scripts default to `sm_86 sm_89 sm_100 sm_120`. A CUDA 13.3 toolkit with a
-C++17 host compiler is required. The Windows build needs no extra libraries;
-Linux links `libdl` and uses static C++/CUDA runtimes in the release build. At
-run time GPRSV_N loads primesieve 12.x dynamically from the executable
-directory, `bin/lib/`, or the system loader path, and falls back to its built-in
-segmented/Miller-Rabin generator when the library is absent.
-
-## License
-
-GPL-2.0-or-later. GPRSV_N is derived from GPRSV, itself a CUDA
-port/reimplementation of the mtsieve `twinsieve` application (GPLv2-or-later).
-See [`LICENSE`](../LICENSE) and [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md).
-
-## 中文摘要
-
-GPRSV_N 固定 `k`、筛一段指数 `n`，是 GPRSV_K（原 GPRSV，固定 `n` 筛 `k`）的逆方向。
-每个素数 `p` 上要求的是 `b^n ≡ ±k^-1 (mod p)` 的离散对数，所以程序默认用大步小步
-（BSGS），每个素数约 `2*sqrt(区间长度)` 次模乘；直接逐 `n` 走一遍的 `--backend walk`
-只用于很短区间和交叉验证。同候选数、同筛深下比 GPRSV_K 慢 5～27 倍（见上表）。
-
-1.1 起默认是独立模式（正负号各自保留），孪生搜索要显式 `--paired`；成对模式在
-`3 ∤ k`、`3 ∤ 底数` 时会直接报错（否则 p=3 会删光全部指数）。输出带
-`sieved_to/nmin/nmax/terms` 头，可 `-i` 续筛，`-E` 可导出 LLR/PFGW 表达式。
-只支持 `k*b^n±1`，`n!`/`n#` 仍用 GPRSV_K。
+需要 `console_utf8.hpp`（与本目录一致）和运行期的 `primesieve.dll`。Linux/WSL 可用
+`-arch=sm_89` 直接构建，`lib/libprimesieve.so.12` 缺失时回退内置生成器。
