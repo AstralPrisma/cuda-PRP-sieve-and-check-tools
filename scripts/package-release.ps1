@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string]$SuiteVersion = "v2026.12.19.2",
+    [string]$SuiteVersion = "v2026.12.20",
     [string]$RawDirectory = (Join-Path $PSScriptRoot "..\release-assets\raw"),
     [string]$OutputDirectory = (Join-Path $PSScriptRoot "..\release-assets\packages"),
     [string]$BuildMetadataPath = "",
@@ -19,7 +19,7 @@ $versions = [ordered]@{
     GFPS = "4.11"
     GPRPS = "2.10"
     PRPS = "2.9"
-    GFPPS = "1.6"
+    GFPPS = "1.7"
     GFNSV = "1.6"
     GPRSV_K = "2.7"
     GPRSV_N = "1.4"
@@ -28,8 +28,8 @@ $versions = [ordered]@{
     GHCWPS = "2.0"
     CSPS = "1.5"
     CSSV = "1.5"
-    GFPDIVSV = "1.4"
-    GFPPSV = "1.0"
+    GFPDIVSV = "1.5"
+    GFPPSV = "1.1"
 }
 $selected = [ordered]@{}
 foreach ($tool in $Tools) { $selected[$tool] = $versions[$tool] }
@@ -247,7 +247,7 @@ try {
                     throw "Supporting file hash mismatch: $tool/$name"
                 }
             }
-            if ($tool -in @('GFPPS','GFPDIVSV','PRPS') -and $platform -eq 'linux') {
+            if ($tool -in @('GFPPS','GFPDIVSV','GFPPSV','PRPS') -and $platform -eq 'linux') {
                 $gmpSource = Join-Path $rawPath 'gmp-6.3.0.tar.xz'
                 if (-not [IO.File]::Exists($gmpSource) -or (Get-Sha256 $gmpSource) -ne 'a3c2b80201b89e68616f4ad30bc66aee4927c3ce50e33929ca819d5c43538898') { throw 'Missing or mismatched corresponding GMP source' }
                 [IO.File]::Copy($gmpSource, (Join-Path $licensesStage 'gmp-6.3.0.tar.xz'), $true)

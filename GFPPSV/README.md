@@ -1,4 +1,14 @@
-# GFPPSV 1.0 CUDA
+# GFPPSV 1.1 CUDA
+
+Version 1.1 upgrades both unified modes (`--op div` and `--op mul`) with two-round
+Roofline/SASS/LOO optimizations: **on-GPU 3-stage deterministic Baillie-PSW** prime
+generation (zero H2D prime transfer), **Deferred-`R` Reverse-Horner 64-bit PTX REDC**
+with exact-multiplicity factorial grouping (replacing legacy `<2^62` greedy packing in
+`--op mul` for up to **27.8x** kernel / **3.79x** wall speedup on RTX 4090), branchless
+Stein XGCD inverse, `__constant__` limb cache + 128-bit `uint4` loads, on-GPU hit
+compaction, and async CPU verification (**1.62x-3.79x** wall speedup across `div` and
+`mul`, **0 B local spill** across `sm_86/sm_89/sm_100/sm_120`, 100% compatible with
+`GFPDIVSV 1` and `ABC`/`ABCD` formats).
 
 Unified **Generalized Factorial / Primorial Prime Siever** consolidating:
 

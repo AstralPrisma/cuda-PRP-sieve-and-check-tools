@@ -10,6 +10,10 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <shellapi.h>
+#ifdef _MSC_VER
+#pragma comment(lib, "shell32.lib")
+#endif
 #endif
 
 #include "console_utf8.hpp"
@@ -188,6 +192,25 @@ int main(int argc, char** argv) {
     std::signal(SIGTERM, on_stop_signal);
 #ifdef _WIN32
     SetConsoleCtrlHandler(on_console_stop, TRUE);
+    std::vector<std::string> win_u8_args;
+    std::vector<char*> win_u8_ptrs;
+    {
+        int wargc = 0;
+        wchar_t** wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+        if (wargv) {
+            win_u8_args.reserve(static_cast<size_t>(wargc));
+            for (int wi = 0; wi < wargc; ++wi) {
+                int len = WideCharToMultiByte(CP_UTF8, 0, wargv[wi], -1, nullptr, 0, nullptr, nullptr);
+                std::string s(len > 1 ? static_cast<size_t>(len - 1) : 0, '\0');
+                if (len > 1) WideCharToMultiByte(CP_UTF8, 0, wargv[wi], -1, &s[0], len, nullptr, nullptr);
+                win_u8_args.push_back(std::move(s));
+            }
+            LocalFree(wargv);
+            for (auto& s : win_u8_args) win_u8_ptrs.push_back(&s[0]);
+            argc = static_cast<int>(win_u8_ptrs.size());
+            argv = win_u8_ptrs.data();
+        }
+    }
 #endif
 
     try {

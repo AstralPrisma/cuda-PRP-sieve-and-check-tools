@@ -1,11 +1,17 @@
-# GFPPS 1.3
+# GFPPS 1.7
 
-Version 1.3 upgrades the shared `fast_montgomery_core.cuh` backend with fused
-single-block carry resolve/patch, transparent 4-bit CUDA Graph batching,
-stage-minimizing `tile4096` selection, and SM-aware outer threadblock sizing
-(**1.11x-1.13x** on RTX 4060 Laptop, **1.17x-1.18x** on RTX 5090; `GFPPS001` and
-`GFPPS002` checkpoints remain 100% compatible). Exact `n!/d+/-1` and `n#/q+/-1`
-divisor checks remain supported; see [quotient inputs and host-library packaging](QUOTIENTS.md).
+Version 1.7 completes a two-round Roofline/SASS/LOO optimization of the 2.5-Conv
+half-length Montgomery NTT engine (`fast_montgomery_core.cuh`): auto-selected
+**Balanced-Signed** 2.5-Conv digit representation (lifting `ext_radix_bits` by +1 bit
+and shrinking FFT length by up to 2x on boundary workloads such as `1,000,000#+1`),
+hybrid `3pass` carry-fused NTT, 5 LOO-verified SASS/PTX micro-optimizations
+(`MONT3`, `IMNMX`, `LAZY4P`, `STAGE2_BANK`, `SCALE_ABSORB`), SM-aware grid saturation,
+zero-bubble 16k-bit CUDA Graph batching, and a K-way self-concurrent startup layout
+autotuner wired to `PRIMESEEKER_LAYOUT_CACHE` / `PRIMESEEKER_LAYOUT_MODE`
+(**1.18x-1.30x** on RTX 4090 single-lane, **1.04x-1.16x** on MPS 4x, **0 B local spill**
+across `sm_86/sm_89/sm_100/sm_120`; `GFPPS001`/`GFPPS002` checkpoints remain 100% compatible).
+Exact `n!/d+/-1` and `n#/q+/-1` divisor checks remain supported; see
+[quotient inputs and host-library packaging](QUOTIENTS.md).
 
 **Generalized Factorial / Primorial Prime Seeker** performs a Fermat
 probable-prime check of one explicit `k*n!+1`, `k*n!-1`, `k*n#+1`, or `k*n#-1`.

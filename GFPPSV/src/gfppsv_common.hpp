@@ -6,7 +6,7 @@
 
 namespace gfppsv {
 
-constexpr const char* APP_VERSION = "1.0";
+constexpr const char* APP_VERSION = "1.1";
 constexpr const char* APP_DATE = "Dec 2026";
 
 inline std::atomic<bool>& stop_flag() noexcept {

@@ -74,9 +74,28 @@ inline void validate_divisor(const Expression& e){
  }
 }
 inline cpp_int construct(const Expression& e,uint64_t max_bits,const Cancel& stop={}){
- validate_divisor(e);cpp_int a=base_product(e.n,e.family,max_bits+64,stop);
- if(a%e.divisor!=0)throw std::runtime_error("divisor does not divide the unscaled product exactly");
- cpp_int result=(a/e.divisor)*e.k+e.c;
+ validate_divisor(e);
+ cpp_int q;
+ if(e.divisor==1){
+  q=base_product(e.n,e.family,max_bits+64,stop);
+ }else if(e.family=='!'&&e.divisor<e.n){
+  // Avoid double full-bigint division: skip e.divisor directly in factorial factors!
+  if(e.n>2&&std::lgamma((long double)e.n+1)/std::log(2.L)>max_bits+1024)throw std::runtime_error("factorial exceeds supported bit limit");
+  std::vector<uint32_t> a;a.reserve(size_t(e.n));
+  for(uint32_t i=2;i<=e.n;++i){if((i&65535)==0)check_cancel(stop);if(i!=e.divisor)a.push_back(i);}
+  q=product_tree(a,0,a.size(),stop);
+ }else if(e.family=='#'){
+  auto a=factors(e.n,'#',stop);
+  auto it=std::lower_bound(a.begin(),a.end(),uint32_t(e.divisor));
+  if(it==a.end()||*it!=uint32_t(e.divisor))throw std::runtime_error("divisor does not divide the unscaled product exactly");
+  a.erase(it);
+  q=product_tree(a,0,a.size(),stop);
+ }else{
+  cpp_int a=base_product(e.n,e.family,max_bits+64,stop);
+  cpp_int rem;boost::multiprecision::divide_qr(a,cpp_int(e.divisor),q,rem);
+  if(rem!=0)throw std::runtime_error("divisor does not divide the unscaled product exactly");
+ }
+ cpp_int result=q*e.k+e.c;
  if(result<2)throw std::runtime_error("candidate must be at least 2");
  if(boost::multiprecision::msb(result)+9>max_bits)throw std::runtime_error("candidate exceeds supported bit limit");return result;
 }

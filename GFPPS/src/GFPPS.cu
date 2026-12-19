@@ -48,7 +48,7 @@ namespace gfpps {
 using boost::multiprecision::cpp_int;
 using fast_redc::ck;
 inline void cuda_check(cudaError_t e, const char* m) { fast_redc::ck(e, m); }
-constexpr char kVersion[]="1.5";
+constexpr char kVersion[]="1.7";
 constexpr uint32_t BITS=15, BASE=1u<<BITS, MASK=BASE-1;
 constexpr uint32_t P0=998244353, P1=1004535809;
 constexpr uint32_t MAX_LIMBS=1u<<20;
@@ -81,11 +81,14 @@ public:
         : eng_(modulus, witness, use_graphs, BITS, &stop_requested) {}
     int size() const { return eng_.size(); }
     const cpp_int& r() const { return eng_.r(); }
+    uint32_t pace_bits() const { return eng_.pace_bits(); }
     void set(const std::vector<uint32_t>& v) {
         if(v.size()!=size_t(eng_.size())) throw std::runtime_error("state limb count mismatch");
         eng_.set_canonical(from_limbs(v));
     }
     void step(bool multiply) { eng_.step(multiply); }
+    bool step64(bool multiply) { return eng_.step64(multiply); }
+    void pace() { eng_.pace(); }
     void check() { eng_.check(); }
     std::vector<uint32_t> get() { return limbs(eng_.get_ext_mont(), size_t(eng_.size())); }
     cpp_int decode() { return eng_.decode(); }
@@ -118,6 +121,7 @@ std::array<uint8_t,32> modulus_hash(const cpp_int& n) {
 }
 void append64(std::vector<uint8_t>& out,uint64_t x) { for(int j=0;j<8;++j) out.push_back(uint8_t(x>>(j*8))); }
 std::vector<uint8_t> checkpoint_data(const Expression& e,uint32_t witness,const cpp_int& n,
+                                    const std::array<uint8_t,32>& nh,
                                     uint64_t bits,uint64_t done,const std::vector<uint32_t>& v) {
     const bool quotient=e.divisor!=1;
     std::vector<uint8_t> out={'G','F','P','P','S','0','0',uint8_t(quotient?'2':'1')};
@@ -125,14 +129,15 @@ std::vector<uint8_t> checkpoint_data(const Expression& e,uint32_t witness,const 
     if(quotient)append64(out,e.divisor);
     for(uint64_t x:{uint64_t(e.c+1),uint64_t(witness),uint64_t(v.size()),
                     uint64_t(boost::multiprecision::msb(n)+1),bits,done}) append64(out,x);
-    auto nh=modulus_hash(n); out.insert(out.end(),nh.begin(),nh.end());
+    out.insert(out.end(),nh.begin(),nh.end());
     for(uint32_t x:v) for(int j=0;j<4;++j) out.push_back(uint8_t(x>>(j*8)));
     auto hash=digest(out); out.insert(out.end(),hash.begin(),hash.end()); return out;
 }
 void atomic_write(const std::filesystem::path& path,const std::vector<uint8_t>& data) {
     auto temp=path;
 #ifdef _WIN32
-    temp+=".tmp."+std::to_string(GetCurrentProcessId());
+    const unsigned long pid=GetCurrentProcessId();
+    temp+=".tmp."+std::to_string(pid);
 #else
     temp+=".tmp."+std::to_string(getpid());
 #endif
@@ -149,18 +154,31 @@ void atomic_write(const std::filesystem::path& path,const std::vector<uint8_t>& 
     if(ok) ok=fsync(fileno(f))==0;
 #endif
     if(std::fclose(f)!=0) ok=false;
-    if(!ok) throw std::runtime_error("checkpoint write/flush failed; previous checkpoint kept");
+    if(!ok) {
+        std::error_code ec; std::filesystem::remove(temp, ec);
+        throw std::runtime_error("checkpoint write/flush failed; previous checkpoint kept");
+    }
 #ifdef _WIN32
-    if(!MoveFileExW(temp.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))
+    bool moved=false;
+    for(int attempt=0;attempt<8;++attempt) {
+        if(MoveFileExW(temp.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)) { moved=true; break; }
+        Sleep(static_cast<DWORD>(5 + attempt * 10));
+    }
+    if(!moved) {
+        std::error_code ec; std::filesystem::remove(temp, ec);
         throw std::runtime_error("checkpoint replace failed; previous checkpoint kept");
+    }
 #else
-    if(std::rename(temp.c_str(),path.c_str())!=0) throw std::runtime_error("checkpoint replace failed");
+    if(std::rename(temp.c_str(),path.c_str())!=0) {
+        std::error_code ec; std::filesystem::remove(temp, ec);
+        throw std::runtime_error("checkpoint replace failed");
+    }
     auto parent=path.parent_path(); if(parent.empty()) parent=".";
     int fd=open(parent.c_str(),O_RDONLY|O_DIRECTORY); if(fd>=0){ fsync(fd); close(fd); }
 #endif
 }
 std::pair<uint64_t,std::vector<uint32_t>> read_checkpoint(const std::filesystem::path& path,
-        const Expression& e,uint32_t witness,const cpp_int& n,uint64_t bits,int m,const cpp_int& r) {
+        const Expression& e,uint32_t witness,const cpp_int& n,const std::array<uint8_t,32>& nh,uint64_t bits,int m,const cpp_int& r) {
     uint64_t size=std::filesystem::file_size(path);
     const bool quotient=e.divisor!=1;
     if(size!=(quotient?160:152)+uint64_t(m)*4 || m<1 || m>int(MAX_LIMBS)) throw std::runtime_error("checkpoint length/limb mismatch");
@@ -178,7 +196,7 @@ std::pair<uint64_t,std::vector<uint32_t>> read_checkpoint(const std::filesystem:
                        uint64_t(boost::multiprecision::msb(n)+1),bits})
         if(take64()!=want) throw std::runtime_error("checkpoint parameters do not match");
     uint64_t done=take64(); if(done>bits) throw std::runtime_error("checkpoint progress out of range");
-    auto nh=modulus_hash(n); if(!std::equal(nh.begin(),nh.end(),bytes.begin()+pos)) throw std::runtime_error("checkpoint modulus mismatch"); pos+=32;
+    if(!std::equal(nh.begin(),nh.end(),bytes.begin()+pos)) throw std::runtime_error("checkpoint modulus mismatch"); pos+=32;
     std::vector<uint32_t> v(m);
     for(auto& x:v) { x=0; for(int j=0;j<4;++j) x|=uint32_t(bytes[pos++])<<(j*8); if(x>=BASE) throw std::runtime_error("checkpoint digit out of range"); }
     cpp_int value=from_limbs(v); if(value>=n || (done==0 && value!=r%n)) throw std::runtime_error("checkpoint residue not canonical/initial");
@@ -196,16 +214,86 @@ void display_banner() {
     printf("%s\n","      `Y8bood8P'   Y8P o888o        Y8P o888o        Y8P o888o        Y8P 8''88888P'  Y8P      ");
     printf("%s\n","\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90\xE2\x95\x90");
     printf("%s\n","                        Generalized-Factorial / Primorial-Primes-Seeker                        ");
-    printf("%s\n","                              Version 1.5 CUDA by A.P. Dec 2026                              ");
+    printf("%s\n","                              Version 1.7 CUDA by A.P. Dec 2026                              ");
+}
+
+int run_selftest() {
+    struct TestCase { const char* expr; uint32_t witness; bool want_prp; };
+    const TestCase cases[] = {
+        {"1*11!+1", 2, true},
+        {"1*12!-1", 2, true},
+        {"1*11#+1", 2, true},
+        {"1*13#-1", 2, true},
+        {"170*2!+1", 2, true},   // 341 base-2 pseudoprime
+        {"1*27!+1", 2, true},    // known factorial prime
+        {"1*37#-1", 2, false},
+        {"1*100!+1", 3, false},
+        {"1*200!-1", 255, false},
+        {"1*500#+1", 2, false},
+        {"30!/7-1", 2, false},
+        {"100!/13+1", 5, false},
+        {"300#/17-1", 2, false},
+        {"1*600!+1", 2, false},  // ~4680 bits (exercises GPU Newton inverse + graphs4!)
+    };
+    size_t checks = 0;
+    for (const auto& tc : cases) {
+        Expression e = parse(tc.expr);
+        cpp_int n = modulus(e), exponent = n - 1;
+        uint64_t bits = boost::multiprecision::msb(exponent) + 1;
+        Montgomery gpu(n, tc.witness, true, 256);
+        for (uint64_t done = 0; done < bits; ++done)
+            gpu.step(boost::multiprecision::bit_test(exponent, static_cast<unsigned>(bits - 1 - done)));
+        cpp_int res = gpu.decode();
+        cpp_int exp_v = boost::multiprecision::powm(cpp_int(tc.witness), exponent, n);
+        if (res != exp_v)
+            throw std::runtime_error(std::string("GFPPS selftest residue mismatch on ") + tc.expr);
+        if ((res == 1) != tc.want_prp)
+            throw std::runtime_error(std::string("GFPPS selftest PRP verdict mismatch on ") + tc.expr);
+        // Also test checkpoint roundtrip (ext 15-bit radix) halfway through
+        if (bits >= 64) {
+            uint64_t half = bits / 2;
+            Montgomery g1(n, tc.witness, true, 256);
+            for (uint64_t d = 0; d < half; ++d) g1.step(boost::multiprecision::bit_test(exponent, static_cast<unsigned>(bits - 1 - d)));
+            auto ckpt_digits = g1.get();
+            Montgomery g2(n, tc.witness, false, 256);
+            g2.set(ckpt_digits);
+            for (uint64_t d = half; d < bits; ++d) g2.step(boost::multiprecision::bit_test(exponent, static_cast<unsigned>(bits - 1 - d)));
+            if (g2.decode() != exp_v)
+                throw std::runtime_error(std::string("GFPPS selftest checkpoint roundtrip mismatch on ") + tc.expr);
+        }
+        ++checks;
+    }
+    // Multi-pass large-modulus prefix checks covering om=1 (m=4096), om=3 (m=6144), om=5 (m=10240), top_fused & nb>1!
+    for (const char* big_expr : {"1*8000!+1", "1*10000!+1", "1*16000!+1"}) {
+        Expression e = parse(big_expr);
+        cpp_int n = modulus(e), exponent = n - 1;
+        uint64_t bits = boost::multiprecision::msb(exponent) + 1;
+        constexpr uint64_t prefix_bits = 64;
+        Montgomery gpu(n, 2, true, 256);
+        for (uint64_t d = 0; d < prefix_bits; ++d)
+            gpu.step(boost::multiprecision::bit_test(exponent, static_cast<unsigned>(bits - 1 - d)));
+        cpp_int res = gpu.decode();
+        cpp_int exp_v = boost::multiprecision::powm(cpp_int(2), exponent >> static_cast<unsigned>(bits - prefix_bits), n);
+        if (res != exp_v)
+            throw std::runtime_error(std::string("GFPPS multi-pass selftest mismatch on ") + big_expr);
+        ++checks;
+    }
+    std::cout << "GFPPS_SELFTEST_PASS cases=" << checks << " (signed/unsigned 2.5-conv, om=1/3/5 multi-pass, witnesses 2..255, quotient, checkpoint roundtrip)\n";
+    return 0;
 }
 
 int run(int argc,char** argv) {
     if(argc==2&&std::string(argv[1])=="--capabilities"){
-        std::cout<<"{\"program\":\"GFPPS\",\"version\":\"1.5\",\"features\":[\"gfpps-division-v1\"],\"checkpoints\":[\"GFPPS001\",\"GFPPS002\"]}\n";return 0;
+        std::cout<<"{\"program\":\"GFPPS\",\"version\":\""<<kVersion<<"\",\"features\":[\"gfpps-division-v1\",\"layout-cache-v2\"],\"checkpoints\":[\"GFPPS001\",\"GFPPS002\"]}\n";return 0;
+    }
+    if(argc==2&&std::string(argv[1])=="--version"){
+        std::cout<<"GFPPS "<<kVersion<<" CUDA (Dec 2026)\n";return 0;
+    }
+    if(argc==2&&std::string(argv[1])=="--selftest"){
+        return run_selftest();
     }
     std::string expression,checkpoint,stop_file; uint32_t witness=2; uint64_t max_bits=0,every=100000,progress=100000;
     bool resume=false,verify=false,graphs=true,print_residue=false,help=false,interval_given=false,inspect=false,print_value=false;
-    // Validated parallel NTT profile; the CLI can still override this limit.
     int blocks=256;
     for(int i=1;i<argc;++i) {
         std::string arg=argv[i];
@@ -224,6 +312,8 @@ int run(int argc,char** argv) {
         else if(arg=="--construct-only") inspect=true;
         else if(arg=="--print-value") print_value=true;
         else if(arg=="--force-ntt-blocks") { uint64_t v=number(next()); if(v<1||v>4096) throw std::runtime_error("blocks must be 1..4096"); blocks=int(v); }
+        else if(arg=="--version") { std::cout<<"GFPPS "<<kVersion<<" CUDA (Dec 2026)\n"; return 0; }
+        else if(arg=="--selftest") { return run_selftest(); }
         else if(arg=="-h" || arg=="--help") help=true;
         else throw std::runtime_error("unknown option: "+arg);
     }
@@ -235,11 +325,12 @@ int run(int argc,char** argv) {
                  <<"Factorial: 2<=d<n; primorial: prime q below its largest prime factor.\n"
                  <<"The sieve excludes q=2; explicit n#/2 checks detect even candidates.\n"
                  <<" --construct-only [--print-value] constructs exactly without using the GPU.\n"
-                 <<"Options: --witness 2..255 (default2), --max-bits N (0=full),\n"
+                 <<"Options: --witness 2..255 (default 2), --max-bits N (0=full),\n"
                  <<" --checkpoint FILE --checkpoint-every-bits N --resume-checkpoint,\n"
                  <<" --stop-file FILE requests a safe checkpoint and interruption.\n"
-                 <<" --progress-every-bits N (default100000) --force-ntt-blocks N --no-graphs,\n"
-                 <<" --verify-cpp-int (explicit, <=8192-bit N), --print-residue.\n"
+                 <<" --progress-every-bits N (default 100000) --force-ntt-blocks N --no-graphs,\n"
+                 <<" --verify-cpp-int (explicit, <=8192-bit N), --print-residue, --selftest, --version.\n"
+                 <<"Env: PRIMESEEKER_LAYOUT_CACHE=<file|dir>; PRIMESEEKER_LAYOUT_MODE=serial|mps\n"
                  <<"Fermat PRP only, not a primality proof. Independently verify important results.\n";
         return 0;
     }
@@ -265,15 +356,19 @@ int run(int argc,char** argv) {
     uint32_t g=std::gcd(witness,static_cast<uint32_t>(n%witness));
     if(g>1) { if(n==g) throw std::runtime_error("invalid witness: divisible by candidate");
         std::cout<<"gfpps-check: N="<<e.text()<<", result=COMPOSITE, factor="<<g<<"\n"; return 0; }
-    if(print_residue && nbits>8192) throw std::runtime_error("print-residue capped at8192bits");
+    if(print_residue && nbits>8192) throw std::runtime_error("print-residue capped at 8192 bits");
     uint64_t done=0;
     const auto path=std::filesystem::u8path(checkpoint);
+    const auto stop_path=stop_file.empty()?std::filesystem::path():std::filesystem::u8path(stop_file);
+    std::array<uint8_t,32> cached_nh{};
+    const bool need_nh=!checkpoint.empty();
+    if(need_nh) cached_nh=modulus_hash(n);
     std::vector<uint32_t> saved_digits;
     if(resume) {
-        const unsigned needed=boost::multiprecision::msb(n*witness)+1;
+        const unsigned needed=(witness==2u)?(nbits+1):(boost::multiprecision::msb(n*witness)+1);
         const int m=int((needed+BITS-1)/BITS);
         const cpp_int r=cpp_int(1)<<(BITS*m);
-        auto saved=read_checkpoint(path,e,witness,n,bits,m,r);
+        auto saved=read_checkpoint(path,e,witness,n,cached_nh,bits,m,r);
         done=saved.first; saved_digits=std::move(saved.second);
     } else if(!checkpoint.empty() && std::filesystem::exists(path)) {
         throw std::runtime_error("checkpoint exists; use --resume-checkpoint or another path");
@@ -287,21 +382,52 @@ int run(int argc,char** argv) {
         if(!checkpoint.empty()) {
             auto digits=gpu.get();
             if(from_limbs(digits)>=n) throw std::runtime_error("refusing noncanonical checkpoint");
-            atomic_write(path,checkpoint_data(e,witness,n,bits,done,digits));
+            atomic_write(path,checkpoint_data(e,witness,n,cached_nh,bits,done,digits));
             std::cout<<"checkpoint: saved, processed_bits="<<done<<", reason="<<reason<<"\n";
         }
     };
     if(!resume) save("initial");
     uint64_t start_done=done,limit=max_bits?std::min(bits,done+std::min(max_bits,bits-done)):bits;
     uint64_t last_saved=done,last_progress=done;
+    const uint64_t pace_step=std::max<uint64_t>(64, gpu.pace_bits());
+    uint64_t next_pace=done+pace_step;
+    // Pre-export exponent bits to compact uint64_t words for O(1) 64-bit run detection (n!+/-1 trailing 0/1 runs!)
+    std::vector<uint64_t> exp_words;
+    export_bits(exponent, std::back_inserter(exp_words), 64, false);
+    auto get_exp_bit=[&](uint64_t idx)->bool {
+        const uint64_t pos=bits-1-idx;
+        const size_t w=static_cast<size_t>(pos>>6);
+        return (w<exp_words.size()) && (((exp_words[w]>>(pos&63u))&1ull)!=0ull);
+    };
+    auto check_stop_file=[&]()->bool {
+        if(stop_file.empty()) return false;
+        std::error_code ec;
+        return std::filesystem::exists(stop_path, ec);
+    };
     auto exp_started=std::chrono::steady_clock::now();
     while(done<limit && !stop_requested.load(std::memory_order_relaxed)) {
-        if(!stop_file.empty()&&(done-start_done)%2048==0&&std::filesystem::exists(std::filesystem::u8path(stop_file))){stop_requested.store(true,std::memory_order_relaxed);break;}
-        gpu.step(boost::multiprecision::bit_test(exponent,static_cast<unsigned>(bits-1-done)));
-        ++done;
+        // Fast 64-bit constant run path when aligned on 64-bit exponent word boundary and >= 64 bits remain
+        const uint64_t rem_to_limit=limit-done;
+        const uint64_t pos=bits-1-done;
+        bool advanced64=false;
+        if(rem_to_limit>=64 && ((pos&63u)==63u) && (done+64<=next_pace)) {
+            const uint64_t next_prog_at=last_progress+progress;
+            const uint64_t next_ckpt_at=(!checkpoint.empty()&&every)?(last_saved+every):UINT64_MAX;
+            if(done+64<=next_prog_at && done+64<=next_ckpt_at) {
+                const uint64_t wval=exp_words[static_cast<size_t>(pos>>6)];
+                if((wval==0ull || wval==UINT64_MAX) && gpu.step64(wval!=0ull)) {
+                    done+=64;
+                    advanced64=true;
+                }
+            }
+        }
+        if(!advanced64) {
+            gpu.step(get_exp_bit(done));
+            ++done;
+        }
         const bool report_due=done-last_progress>=progress;
         const bool checkpoint_due=!checkpoint.empty() && every && done-last_saved>=every;
-        if((done-start_done)%16384==0 || done==limit || report_due || checkpoint_due) {
+        if(done==limit || report_due || checkpoint_due) {
             gpu.check();
             if(checkpoint_due) { save("periodic"); last_saved=done; }
             if(report_due || done==limit) {
@@ -311,9 +437,16 @@ int run(int argc,char** argv) {
                          <<", elapsed_s="<<seconds<<", eta_s="<<eta<<"\n";
                 last_progress=done;
             }
+            next_pace=done+pace_step;
+        } else if(done>=next_pace) {
+            // Zero-bubble double-buffered event pacing: keeps GPU 100% fed while polling stop_file/SIGINT!
+            gpu.pace();
+            next_pace=done+pace_step;
+            if(check_stop_file()) { stop_requested.store(true, std::memory_order_relaxed); break; }
         }
     }
-    gpu.check(); bool interrupted=stop_requested.load();
+    gpu.check();
+    const bool interrupted=stop_requested.load() && (done<bits);
     save(interrupted?"interrupt":done==bits?"complete":"partial");
     double elapsed=std::chrono::duration<double>(std::chrono::steady_clock::now()-exp_started).count();
     cpp_int residue=gpu.decode();

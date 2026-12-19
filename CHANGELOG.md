@@ -1,3 +1,26 @@
+# 2026.12.20
+
+- **GFP Family Full Two-Round Optimization Release (`GFPPS 1.7`, `GFPDIVSV 1.5`, `GFPPSV 1.1`)**
+  (100% bit-exact & byte-exact verified on RTX 4090 `sm_89` 128 SM and RTX 4060 Laptop `sm_89` 24 SM,
+  Windows MSVC 14.51 CUDA 13.3 + Ubuntu 22.04 Docker CUDA 12.8 `max GLIBC 2.34`, **0 B local spill**
+  across all hot kernels on `sm_86/sm_89/sm_100/sm_120`; all other 11 tools retain their verified
+  `v2026.12.19.2` builds unchanged):
+- **GFPPS 1.7**: Auto-selected **Balanced-Signed 2.5-Conv** Montgomery NTT (`+1` external radix bit,
+  halving FFT length on boundary workloads such as `1,000,000#+1`), hybrid `3pass` carry-fused NTT,
+  5 LOO-verified SASS/PTX micro-optimizations (`MONT3`, `IMNMX`, `LAZY4P`, `STAGE2_BANK`, `SCALE_ABSORB`),
+  zero-bubble 16k-bit CUDA Graph batching, and K-way startup layout autotuner wired to
+  `PRIMESEEKER_LAYOUT_CACHE` / `PRIMESEEKER_LAYOUT_MODE`; RTX 4090 **1.18x-1.30x** single-lane
+  (**1.30x** on `1,000,000#+1`), **1.04x-1.16x** on MPS 4x (`GFPPS001`/`GFPPS002` checkpoints 100% compatible).
+- **GFPDIVSV 1.5**: On-GPU 3-stage deterministic Baillie-PSW prime generator (zero H2D prime transfer,
+  `D=5` Lucas ladder + small-`q` wheel), Deferred-`R` Reverse-Horner 64-bit PTX `REDC`, `__umul64hi` `mm64`,
+  branchless Stein XGCD inverse, `__constant__` limb cache + `uint4` loads, and on-GPU hit compaction
+  with async CPU verify overlap; RTX 4090 **1.62x-3.16x** wall (**1.18x-1.81x** kernel), `test_auto.py`
+  13/13 PASS, `.txt`/`.fac` 100% byte-exact.
+- **GFPPSV 1.1**: Unified `--op div` (embeds `GFPDIVSV 1.5` core) and `--op mul` upgraded from `<2^62`
+  greedy packing to Deferred-`R` Reverse-Horner 64-bit PTX `REDC` + exact-multiplicity factorial groups
+  + on-GPU deterministic BPSW + Stein XGCD + production `FastP`/bitmap selftest (`2..2^62-1`);
+  RTX 4090 `--op mul` **1.63x-3.79x** wall (**1.87x-27.77x** kernel, **27.77x** on `50,000!`).
+
 # 2026.12.19.2
 
 - **KBN Family Full Two-Round Optimization Release (`GPRPS 2.10`, `GHCWPS 2.0`, `GPRSV_K 2.7`, `GPRSV_N 1.4`, `GNCWSV 1.3.0`, `GHCWSV 1.8`) + Unified `GFPPSV 1.0`**

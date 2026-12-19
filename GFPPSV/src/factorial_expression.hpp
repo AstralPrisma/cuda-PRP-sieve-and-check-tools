@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Shared exact construction for GFPPS and the independent single-factor sieve.
+// Shared exact construction for GFPPS, GFPDIVSV, and GFPPSV.
 #pragma once
+#include "gfp_fast_mul_cpu.hpp"
 #include <boost/multiprecision/cpp_int.hpp>
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <regex>
 #include <stdexcept>
 #include <string>
 #include <vector>
-#include <cmath>
 namespace gfpps_model {
 using boost::multiprecision::cpp_int;
 using Cancel=std::function<bool()>;
@@ -44,13 +45,16 @@ inline std::vector<uint32_t> factors(uint64_t n,char family,const Cancel& stop={
  std::vector<uint32_t> out;
  if(family=='!'){out.reserve(size_t(n));for(uint32_t i=2;i<=n;++i){if((i&65535)==0)check_cancel(stop);out.push_back(i);}}
  else{
-  std::vector<bool> composite(size_t(n)+1,false);
-  for(uint32_t i=2;i<=n;++i){if((i&65535)==0)check_cancel(stop);if(!composite[i]){out.push_back(i);if(uint64_t(i)*i<=n)for(uint64_t j=uint64_t(i)*i;j<=n;j+=i)composite[size_t(j)]=true;}}
+  std::vector<uint8_t> composite(size_t(n)+1,0);
+  for(uint32_t i=2;i<=n;++i){if((i&65535)==0)check_cancel(stop);if(!composite[i]){out.push_back(i);if(uint64_t(i)*i<=n)for(uint64_t j=uint64_t(i)*i;j<=n;j+=i)composite[size_t(j)]=1;}}
  }return out;
 }
 inline cpp_int product_tree(const std::vector<uint32_t>& a,size_t lo,size_t hi,const Cancel& stop={}){
- check_cancel(stop);if(hi-lo<32){cpp_int v=1;for(size_t i=lo;i<hi;++i)v*=a[i];return v;}
- size_t mid=lo+(hi-lo)/2;cpp_int left=product_tree(a,lo,mid,stop),right=product_tree(a,mid,hi,stop);return left*right;
+ check_cancel(stop);
+ if(hi-lo<32){cpp_int v=1;for(size_t i=lo;i<hi;++i)v*=a[i];return v;}
+ size_t mid=lo+(hi-lo)/2;
+ cpp_int left=product_tree(a,lo,mid,stop),right=product_tree(a,mid,hi,stop);
+ return gfp_cpu::fast_mul_cpu(left,right);
 }
 inline cpp_int base_product(uint64_t n,char family,uint64_t max_bits,const Cancel& stop={}){
  if(family=='!'&&n>2&&std::lgamma((long double)n+1)/std::log(2.L)>max_bits+1024)throw std::runtime_error("factorial exceeds supported bit limit");
@@ -61,19 +65,26 @@ inline void validate_divisor(const Expression& e){
  if(e.divisor==1)return;
  if(e.divisor<2||e.divisor>=e.n)throw std::runtime_error("requires 2<=divisor<n");
  if(e.family=='#'){
-  // q=2 is accepted for explicit diagnostic checks. The search sieve excludes
-  // it because n#/2 +/- 1 is even (apart from tiny exceptional candidates).
   if(!prime32(uint32_t(e.divisor)))throw std::runtime_error("primorial removal requires a prime divisor");
   uint64_t largest=e.n;while(largest>=2&&!prime32(uint32_t(largest)))--largest;
   if(e.divisor>=largest)throw std::runtime_error("the largest primorial factor is excluded");
  }
 }
 inline cpp_int construct(const Expression& e,uint64_t max_bits,const Cancel& stop={}){
- validate_divisor(e);cpp_int a=base_product(e.n,e.family,max_bits+64,stop);
- if(a%e.divisor!=0)throw std::runtime_error("divisor does not divide the unscaled product exactly");
- cpp_int result=(a/e.divisor)*e.k+e.c;
+ validate_divisor(e);
+ if(e.family=='!'&&e.n>2&&std::lgamma((long double)e.n+1)/std::log(2.L)>max_bits+1088)
+  throw std::runtime_error("factorial exceeds supported bit limit");
+ auto a=factors(e.n,e.family,stop);
+ if(e.divisor>1){
+  auto it=std::find(a.begin(),a.end(),uint32_t(e.divisor));
+  if(it==a.end())throw std::runtime_error("divisor does not divide the unscaled product exactly");
+  a.erase(it);
+ }
+ cpp_int q=product_tree(a,0,a.size(),stop);
+ cpp_int result=q*e.k+e.c;
  if(result<2)throw std::runtime_error("candidate must be at least 2");
- if(boost::multiprecision::msb(result)+9>max_bits)throw std::runtime_error("candidate exceeds supported bit limit");return result;
+ if(boost::multiprecision::msb(result)+9>max_bits)throw std::runtime_error("candidate exceeds supported bit limit");
+ return result;
 }
 inline std::vector<uint32_t> divisors(uint64_t n,char family,uint64_t low,uint64_t high){
  if(n<3||n>10000000||low<2||high>=n||low>high)throw std::runtime_error("invalid divisor search bounds");

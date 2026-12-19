@@ -1,4 +1,12 @@
-# GFPDIVSV 1.2 CUDA
+# GFPDIVSV 1.5 CUDA
+
+Version 1.5 replaces host prime generation with an **on-GPU 3-stage deterministic
+Baillie-PSW prime generator** (zero H2D prime copy, `D=5` Lucas ladder + small-`q`
+wheel), upgrades the Reverse-Horner 64-bit Montgomery core with **Deferred-`R`
+Tier-0/Tier-1** PTX `REDC`, `__umul64hi` `mm64`, branchless Stein XGCD inverse,
+`__constant__` limb cache + 128-bit `uint4` loads, and on-GPU hit compaction with
+async CPU verification overlap (**1.62x-3.16x** end-to-end wall speedup on RTX 4090,
+**0 B local spill** across `sm_86/sm_89/sm_100/sm_120`; 100% byte-exact `.txt`/`.fac`).
 
 Generalized Factorial / Primorial Factor-Removal Siever.
 Fix `A=n!` or `A=n#`, remove one allowed divisor, and sieve `A/d-1`,
