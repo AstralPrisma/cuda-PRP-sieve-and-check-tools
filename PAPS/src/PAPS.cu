@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// PAPS v1.1 — Prime Arithmetic Progression Search (1.0-Conv Sparse Trinomial GPU Fermat PRP & Built-in Prover)
+// PAPS v1.2.1 — Prime Arithmetic Progression Search (1.0-Conv Sparse Trinomial GPU Fermat PRP & Built-in Prover)
 // Supports Proth 50%, BLS N-1 Theorem 5 (33.3%), LLR / Morrison N+1 50%, BLS N+1 Theorem 19 (33.3%), and K-P (30.5%).
 #include "console_utf8.hpp"
 #include "paps_engine.cuh"
@@ -36,7 +36,7 @@
 
 namespace {
 
-constexpr const char* kPapsVersion = "1.2";
+constexpr const char* kPapsVersion = "1.2.1";
 constexpr const char* kPapsDate = "2026-12";
 constexpr char kCkptMagic[8] = {'P','A','P','S','0','0','0','1'};
 constexpr uint32_t kCkptVersion = 1u;
@@ -247,6 +247,7 @@ struct RunOptions {
     uint32_t stop_after_bits = 0u;
     bool skip_small_div = false; // for selftest to force GPU execution even on composites with small factors!
     int force_g = 0;
+    int force_fold_blk = 0;
 };
 
 struct CheckResult {
@@ -454,7 +455,7 @@ CheckResult check_trinomial_gpu(const paps::Trinomial& tr_in, const RunOptions& 
         throw std::runtime_error("Cannot build 1.0-Conv PAPS plan for: " + tr.to_string());
     }
     paps_gpu::PapsGpuEngine eng;
-    eng.init(plan, opt.allow_autotune, true, opt.quiet, stream);
+    eng.init(plan, opt.allow_autotune, true, opt.quiet, stream, opt.force_fold_blk);
     res.g = eng.plan.g; res.active = eng.plan.active; res.len = eng.plan.len; res.t_steps = eng.plan.t_steps;
 
     const paps::cpp_int N = tr.to_cpp_int();
@@ -986,6 +987,92 @@ bool run_selftest(cudaStream_t stream) {
         }
         ++passed;
         std::cout << "  [PASS] Checkpoint 3-segment save/resume (Stage1+Stage2+witness recompute) -> " << p3.verdict << "\n";
+    }
+
+    // Part 4: Multi-block (nb >= 4, fold_blk=128) t >= 3 Decoupled Lookback Regression Suite
+    // Catches cross-step DLB tag-bank aliasing (v1.2 bug where t >= 3 collided s=2 with s=0, s=3 with s=1)!
+    {
+        ++total;
+        paps::Trinomial tr_mb3;
+        if (!paps::Trinomial::parse("5*2^16384+2749*2^5800-1", tr_mb3)) {
+            std::cerr << "[FAIL] parse multi-block t=3 prime\n"; return false;
+        }
+        RunOptions ro{};
+        ro.prove_auto = true; ro.auto_proth_witness = true;
+        ro.allow_autotune = false; ro.quiet = true; ro.force_fold_blk = 128;
+        const auto r1 = check_trinomial_gpu(tr_mb3, ro, stream);
+        const auto r2 = check_trinomial_gpu(tr_mb3, ro, stream);
+        const int nb_final = (r1.active + 127) / 128;
+        if (r1.t_steps != 3 || nb_final < 4 ||
+            r1.verdict != "PROVED_PRIME(BLS-N+1)" || r2.verdict != "PROVED_PRIME(BLS-N+1)" ||
+            r1.res64 != r2.res64) {
+            std::cerr << "[FAIL] Multi-block t=3 prime regression: t=" << r1.t_steps
+                      << " nb=" << nb_final << " r1=" << r1.verdict << "(" << r1.res64
+                      << ") r2=" << r2.verdict << "(" << r2.res64 << ")\n";
+            return false;
+        }
+        ++passed;
+        std::cout << "  [PASS] Multi-block t=3 (nb=" << nb_final << ", fb=128) 5*2^16384+2749*2^5800-1 -> "
+                  << r1.verdict << " x2 res64=" << r1.res64 << "\n";
+    }
+    {
+        struct MbSquaringCase { const char* name; const char* expr; int expect_t; };
+        const MbSquaringCase mb_cases[] = {
+            {"Multi-block t=4 (+,+) 16384b", "31*2^16384+43*2^5050+1", 4},
+            {"Multi-block t=4 (-,-) 16384b", "31*2^16384-43*2^5050-1", 4},
+            {"Multi-block t=5 (+,+) 16384b", "31*2^16384+43*2^3900+1", 5},
+        };
+        constexpr int kSqSteps = 256;
+        for (const auto& tc : mb_cases) {
+            ++total;
+            paps::Trinomial tr;
+            if (!paps::Trinomial::parse(tc.expr, tr)) {
+                std::cerr << "[FAIL] parse " << tc.expr << "\n"; return false;
+            }
+            paps_gpu::PapsPlan plan;
+            if (!paps_gpu::select_paps_plan(tr, plan)) {
+                std::cerr << "[FAIL] select_paps_plan " << tc.expr << "\n"; return false;
+            }
+            const int nb_final = (plan.active + 127) / 128;
+            if (plan.t_steps != tc.expect_t || nb_final < 4) {
+                std::cerr << "[FAIL] " << tc.name << ": expected t=" << tc.expect_t
+                          << ", nb>=4; got t=" << plan.t_steps << ", nb=" << nb_final << "\n";
+                return false;
+            }
+            paps_gpu::PapsGpuEngine eng;
+            eng.init(plan, false, false, true, stream, 128);
+            if (eng.fold_blk_limbs != 128) {
+                std::cerr << "[FAIL] " << tc.name << ": fold_blk_limbs=" << eng.fold_blk_limbs << " != 128\n";
+                return false;
+            }
+            const paps::cpp_int N = tr.to_cpp_int();
+            std::vector<int32_t> h_init;
+            paps_gpu::cpp_int_to_balanced_limbs(
+                paps_gpu::encode_small_to_mont_centered(5ULL, eng.plan, N),
+                eng.plan.active, eng.plan.g, h_init);
+            // Reference CPU: 5^(2^kSqSteps) mod N
+            paps::cpp_int ref = 5 % N;
+            for (int k = 0; k < kSqSteps; ++k) ref = (ref * ref) % N;
+
+            // Run twice on GPU (exercising multi-block DLB across kSqSteps iterations & determinism)
+            for (int rep = 0; rep < 2; ++rep) {
+                eng.upload_digits(h_init, eng.digits_i32, stream);
+                for (int k = 0; k < kSqSteps; ++k) {
+                    eng.launch_square(eng.digits_i32, eng.digits_i32, stream);
+                }
+                const paps::cpp_int got = eng.decode_mont_to_canonical(eng.digits_i32, N, stream);
+                if (got != ref) {
+                    std::cerr << "[FAIL] " << tc.name << " rep=" << rep
+                              << " GPU vs CPU bit-exact mismatch! got64=" << hex_u64(low64_cpp_int(got))
+                              << " ref64=" << hex_u64(low64_cpp_int(ref)) << "\n";
+                    return false;
+                }
+            }
+            ++passed;
+            std::cout << "  [PASS] " << std::left << std::setw(30) << tc.name
+                      << " t=" << plan.t_steps << " nb=" << nb_final
+                      << " 256sq x2 == CPU exact chk64=" << hex_u64(low64_cpp_int(ref)) << "\n";
+        }
     }
 
     std::cout << "=== PAPS Self-Test COMPLETE: " << passed << "/" << total << " PASSED ===\n";

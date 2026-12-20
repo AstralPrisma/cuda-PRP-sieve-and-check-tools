@@ -1,3 +1,12 @@
+## v2026.12.21.1 (2026-12-21)
+
+- **Critical Correctness Fix (`PAPS 1.2 -> 1.2.1`)**:
+  - Fixed a silent carry-corruption race in `paps_engine.cuh` affecting all GPUs (`sm_86`/`sm_89`/`sm_100`/`sm_120`) whenever `t_steps >= 3` and `nb >= 2`: Decoupled Lookback allocated `kMaxDlbSlots = 16` independent `dlb_tickets[s]` counters but only 2 `dlb_tags` banks indexed by `s & 1`, causing step `s=2` to collide with step `s=0`'s same-generation tag (and `s=3` with `s=1`).
+  - Expanded `dlb_tags` to `dlb_tag_banks = max(2, plan.t_steps)` across both the primary work slab and multi-stream autotune slabs, switched `launch_multistep_fold_on` to dedicated `tags + s * tag_stride`, added `1 <= t_steps <= kMaxDlbSlots` validation, and audited `dlb_resolve_cta` / `u_pong` aliasing / `load_window8_ldg` lifetimes across `t = 2..5`.
+  - Hardened `--selftest` from `37/37` to **`41/41`** with forced `fold_blk=128` (`nb=6 >= 4`) multi-block `t=3` (`5*2^16384+2749*2^5800-1` `PROVED_PRIME(BLS-N+1)` x2) and `t=4 (+,+)`, `t=4 (-,-)`, `t=5 (+,+)` 256-squaring GPU vs CPU `cpp_int` bit-exact regressions.
+  - Verified bit-exact across RTX 4060 `sm_89`, RTX 5090 `sm_89`, RTX 5090 `sm_120`, and `-DPAPS_OPT_DLB_RESOLVE=0` reference builds on 1.1M-digit `t=2`, `t=3`, `t=4` workloads + `compute-sanitizer --tool memcheck` **0 errors** on RTX 5090.
+- All other 15 tools (including `PAPSV 1.4`) remain unchanged from `v2026.12.21`.
+
 # 2026.12.21
 
 - **New Prime Arithmetic Progression Toolchain (`PAPS 1.2` + `PAPSV 1.4`)**

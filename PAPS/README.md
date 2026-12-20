@@ -1,4 +1,4 @@
-# Prime Arithmetic Progression Search (PAPS 1.2)
+# Prime Arithmetic Progression Search (PAPS 1.2.1)
 
 CUDA 1.0-Convolution sparse trinomial Fermat PRP checker and built-in deterministic primality prover for numbers of the form
 
@@ -19,7 +19,7 @@ and collapsed base-2 Proth/Riesel expressions `k1 * 2^n1 ± 1`, designed for mil
 ## Quick Start
 
 ```sh
-# Built-in 37-case arithmetic, checkpoint, and prover selftest
+# Built-in 41-case arithmetic, multi-block t>=3 DLB, checkpoint, and prover selftest
 ./PAPS_sm_89 --selftest
 
 # Check a single AP-3 candidate with atomic checkpointing and deterministic proof on PRP hit

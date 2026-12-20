@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// PAPS v1.1 — Zero-Spill 1.0-Conv Multi-Step Sparse Trinomial Montgomery REDC GPU Engine
+// PAPS v1.2.1 — Zero-Spill 1.0-Conv Multi-Step Sparse Trinomial Montgomery REDC GPU Engine
 // Round-1 Architecture (synthesizing all 6 orthogonal audits):
 //   - Clean paps_ntt_core.cuh (0 dead gprps_fast kernels, 5x faster build)
 //   - Pre-signed reversed scalar K1/K2 + mad.wide.s32 + aligned int4 loads/stores (STACK=0, L/SL=0, CALL=0!)
@@ -2054,10 +2054,10 @@ struct PapsGpuEngine {
     int64_t* block_cin = nullptr;
     int32_t* d_adj_sign = nullptr;
 
-    // Decoupled Lookback persistent state (max 16 step slots, 0 memset per iteration!)
+    // Decoupled Lookback persistent state (max 16 step slots, 1 dedicated tag bank per step, 0 memset per iteration!)
     static constexpr int kMaxDlbSlots = 16;
     uint64_t* dlb_tickets = nullptr;
-    uint64_t* dlb_tags = nullptr;     // kMaxDlbSlots * max_nb (wait: 2 ping-pong tag sets suffice since steps are serial!)
+    uint64_t* dlb_tags = nullptr;     // dlb_tag_banks * max_nb_alloc, where dlb_tag_banks = max(2, plan.t_steps)
     FastCarryMap* dlb_agg = nullptr;
     FastCarryMap* dlb_inc = nullptr;
     int max_nb_alloc = 1;
@@ -2138,8 +2138,8 @@ struct PapsGpuEngine {
                 const bool is_last = (s == pl.t_steps - 1);
                 int32_t* dst = is_last ? dst_digits : cur_out;
                 const int nb = std::max(1, (lout + BL - 1) / BL);
-                // Alternate tag banks (slot s uses tags + (s & 1) * tag_stride, own ticket[s])
-                DlbState dlbs{tickets + s, tags + static_cast<size_t>(s & 1) * tag_stride,
+                // Dedicated tag bank per step s (slot s uses own ticket[s] and own tags[s * tag_stride ..])
+                DlbState dlbs{tickets + s, tags + static_cast<size_t>(s) * tag_stride,
                               agg, inc, make_fast_div_small(static_cast<uint32_t>(nb))};
                 if (is_last && sub_arr != nullptr) {
                     paps_step_fold_kernel<BL, true, UseDlb><<<nb, TH, 0, stream>>>(
@@ -2181,8 +2181,12 @@ struct PapsGpuEngine {
     }
 
     void init(const PapsPlan& pl, bool allow_autotune = true, bool cache_allowed = true,
-              bool quiet = false, cudaStream_t stream = nullptr) {
+              bool quiet = false, cudaStream_t stream = nullptr, int force_fold_blk = 0) {
         release();
+        if (pl.t_steps < 1 || pl.t_steps > kMaxDlbSlots) {
+            throw std::runtime_error("Unsupported PAPS t_steps=" + std::to_string(pl.t_steps) +
+                                     " (max " + std::to_string(kMaxDlbSlots) + ")");
+        }
         plan = pl;
         fp = plan.make_fold_params();
 
@@ -2226,8 +2230,9 @@ struct PapsGpuEngine {
         const size_t sz_bm   = align256(static_cast<size_t>(max_nb_alloc) * sizeof(FastCarryMap));
         const size_t sz_bc   = align256(static_cast<size_t>(max_nb_alloc) * sizeof(int64_t));
         const size_t sz_sg   = align256(sizeof(int32_t));
+        const int dlb_tag_banks = std::max(2, plan.t_steps);
         const size_t sz_tkt  = align256(static_cast<size_t>(kMaxDlbSlots) * sizeof(uint64_t));
-        const size_t sz_tag  = align256(2u * static_cast<size_t>(max_nb_alloc) * sizeof(uint64_t));
+        const size_t sz_tag  = align256(static_cast<size_t>(dlb_tag_banks) * static_cast<size_t>(max_nb_alloc) * sizeof(uint64_t));
         const bool alias_upong = (PAPS_OPT_ALIAS_UPONG != 0) && (max_len_ntt >= plan.max_step_len);
         const size_t slab_bytes = sz_dig + (alias_upong ? sz_step : (2u * sz_step)) + 2u * sz_r
                                 + 3u * sz_bm + sz_bc + sz_sg + sz_tkt + sz_tag;
@@ -2249,17 +2254,23 @@ struct PapsGpuEngine {
         cudaStream_t init_st = stream ? stream : cudaStreamPerThread;
         fast_redc::ck(cudaMemsetAsync(dlb_tickets, 0, sz_tkt, init_st), "dlb clr tkt");
         fast_redc::ck(cudaMemsetAsync(dlb_tags, 0, sz_tag, init_st), "dlb clr tag");
+        if (!stream) fast_redc::ck(cudaStreamSynchronize(init_st), "dlb init sync");
 
         // Build SM-relative candidate sets
         const std::string layout_mode = gprps_fast::detect_layout_mode();
         const bool is_mps = (layout_mode == "mps");
         const bool no_auto_env = (std::getenv("PAPS_NO_AUTOTUNE") && std::atoi(std::getenv("PAPS_NO_AUTOTUNE")) != 0);
         int forced_tl = 0, forced_fb = 0, forced_o3 = -1, forced_om = 0;
+        if (force_fold_blk == 128 || force_fold_blk == 256 || force_fold_blk == 512 || force_fold_blk == 1024) {
+            forced_fb = force_fold_blk;
+        }
         if (const char* ft = std::getenv("FAST_FORCE_TILE_LOG")) {
             int v = std::atoi(ft); if (v >= 9 && v <= 12) forced_tl = v;
         }
-        if (const char* ff = std::getenv("PAPS_FORCE_FOLD_BLK")) {
-            int v = std::atoi(ff); if (v == 128 || v == 256 || v == 512 || v == 1024) forced_fb = v;
+        if (forced_fb == 0) {
+            if (const char* ff = std::getenv("PAPS_FORCE_FOLD_BLK")) {
+                int v = std::atoi(ff); if (v == 128 || v == 256 || v == 512 || v == 1024) forced_fb = v;
+            }
         }
         if (const char* fo = std::getenv("PAPS_FORCE_OCC3")) forced_o3 = (std::atoi(fo) != 0) ? 1 : 0;
         if (const char* fom = std::getenv("PAPS_FORCE_OM")) {

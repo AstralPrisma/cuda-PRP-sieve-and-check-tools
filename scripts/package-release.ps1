@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string]$SuiteVersion = "v2026.12.21",
+    [string]$SuiteVersion = "v2026.12.21.1",
     [string]$RawDirectory = (Join-Path $PSScriptRoot "..\release-assets\raw"),
     [string]$OutputDirectory = (Join-Path $PSScriptRoot "..\release-assets\packages"),
     [string]$BuildMetadataPath = "",
@@ -30,7 +30,7 @@ $versions = [ordered]@{
     CSSV = "1.5"
     GFPDIVSV = "1.5"
     GFPPSV = "1.1"
-    PAPS = "1.2"
+    PAPS = "1.2.1"
     PAPSV = "1.4"
 }
 $selected = [ordered]@{}
