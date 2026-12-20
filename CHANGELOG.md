@@ -1,3 +1,23 @@
+# 2026.12.21
+
+- **New Prime Arithmetic Progression Toolchain (`PAPS 1.2` + `PAPSV 1.4`)**
+  (100% bit-exact & byte-exact verified on RTX 4090 `sm_89` 128 SM, RTX 4060 Laptop `sm_89` 24 SM,
+  and GWnum `CPU-PRP-checker` 64-bit Fermat residue cross-checks; Windows MSVC 19.51 CUDA 13.3 +
+  Ubuntu 22.04 Docker CUDA 12.8 `max GLIBC 2.34`, **0 B local spill** across all kernels on
+  `sm_86/sm_89/sm_100/sm_120`; all other 14 tools retain their verified `v2026.12.20` builds unchanged):
+- **PAPS 1.2**: 1.0-Conv sparse trinomial IBDWT NTT engine for `k1*2^n1 ± k2*2^n2 ± 1` (and collapsed
+  `k1*2^n1 ± 1`), unified 3-pass sliding-window CRT carry, `DLB=1` dynamic load balancing, lockfile-safe
+  `PRIMESEEKER_LAYOUT_MODE=mps` startup autotuner, `PAPS001` SHA-256 atomic checkpoints, and built-in
+  Proth/LLR/BLS deterministic prover (`--prove`). Verified **2.24x–2.47x** faster than `GFPPS 1.7`
+  (2.5-Conv) on 1.11M–1.50M digit AP-3 candidates (**75.5 cands/hr** at `MPS 6x` on RTX 4090, `η = 74.8%`;
+  `+24.1%` vs R0 on RTX 4060; `37/37` `--selftest` PASS; `t5k id=142810` proved in `22.7s` on 4090 / `36.4s` on 4060).
+- **PAPSV 1.4**: 2-Pass zero-write warp-lockstep pairing sieve (`O(M_p + ceil(M_p/512)*M_q)` per prime)
+  with 2-Word 4+4 Bloom filter and on-GPU 3-stage deterministic Baillie–PSW prime generator (`3..2^62-1`,
+  `< 1%` of 1 CPU core -> zero CPU bottleneck on RTX 4090/5090). Reaches **3.87M primes/s** (`1e10`) /
+  **3.68M primes/s** (`1e12`) on RTX 4090 (`19.4 min` to `1e11`, `2.85 hr` to `1e12` for 1.97M Batch-1 candidates).
+  Supports `Ctrl+C` (`SIGINT`/`SIGTERM`) atomic `.txt` pause, periodic `--save-sec 300` auto-save, and
+  seamless direct `.txt` `--resume` + `--pmax` extension with automatic dead `P/Q` compaction.
+
 # 2026.12.20
 
 - **GFP Family Full Two-Round Optimization Release (`GFPPS 1.7`, `GFPDIVSV 1.5`, `GFPPSV 1.1`)**

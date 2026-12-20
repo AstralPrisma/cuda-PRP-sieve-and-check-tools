@@ -78,6 +78,8 @@ try {
         "--start", "1", "--end", "32", "--terms", "4", "--step", "1", "--sign", "both",
         "--pmax", "10000", "--backend", "gpu", "--out", (Join-Path $scratch "cssv.txt")
     )
+    Invoke-Checked (Join-Path $binPath "PAPS_$Architecture.exe") @("--selftest")
+    Invoke-Checked (Join-Path $binPath "PAPSV_$Architecture.exe") @("--selftest")
     Write-Output "smoke tests passed for $Architecture"
 }
 finally {

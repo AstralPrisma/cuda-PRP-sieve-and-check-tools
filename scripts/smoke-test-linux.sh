@@ -61,4 +61,6 @@ test -s "${scratch}/gncwsv.txt"
 "${bin_dir}/CSPS_${arch}" --start 6 --terms 4 --step 1 --sign + --verify-cpp-int
 "${bin_dir}/CSSV_${arch}" --start 1 --end 32 --terms 4 --step 1 --sign both \
   --pmax 10000 --backend gpu --out "${scratch}/cssv.txt"
+"${bin_dir}/PAPS_${arch}" --selftest
+"${bin_dir}/PAPSV_${arch}" --selftest
 printf 'smoke tests passed for %s\n' "${arch}"

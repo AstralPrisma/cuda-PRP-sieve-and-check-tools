@@ -1,11 +1,11 @@
 [CmdletBinding()]
 param(
-    [string]$SuiteVersion = "v2026.12.20",
+    [string]$SuiteVersion = "v2026.12.21",
     [string]$RawDirectory = (Join-Path $PSScriptRoot "..\release-assets\raw"),
     [string]$OutputDirectory = (Join-Path $PSScriptRoot "..\release-assets\packages"),
     [string]$BuildMetadataPath = "",
-    [ValidateSet('GFPS','GPRPS','PRPS','GFPPS','GFNSV','GPRSV_K','GPRSV_N','GNCWSV','GHCWSV','GHCWPS','CSPS','CSSV','GFPDIVSV','GFPPSV')]
-    [string[]]$Tools = @('GFPS','GPRPS','PRPS','GFPPS','GFNSV','GPRSV_K','GPRSV_N','GNCWSV','GHCWSV','GHCWPS','CSPS','CSSV','GFPDIVSV','GFPPSV')
+    [ValidateSet('GFPS','GPRPS','PRPS','GFPPS','GFNSV','GPRSV_K','GPRSV_N','GNCWSV','GHCWSV','GHCWPS','CSPS','CSSV','GFPDIVSV','GFPPSV','PAPS','PAPSV')]
+    [string[]]$Tools = @('GFPS','GPRPS','PRPS','GFPPS','GFNSV','GPRSV_K','GPRSV_N','GNCWSV','GHCWSV','GHCWPS','CSPS','CSSV','GFPDIVSV','GFPPSV','PAPS','PAPSV')
 )
 
 $ErrorActionPreference = "Stop"
@@ -30,6 +30,8 @@ $versions = [ordered]@{
     CSSV = "1.5"
     GFPDIVSV = "1.5"
     GFPPSV = "1.1"
+    PAPS = "1.2"
+    PAPSV = "1.4"
 }
 $selected = [ordered]@{}
 foreach ($tool in $Tools) { $selected[$tool] = $versions[$tool] }
