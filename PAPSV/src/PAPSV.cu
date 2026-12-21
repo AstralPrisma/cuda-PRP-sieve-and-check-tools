@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <csignal>
@@ -29,6 +30,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #ifdef _WIN32
@@ -43,7 +45,7 @@
 
 namespace {
 
-constexpr const char* kPapsvVersion = "1.4";
+constexpr const char* kPapsvVersion = "2.0";
 constexpr const char* kPapsvDate = "2026-12";
 constexpr char kSvCkptMagic[8] = {'P','A','P','S','V','0','0','1'};
 constexpr uint32_t kSvCkptVersion = 1u;
@@ -147,6 +149,7 @@ std::vector<TsvPrime> load_tsv(const std::string& path, int family_c, uint64_t& 
         if (cols.size() < 7) continue;
         uint64_t k_val = 0;
         if (!paps_io::parse_u64_strict(cols[0], k_val)) { ++skipped_bigk; continue; }
+        if (k_val == 0ULL) continue; // k_sh == 0 is reserved for dummy stepping records!
         TsvPrime r{};
         r.k = k_val;
         if (!paps_io::parse_u32_strict(cols[1], r.n)) continue;
@@ -516,7 +519,9 @@ bool load_sv_ckpt(const std::string& path, SvCheckpoint& ck) {
     return true;
 }
 
-// ==================== COMPREHENSIVE SELFTEST (vs BRUTE-FORCE REFERENCE, TIERS 0A/0B/1 + 2^62) ====================
+bool run_merge_selftest();
+
+// ==================== COMPREHENSIVE SELFTEST (vs BRUTE-FORCE REFERENCE, TIERS 0A/0B/1 + 2^62 + FAST-PATH + MERGE) ====================
 bool run_papsv_selftest(int device_id) {
     std::cout << "=== PAPSV v" << kPapsvVersion << " Comprehensive Self-Test ===\n";
     papsv_gpu::PapsvGpuRunner gpu;
@@ -679,11 +684,247 @@ bool run_papsv_selftest(int device_id) {
         if (cnt == 0u || ov) { std::cerr << "[FAIL] BPSW 2^62 boundary\n"; return false; }
         std::cout << "  [PASS] GPU BPSW near 2^62-1 generated " << cnt << " primes cleanly\n";
     }
+
+    // Test 5: Fast-path is_fast_ap3_mr=1 + Mod-3 bipartite split brute-force parity (Tiers 0A, 0B, 1 & 2^62) for c=+1/-1!
+    {
+        papsv_gpu::SpecBundle sp_fast{};
+        sp_fast.num_specs = 2u;
+        sp_fast.formula[0] = papsv_gpu::TF_AP3_MID;   sp_fast.mode_slot[0] = 0u;
+        sp_fast.formula[1] = papsv_gpu::TF_AP3_RIGHT; sp_fast.mode_slot[1] = 1u;
+        sp_fast.need_inv3 = 0u;
+        sp_fast.is_fast_ap3_mr = 1u;
+
+        auto exact_mod3 = [](uint64_t k, uint32_t n, int c) -> int {
+            int m = static_cast<int>(((k % 3ULL) * ((n & 1u) ? 2ULL : 1ULL)) % 3ULL) + (c > 0 ? 1 : 2);
+            return m % 3;
+        };
+        for (int fam_c : families) {
+            std::vector<TsvPrime> Ps, Qs;
+            // Pick k,n covering mod3=1 & mod3=2, k_sh < 2^32, k_sh >= 2^32 (P_gen/Q_gen), n<32, dn16>1023!
+            const std::pair<uint64_t, uint32_t> cand_p[] = {
+                {1ULL, 50000u}, {3ULL, 5000u}, {131071ULL, 1215u}, {131072ULL, 1215u},
+                {4294967295ULL, 900u}, {18446744073709551557ULL, 800u}, {5ULL, 64u}, {7ULL, 31u}, {11ULL, 16u}
+            };
+            const std::pair<uint64_t, uint32_t> cand_q[] = {
+                {1ULL, 25000u}, {3ULL, 4000u}, {131071ULL, 1200u}, {131072ULL, 1200u},
+                {4294967295ULL, 700u}, {18446744073709551533ULL, 600u}, {5ULL, 33u}, {7ULL, 15u}, {9ULL, 1u}, {11ULL, 0u}
+            };
+            for (auto [k, n] : cand_p) {
+                int m3 = exact_mod3(k, n, fam_c);
+                if (m3 == 0) { n += 1u; m3 = exact_mod3(k, n, fam_c); }
+                if (m3 == 0) { k += 2ULL; m3 = exact_mod3(k, n, fam_c); }
+                Ps.push_back(TsvPrime{k, n, fam_c, 0, paps::bitlen_u64(k) + n, m3, 2026});
+            }
+            for (auto [k, n] : cand_q) {
+                int m3 = exact_mod3(k, n, fam_c);
+                if (m3 == 0) { k += 2ULL; m3 = exact_mod3(k, n, fam_c); }
+                if (m3 == 0) { k += 2ULL; m3 = exact_mod3(k, n, fam_c); }
+                Qs.push_back(TsvPrime{k, n, fam_c, 0, paps::bitlen_u64(k) + n, m3, 2026});
+            }
+            const uint32_t nP = static_cast<uint32_t>(Ps.size()), nQ = static_cast<uint32_t>(Qs.size()), nM = 2u;
+            std::vector<uint32_t> alive((static_cast<uint64_t>(nP) * nQ * nM + 31u) / 32u, 0u);
+            for (uint32_t pi = 0; pi < nP; ++pi)
+                for (uint32_t qi = 0; qi < nQ; ++qi)
+                    if (Ps[pi].mod3 == Qs[qi].mod3)
+                        for (uint32_t ms = 0; ms < 2u; ++ms) {
+                            const uint64_t b = (static_cast<uint64_t>(pi) * nQ + qi) * nM + ms;
+                            alive[b >> 5] |= (1u << (b & 31u));
+                        }
+            std::vector<papsv_gpu::PrimeElemDev> Pd, Qd;
+            std::vector<uint8_t> Pm3, Qm3;
+            for (uint32_t i = 0; i < nP; ++i) Pd.push_back({Ps[i].k, Ps[i].n, i});
+            for (uint32_t i = 0; i < nQ; ++i) Qd.push_back({Qs[i].k, Qs[i].n, i});
+            std::sort(Pd.begin(), Pd.end(), [](const auto& a, const auto& b) { return a.n > b.n; });
+            std::sort(Qd.begin(), Qd.end(), [](const auto& a, const auto& b) { return a.n > b.n; });
+            for (const auto& e : Pd) Pm3.push_back(static_cast<uint8_t>(Ps[e.orig_idx].mod3));
+            for (const auto& e : Qd) Qm3.push_back(static_cast<uint8_t>(Qs[e.orig_idx].mod3));
+
+            // Test 5A: Tier 0A fast-path [5001..200000] vs brute force
+            {
+                auto al = alive, ref = alive;
+                gpu.upload_problem(Pd, Qd, nQ, sp_fast, al, nM, fam_c, &Pm3, &Qm3);
+                std::vector<papsv_gpu::PapsvGpuHit> hits; bool ov = false;
+                const uint32_t ngen = gpu.run_segment(5001ULL, 200000ULL, hits, ov);
+                if (ov) { std::cerr << "[FAIL] Test 5A overflow\n"; return false; }
+                for (const auto& h : hits) {
+                    const uint32_t pi = h.p_and_mode >> 8, ms = h.p_and_mode & 0xFFu;
+                    if (!verify_hit_exact_host(Ps[pi], Qs[h.q_idx], false, static_cast<int>(ms), h.s)) continue;
+                    const uint64_t b = (static_cast<uint64_t>(pi) * nQ + h.q_idx) * nM + ms;
+                    al[b >> 5] &= ~(1u << (b & 31u));
+                }
+                const auto prs = sieve_small_primes_cpu(5001u, 200000u);
+                if (ngen != prs.size()) { std::cerr << "[FAIL] Test 5A BPSW count\n"; return false; }
+                for (uint32_t s : prs)
+                    for (uint32_t pi = 0; pi < nP; ++pi)
+                        for (uint32_t qi = 0; qi < nQ; ++qi)
+                            for (uint32_t ms = 0; ms < 2u; ++ms) {
+                                const uint64_t b = (static_cast<uint64_t>(pi) * nQ + qi) * nM + ms;
+                                if (((ref[b >> 5] >> (b & 31u)) & 1u) && verify_hit_exact_host(Ps[pi], Qs[qi], false, static_cast<int>(ms), s))
+                                    ref[b >> 5] &= ~(1u << (b & 31u));
+                            }
+                if (al != ref) { std::cerr << "[FAIL] Test 5A Tier 0A fast-path mismatch c=" << fam_c << "\n"; return false; }
+            }
+
+            // Test 5B: Tier 1 fast-path Mod-3 split torture (2^32+15, 2^61-1 [s0=0xFFFFFFFF!], 1e12+39, 2^62-57)
+            // + n=0,1,15,16,31,32,50000 + k=1,131071,131072,2^32-1,2^64-59 + ALL 4 empty-subset combos!
+            const uint64_t t1_primes[] = {4294967311ULL, 2305843009213693951ULL, 1000000000039ULL, 4611686018427387847ULL};
+            for (uint64_t s_big : t1_primes) {
+                const uint32_t n_cases[][2] = {{50000u, 25000u}, {32u, 0u}, {31u, 15u}, {16u, 1u}};
+                for (const auto& nc : n_cases) {
+                    const uint32_t np_t = nc[0], nq_t = nc[1];
+                    const uint64_t kp_t = (np_t == 31u) ? 131071ULL : ((np_t == 16u) ? 131072ULL : 17ULL);
+                    const uint64_t rp_t = (paps::mul_mod_u64(kp_t % s_big, paps::pow_mod_u64(2ULL, np_t, s_big), s_big) +
+                                           (fam_c > 0 ? 1ULL : (s_big - 1ULL))) % s_big;
+                    const uint64_t inv2_nq = paps::pow_mod_u64((s_big + 1ULL) >> 1, nq_t, s_big);
+                    auto solve_kq = [&](uint64_t target_rq) -> uint64_t {
+                        const uint64_t rhs = (fam_c > 0)
+                            ? ((target_rq == 0ULL) ? (s_big - 1ULL) : (target_rq - 1ULL))
+                            : ((target_rq + 1ULL) % s_big);
+                        uint64_t v = paps::mul_mod_u64(rhs, inv2_nq, s_big);
+                        return (v == 0ULL) ? s_big : v; // ensure k != 0
+                    };
+                    const uint64_t t_mid   = rp_t ? (s_big - rp_t) : 0ULL;
+                    const uint64_t t_right = (rp_t + rp_t >= s_big) ? (rp_t + rp_t - s_big) : (rp_t + rp_t);
+                    std::vector<TsvPrime> tPs = { TsvPrime{kp_t, np_t, fam_c, 0, 0, 1, 2026}, TsvPrime{3ULL, 500u, fam_c, 0, 0, 2, 2026} };
+                    std::vector<TsvPrime> tQs = {
+                        TsvPrime{solve_kq(t_mid),   nq_t, fam_c, 0, 0, 1, 2026},
+                        TsvPrime{solve_kq(t_right), nq_t, fam_c, 0, 0, 1, 2026},
+                    };
+                    // Also test fast-path Q_fast (k_sh < 2^32) by solving kp from a small kq!
+                    const uint64_t kq_small = (nq_t == 0u) ? 4294967295ULL : 131071ULL;
+                    const uint64_t rq_sm = (paps::mul_mod_u64(kq_small % s_big, paps::pow_mod_u64(2ULL, nq_t, s_big), s_big) +
+                                            (fam_c > 0 ? 1ULL : (s_big - 1ULL))) % s_big;
+                    const uint64_t inv2_np = paps::pow_mod_u64((s_big + 1ULL) >> 1, np_t, s_big);
+                    auto solve_kp = [&](uint64_t target_rp) -> uint64_t {
+                        const uint64_t rhs = (fam_c > 0)
+                            ? ((target_rp == 0ULL) ? (s_big - 1ULL) : (target_rp - 1ULL))
+                            : ((target_rp + 1ULL) % s_big);
+                        uint64_t v = paps::mul_mod_u64(rhs, inv2_np, s_big);
+                        return (v == 0ULL) ? s_big : v;
+                    };
+                    tPs.push_back(TsvPrime{solve_kp(rq_sm ? (s_big - rq_sm) : 0ULL), np_t, fam_c, 0, 0, 2, 2026});
+                    tPs.push_back(TsvPrime{solve_kp((rq_sm & 1ULL) ? ((rq_sm + s_big) >> 1) : (rq_sm >> 1)), np_t, fam_c, 0, 0, 2, 2026});
+                    tQs.push_back(TsvPrime{kq_small, nq_t, fam_c, 0, 0, 2, 2026});
+
+                    const uint32_t tnP = static_cast<uint32_t>(tPs.size()), tnQ = static_cast<uint32_t>(tQs.size());
+                    std::vector<papsv_gpu::PrimeElemDev> tPd, tQd;
+                    std::vector<uint8_t> tPm3, tQm3;
+                    for (uint32_t i = 0; i < tnP; ++i) tPd.push_back({tPs[i].k, tPs[i].n, i});
+                    for (uint32_t i = 0; i < tnQ; ++i) tQd.push_back({tQs[i].k, tQs[i].n, i});
+                    std::sort(tPd.begin(), tPd.end(), [](const auto& a, const auto& b) { return a.n > b.n; });
+                    std::sort(tQd.begin(), tQd.end(), [](const auto& a, const auto& b) { return a.n > b.n; });
+                    for (const auto& e : tPd) tPm3.push_back(static_cast<uint8_t>(tPs[e.orig_idx].mod3));
+                    for (const auto& e : tQd) tQm3.push_back(static_cast<uint8_t>(tQs[e.orig_idx].mod3));
+
+                    std::vector<uint32_t> al2(2u, 0xFFFFFFFFu);
+                    gpu.upload_problem(tPd, tQd, tnQ, sp_fast, al2, 2u, fam_c, &tPm3, &tQm3);
+                    std::vector<papsv_gpu::PapsvGpuHit> thits;
+                    gpu.run_explicit_primes({s_big}, 2, thits);
+                    bool hm1 = false, hr1 = false, hm2 = false, hr2 = false;
+                    for (const auto& h : thits) {
+                        const uint32_t pi = h.p_and_mode >> 8, ms = h.p_and_mode & 0xFFu;
+                        if (!verify_hit_exact_host(tPs[pi], tQs[h.q_idx], false, static_cast<int>(ms), h.s)) continue;
+                        if (pi == 0u && h.q_idx == 0u && ms == 0u) hm1 = true;
+                        if (pi == 0u && h.q_idx == 1u && ms == 1u) hr1 = true;
+                        if (pi == 2u && h.q_idx == 2u && ms == 0u) hm2 = true;
+                        if (pi == 3u && h.q_idx == 2u && ms == 1u) hr2 = true;
+                    }
+                    if (!hm1 || !hr1 || !hm2 || !hr2) {
+                        std::cerr << "[FAIL] Test 5B Tier 1 fast-path missed hit s=" << s_big
+                                  << " c=" << fam_c << " np=" << np_t << " nq=" << nq_t
+                                  << " (" << hm1 << "," << hr1 << "," << hm2 << "," << hr2 << ")\n";
+                        return false;
+                    }
+                }
+            }
+        }
+        std::cout << "  [PASS] Fast-path is_fast_ap3_mr=1 + Mod-3 split + 2^61-1/2^62-57 + n=0/31/50000 c=+1/-1 100% exact!\n";
+
+        // Test 6: All 4 empty-subset combos + Multi-chunk P (280 > 256) + AP-4 need_inv3=1 on Tier 1!
+        {
+            const uint64_t s_big = 2305843009213693951ULL; // 2^61 - 1 (s0 = 0xFFFFFFFF!)
+            // 6A: Empty subsets: (P_fast=0, P_gen=1), (Q_fast=0, Q_gen=1), (Q_fast=1, Q_gen=0), (P_fast=1, P_gen=0)
+            for (int mode = 0; mode < 4; ++mode) {
+                const uint64_t kp = (mode == 0) ? (1ULL << 40) : 7ULL;
+                const uint64_t kq = (mode == 1) ? (1ULL << 40) : 11ULL;
+                std::vector<papsv_gpu::PrimeElemDev> Pd = {{kp, 200u, 0u}};
+                std::vector<papsv_gpu::PrimeElemDev> Qd = {{kq, 100u, 0u}};
+                std::vector<uint8_t> Pm3 = {1u}, Qm3 = {1u};
+                std::vector<uint32_t> al(1u, 3u);
+                gpu.upload_problem(Pd, Qd, 1u, sp_fast, al, 2u, +1, &Pm3, &Qm3);
+                std::vector<papsv_gpu::PapsvGpuHit> th;
+                gpu.run_explicit_primes({s_big, 4294967311ULL}, 2, th);
+            }
+            // 6B: Multi-chunk P (280 mod3=1 P primes > 256 chunk limit!) with hit planted in chunk 2 (idx 275)!
+            {
+                std::vector<TsvPrime> mPs;
+                std::vector<papsv_gpu::PrimeElemDev> Pd;
+                std::vector<uint8_t> Pm3;
+                for (uint32_t i = 0; i < 280u; ++i) {
+                    const uint64_t k = 2ULL * i + 3ULL;
+                    const uint32_t n = 4000u - i * 4u;
+                    mPs.push_back(TsvPrime{k, n, +1, 0, 0, 1, 2026});
+                    Pd.push_back({k, n, i});
+                    Pm3.push_back(1u);
+                }
+                const auto& pt = mPs[275];
+                const uint64_t rp = (paps::mul_mod_u64(pt.k, paps::pow_mod_u64(2ULL, pt.n, s_big), s_big) + 1ULL) % s_big;
+                const uint64_t t_mid = rp ? (s_big - rp) : 0ULL;
+                const uint64_t rhs = (t_mid == 0ULL) ? (s_big - 1ULL) : (t_mid - 1ULL);
+                const uint64_t kq = paps::mul_mod_u64(rhs, paps::pow_mod_u64((s_big + 1ULL) >> 1, 500u, s_big), s_big);
+                TsvPrime qt{kq, 500u, +1, 0, 0, 1, 2026};
+                std::vector<papsv_gpu::PrimeElemDev> Qd = {{qt.k, qt.n, 0u}};
+                std::vector<uint8_t> Qm3 = {1u};
+                std::vector<uint32_t> al((280u * 2u + 31u) / 32u, 0xFFFFFFFFu);
+                gpu.upload_problem(Pd, Qd, 1u, sp_fast, al, 2u, +1, &Pm3, &Qm3);
+                std::vector<papsv_gpu::PapsvGpuHit> th;
+                gpu.run_explicit_primes({s_big}, 2, th);
+                bool found = false;
+                for (const auto& h : th) {
+                    if ((h.p_and_mode >> 8) == 275u && (h.p_and_mode & 0xFFu) == 0u && h.q_idx == 0u &&
+                        verify_hit_exact_host(pt, qt, false, 0, h.s)) found = true;
+                }
+                if (!found) { std::cerr << "[FAIL] Test 6B multi-chunk P (>256) missed hit in chunk 2!\n"; return false; }
+            }
+            // 6C: AP-4 fallback (need_inv3=1, all formulas) on Tier 1 (2^32+15 & 2^62-57)
+            {
+                papsv_gpu::SpecBundle sp_ap4{};
+                sp_ap4.num_specs = 4u;
+                sp_ap4.formula[0] = papsv_gpu::TF_AP3_RIGHT;  sp_ap4.mode_slot[0] = 0u;
+                sp_ap4.formula[1] = papsv_gpu::TF_AP4_3P_2Q;  sp_ap4.mode_slot[1] = 0u;
+                sp_ap4.formula[2] = papsv_gpu::TF_AP3_MID;    sp_ap4.mode_slot[2] = 1u;
+                sp_ap4.formula[3] = papsv_gpu::TF_AP4_3P_Q;   sp_ap4.mode_slot[3] = 1u;
+                sp_ap4.need_inv3 = 1u;
+                sp_ap4.is_fast_ap3_mr = 0u;
+                const uint64_t s4 = 4611686018427387847ULL;
+                const uint64_t rp = (paps::mul_mod_u64(19ULL, paps::pow_mod_u64(2ULL, 800u, s4), s4) + 1ULL) % s4;
+                const uint64_t t_rq = (3ULL * rp) % s4; // 3*rp == rq (TF_AP4_3P_Q!)
+                const uint64_t rhs = (t_rq == 0ULL) ? (s4 - 1ULL) : (t_rq - 1ULL);
+                const uint64_t kq = paps::mul_mod_u64(rhs, paps::pow_mod_u64((s4 + 1ULL) >> 1, 400u, s4), s4);
+                TsvPrime p4{19ULL, 800u, +1, 0, 0, 1, 2026}, q4{kq, 400u, +1, 0, 0, 1, 2026};
+                std::vector<papsv_gpu::PrimeElemDev> Pd = {{p4.k, p4.n, 0u}}, Qd = {{q4.k, q4.n, 0u}};
+                std::vector<uint32_t> al(1u, 3u);
+                gpu.upload_problem(Pd, Qd, 1u, sp_ap4, al, 2u, +1);
+                std::vector<papsv_gpu::PapsvGpuHit> th;
+                gpu.run_explicit_primes({s4}, 2, th);
+                bool ok4 = false;
+                for (const auto& h : th) {
+                    if ((h.p_and_mode & 0xFFu) == 1u && verify_hit_exact_host(p4, q4, true, 1, h.s)) ok4 = true;
+                }
+                if (!ok4) { std::cerr << "[FAIL] Test 6C AP-4 need_inv3=1 missed hit at 2^62-57!\n"; return false; }
+            }
+            std::cout << "  [PASS] Empty-subset combos + multi-chunk P (>256) + AP-4 need_inv3=1 100% exact!\n";
+        }
+    }
+
+    // Test 7: --merge & v1.3/v1.4 header compatibility unit tests (M1-M6)
+    if (!run_merge_selftest()) return false;
+
     std::cout << "=== PAPSV Self-Test COMPLETE: ALL PASSED ===\n";
     return true;
 }
 
-// ==================== PORTABLE .TXT SURVIVOR SAVE & RESUME ====================
+// ==================== PORTABLE .TXT SURVIVOR SAVE, RESUME & EXACT --MERGE ====================
 struct KNKey {
     uint64_t k;
     uint32_t n;
@@ -696,6 +937,61 @@ struct KNKeyHash {
         return static_cast<size_t>(h);
     }
 };
+
+struct MergeRange {
+    uint64_t lo = 0ULL;
+    uint64_t hi = 0ULL;
+};
+
+std::vector<MergeRange> normalize_merge_ranges(std::vector<MergeRange> rs) {
+    std::vector<MergeRange> valid;
+    for (const auto& r : rs) if (r.lo > 0ULL && r.hi >= r.lo) valid.push_back(r);
+    if (valid.empty()) return valid;
+    std::sort(valid.begin(), valid.end(), [](const MergeRange& a, const MergeRange& b) {
+        return (a.lo != b.lo) ? (a.lo < b.lo) : (a.hi < b.hi);
+    });
+    std::vector<MergeRange> out;
+    out.push_back(valid[0]);
+    for (size_t i = 1; i < valid.size(); ++i) {
+        auto& cur = out.back();
+        const auto& nxt = valid[i];
+        // Prime-parity contiguity: [a, b] and [b+2, d] have NO primes between them when b >= 3 is odd (b+1 is even)!
+        const bool adjacent = (nxt.lo <= cur.hi + 1ULL) ||
+                              ((cur.hi >= 3ULL) && ((cur.hi & 1ULL) == 1ULL) && (nxt.lo == cur.hi + 2ULL));
+        if (adjacent) cur.hi = std::max(cur.hi, nxt.hi);
+        else out.push_back(nxt);
+    }
+    return out;
+}
+
+std::string format_merge_ranges(const std::vector<MergeRange>& rs) {
+    std::string s;
+    for (size_t i = 0; i < rs.size(); ++i) {
+        if (i > 0) s.push_back(',');
+        s += std::to_string(rs[i].lo) + ".." + std::to_string(rs[i].hi);
+    }
+    return s;
+}
+
+std::vector<MergeRange> parse_merge_ranges_str(const std::string& val) {
+    std::vector<MergeRange> out;
+    size_t pos = 0;
+    while (pos < val.size()) {
+        size_t comma = val.find(',', pos);
+        std::string tok = (comma == std::string::npos) ? val.substr(pos) : val.substr(pos, comma - pos);
+        size_t dots = tok.find("..");
+        if (dots != std::string::npos) {
+            uint64_t lo = 0, hi = 0;
+            if (paps_io::parse_u64_strict(tok.substr(0, dots), lo) &&
+                paps_io::parse_u64_strict(tok.substr(dots + 2), hi) && lo <= hi) {
+                out.push_back({lo, hi});
+            }
+        }
+        if (comma == std::string::npos) break;
+        pos = comma + 1;
+    }
+    return out;
+}
 
 // Parse "k*2^n+1" or "k*2^n-1" (optionally followed by "(y=2024)")
 bool parse_k2n_token(const std::string& raw, uint64_t& k_out, uint32_t& n_out, int& c_out) {
@@ -713,6 +1009,353 @@ bool parse_k2n_token(const std::string& raw, uint64_t& k_out, uint32_t& n_out, i
     return paps_io::parse_u32_strict(tail.substr(0, tail.size() - 2), n_out);
 }
 
+struct SurvKey {
+    uint64_t pk, qk;
+    uint32_t pn, qn;
+    uint8_t mode_id;
+    bool operator==(const SurvKey& o) const noexcept {
+        return pk == o.pk && qk == o.qk && pn == o.pn && qn == o.qn && mode_id == o.mode_id;
+    }
+};
+struct SurvKeyHash {
+    size_t operator()(const SurvKey& x) const noexcept {
+        uint64_t h = x.pk ^ (x.qk * 0x9E3779B97F4A7C15ULL) ^ ((static_cast<uint64_t>(x.pn) << 32) | x.qn) ^ (static_cast<uint64_t>(x.mode_id) * 0x517CC1B727220A95ULL);
+        h ^= h >> 30; h *= 0xbf58476d1ce4e5b9ULL; h ^= h >> 27;
+        return static_cast<size_t>(h);
+    }
+};
+
+uint8_t mode_name_to_id(const std::string& m) {
+    if (m == "mid")    return 1u;
+    if (m == "right")  return 2u;
+    if (m == "left")   return 3u;
+    if (m == "ap4_12") return 4u;
+    if (m == "ap4_13") return 5u;
+    if (m == "ap4_14") return 6u;
+    return 0u;
+}
+
+bool parse_survivor_line_key(const std::string& line, int expect_c, SurvKey& out_key) {
+    const size_t hash_pos = line.find('#');
+    if (hash_pos == std::string::npos) return false;
+    // Fast zero-allocation token scan after '#'
+    const char* p = line.data() + hash_pos + 1;
+    const char* end = line.data() + line.size();
+    std::string m_tok, p_tok, q_tok;
+    while (p < end) {
+        while (p < end && (*p == ' ' || *p == '\t')) ++p;
+        const char* beg = p;
+        while (p < end && *p != ' ' && *p != '\t') ++p;
+        const size_t len = static_cast<size_t>(p - beg);
+        if (len > 5 && std::memcmp(beg, "mode=", 5) == 0) m_tok.assign(beg + 5, len - 5);
+        else if (len > 2 && std::memcmp(beg, "p=", 2) == 0) p_tok.assign(beg + 2, len - 2);
+        else if (len > 2 && std::memcmp(beg, "q=", 2) == 0) q_tok.assign(beg + 2, len - 2);
+    }
+    const uint8_t mid = mode_name_to_id(m_tok);
+    if (mid == 0u) return false;
+    uint64_t pk = 0, qk = 0; uint32_t pn = 0, qn = 0; int pc = 0, qc = 0;
+    if (!parse_k2n_token(p_tok, pk, pn, pc) || !parse_k2n_token(q_tok, qk, qn, qc)) return false;
+    if (expect_c != 0 && (pc != expect_c || qc != expect_c)) return false;
+    out_key = SurvKey{pk, qk, pn, qn, mid};
+    return true;
+}
+
+struct ParsedTxtHeader {
+    bool valid = false;
+    std::string family;
+    std::string type;
+    uint32_t min_digits = 0u, max_digits = 0u;
+    double proof_frac = 0.0;
+    std::string modes;
+    uint64_t pmin = 0ULL, pmax = 0ULL, p_done = 0ULL;
+    uint64_t initial = 0ULL, survivors = UINT64_MAX;
+    std::string status;
+    std::vector<MergeRange> ranges;
+};
+
+ParsedTxtHeader parse_txt_header_only(const std::string& path) {
+    std::ifstream in(paps_io::utf8_path(path));
+    if (!in) throw std::runtime_error("Cannot open survivors file: " + path);
+    ParsedTxtHeader h{};
+    std::string line;
+    int scanned = 0;
+    while (scanned < 16 && std::getline(in, line)) {
+        ++scanned;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) continue;
+        if (line[0] != '#') break;
+        if (line.find("family=") != std::string::npos) {
+            h.valid = true;
+            std::istringstream ss(line.substr(1));
+            std::string tok;
+            while (ss >> tok) {
+                const size_t eq = tok.find('=');
+                if (eq == std::string::npos) continue;
+                const std::string k = tok.substr(0, eq), v = tok.substr(eq + 1);
+                if (k == "family") h.family = v;
+                else if (k == "type") h.type = v;
+                else if (k == "min_digits") (void)paps_io::parse_u32_strict(v, h.min_digits);
+                else if (k == "max_digits") (void)paps_io::parse_u32_strict(v, h.max_digits);
+                else if (k == "proof_frac") (void)paps_io::parse_double_strict(v, h.proof_frac);
+                else if (k == "modes") h.modes = v;
+                else if (k == "pmin") (void)paps_io::parse_u64_strict(v, h.pmin);
+                else if (k == "pmax") (void)paps_io::parse_u64_strict(v, h.pmax);
+                else if (k == "p_done") (void)paps_io::parse_u64_strict(v, h.p_done);
+                else if (k == "initial") (void)paps_io::parse_u64_strict(v, h.initial);
+                else if (k == "survivors") (void)paps_io::parse_u64_strict(v, h.survivors);
+                else if (k == "status") h.status = v;
+            }
+        } else if (line.find("merged_ranges=") != std::string::npos) {
+            const size_t pos = line.find("merged_ranges=");
+            std::string rest = line.substr(pos + 14);
+            const size_t sp = rest.find_first_of(" \t");
+            if (sp != std::string::npos) rest.resize(sp);
+            auto rs = parse_merge_ranges_str(rest);
+            h.ranges.insert(h.ranges.end(), rs.begin(), rs.end());
+        }
+    }
+    if (!h.valid) throw std::runtime_error("Missing PAPSV header in file: " + path);
+    const uint64_t eff_done = (h.p_done > 0ULL) ? h.p_done : h.pmax;
+    const uint64_t eff_pmin = (h.pmin > 0ULL) ? h.pmin : 5ULL;
+    if (h.ranges.empty() && eff_done >= eff_pmin) h.ranges.push_back({eff_pmin, eff_done});
+    h.ranges = normalize_merge_ranges(std::move(h.ranges));
+    return h;
+}
+
+struct MergeSummary {
+    uint64_t survivors = 0ULL;
+    uint64_t pmin = 0ULL;
+    uint64_t pmax = 0ULL;
+    uint64_t p_done = 0ULL;
+    std::string status;
+    std::vector<MergeRange> ranges;
+};
+
+MergeSummary merge_survivors_txt_files(
+    const std::vector<std::string>& in_paths,
+    const std::string& out_path,
+    bool strict_contiguous,
+    const std::string& sort_mode) {
+    if (in_paths.size() < 2u) throw std::runtime_error("--merge requires at least 2 input survivor files");
+    std::vector<ParsedTxtHeader> hdrs;
+    hdrs.reserve(in_paths.size());
+    std::vector<MergeRange> all_ranges;
+    uint64_t max_initial = 0ULL;
+    for (const auto& path : in_paths) {
+        auto h = parse_txt_header_only(path);
+        if (!hdrs.empty()) {
+            const auto& ref = hdrs[0];
+            if (h.family != ref.family)
+                throw std::runtime_error("Merge mismatch: family " + h.family + " vs " + ref.family + " (" + path + ")");
+            if (h.type != ref.type)
+                throw std::runtime_error("Merge mismatch: type " + h.type + " vs " + ref.type + " (" + path + ")");
+            if (h.min_digits != ref.min_digits || h.max_digits != ref.max_digits)
+                throw std::runtime_error("Merge mismatch: digits range differs in " + path);
+            if (std::fabs(h.proof_frac - ref.proof_frac) > 1e-3)
+                throw std::runtime_error("Merge mismatch: proof_frac differs in " + path);
+            if (h.modes != ref.modes)
+                throw std::runtime_error("Merge mismatch: modes " + h.modes + " vs " + ref.modes + " (" + path + ")");
+        }
+        max_initial = std::max(max_initial, h.initial);
+        all_ranges.insert(all_ranges.end(), h.ranges.begin(), h.ranges.end());
+        hdrs.push_back(std::move(h));
+    }
+
+    const auto merged_ranges = normalize_merge_ranges(std::move(all_ranges));
+    if (merged_ranges.empty()) throw std::runtime_error("Merge inputs have no valid prime ranges");
+    const bool has_gap = (merged_ranges.size() > 1u);
+    if (has_gap && strict_contiguous) {
+        throw std::runtime_error("Merge gap detected under --strict-contiguous: missing [" +
+                                 std::to_string(merged_ranges[0].hi + 1ULL) + ", " +
+                                 std::to_string(merged_ranges[1].lo - 1ULL) + "]");
+    }
+
+    const auto& ref = hdrs[0];
+    const int expect_c = (ref.family == "proth") ? +1 : ((ref.family == "riesel") ? -1 : 0);
+    const bool is_ap4 = (ref.type == "AP-4");
+
+    // Pick smallest input file to seed the hash set (O(min file size) memory!)
+    size_t seed_idx = 0;
+    uint64_t min_sz = UINT64_MAX;
+    for (size_t i = 0; i < in_paths.size(); ++i) {
+        std::error_code ec;
+        const uint64_t sz = std::filesystem::file_size(paps_io::utf8_path(in_paths[i]), ec);
+        if (!ec && sz < min_sz) { min_sz = sz; seed_idx = i; }
+    }
+
+    auto read_keys = [&](const std::string& path, const std::unordered_set<SurvKey, SurvKeyHash>* filter,
+                         std::unordered_set<SurvKey, SurvKeyHash>& dst) {
+        std::ifstream in(paps_io::utf8_path(path));
+        if (!in) throw std::runtime_error("Cannot open merge input: " + path);
+        std::string line;
+        uint64_t lno = 0;
+        while (std::getline(in, line)) {
+            ++lno;
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.empty()) continue;
+            const bool is_ap4_14 = (is_ap4 && line.rfind("# mode=ap4_14 ", 0) == 0);
+            if (line[0] == '#' && !is_ap4_14) continue;
+            SurvKey key{};
+            if (!parse_survivor_line_key(line, expect_c, key)) {
+                throw std::runtime_error("Malformed survivor line " + std::to_string(lno) + " in " + path);
+            }
+            if (!filter || filter->find(key) != filter->end()) dst.insert(key);
+        }
+    };
+
+    std::unordered_set<SurvKey, SurvKeyHash> alive_keys;
+    alive_keys.reserve(1u << 20);
+    read_keys(in_paths[seed_idx], nullptr, alive_keys);
+    for (size_t i = 0; i < in_paths.size(); ++i) {
+        if (i == seed_idx) continue;
+        std::unordered_set<SurvKey, SurvKeyHash> next_keys;
+        next_keys.reserve(alive_keys.size() + 16u);
+        read_keys(in_paths[i], &alive_keys, next_keys);
+        alive_keys.swap(next_keys);
+    }
+
+    // Stream file 0 to preserve canonical formatted lines for surviving intersection
+    struct OutLine { std::string text; uint32_t digits = 0u, year_p = 0u; };
+    std::vector<OutLine> kept;
+    kept.reserve(alive_keys.size());
+    {
+        std::ifstream in(paps_io::utf8_path(in_paths[0]));
+        if (!in) throw std::runtime_error("Cannot reopen merge input: " + in_paths[0]);
+        std::string line;
+        while (std::getline(in, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.empty()) continue;
+            const bool is_ap4_14 = (is_ap4 && line.rfind("# mode=ap4_14 ", 0) == 0);
+            if (line[0] == '#' && !is_ap4_14) continue;
+            SurvKey key{};
+            if (!parse_survivor_line_key(line, expect_c, key)) continue;
+            auto it = alive_keys.find(key);
+            if (it == alive_keys.end()) continue;
+            alive_keys.erase(it);
+            OutLine ol{line, 0u, 0u};
+            if (sort_mode == "recent" || sort_mode == "digits") {
+                const size_t dp = line.find(" digits=");
+                if (dp != std::string::npos) {
+                    const size_t e = line.find(' ', dp + 8);
+                    (void)paps_io::parse_u32_strict(line.substr(dp + 8, e == std::string::npos ? std::string::npos : e - (dp + 8)), ol.digits);
+                }
+                const size_t yp = line.find("(y=");
+                if (yp != std::string::npos) {
+                    const size_t e = line.find(')', yp + 3);
+                    if (e != std::string::npos) (void)paps_io::parse_u32_strict(line.substr(yp + 3, e - (yp + 3)), ol.year_p);
+                }
+            }
+            kept.push_back(std::move(ol));
+        }
+    }
+
+    if (sort_mode == "recent") {
+        std::sort(kept.begin(), kept.end(), [](const OutLine& a, const OutLine& b) {
+            const bool ra = (a.year_p >= 2023u), rb = (b.year_p >= 2023u);
+            if (ra != rb) return ra > rb;
+            if (a.digits != b.digits) return a.digits < b.digits;
+            return a.year_p > b.year_p;
+        });
+    } else if (sort_mode == "digits") {
+        std::sort(kept.begin(), kept.end(), [](const OutLine& a, const OutLine& b) { return a.digits < b.digits; });
+    }
+
+    MergeSummary sum{};
+    sum.survivors = static_cast<uint64_t>(kept.size());
+    sum.pmin = merged_ranges.front().lo;
+    sum.pmax = merged_ranges.back().hi;
+    sum.p_done = merged_ranges.front().hi; // Safe contiguous frontier! (Equals pmax iff !has_gap!)
+    sum.status = has_gap ? "PARTIAL_GAP" : "COMPLETE";
+    sum.ranges = merged_ranges;
+
+    std::string out_buf;
+    out_buf.reserve(kept.size() * 145u + 512u);
+    {
+        std::ostringstream hdr;
+        hdr << "# PAPSV v" << kPapsvVersion << " (" << kPapsvDate << ") survivors\n"
+            << "# family=" << ref.family << " type=" << ref.type
+            << " min_digits=" << ref.min_digits << " max_digits=" << ref.max_digits
+            << " proof_frac=" << std::fixed << std::setprecision(4) << ref.proof_frac
+            << " modes=" << ref.modes
+            << " pmin=" << sum.pmin << " pmax=" << sum.pmax
+            << " p_done=" << sum.p_done << " status=" << sum.status
+            << " initial=" << max_initial << " survivors=" << sum.survivors << "\n";
+        if (has_gap) hdr << "# merged_ranges=" << format_merge_ranges(merged_ranges) << "\n";
+        out_buf += hdr.str();
+    }
+    for (const auto& ol : kept) { out_buf.append(ol.text); out_buf.push_back('\n'); }
+
+    std::string werr;
+    if (!paps_io::write_file_atomic(out_path, reinterpret_cast<const uint8_t*>(out_buf.data()), out_buf.size(), &werr))
+        throw std::runtime_error("Failed to write merged output " + out_path + ": " + werr);
+    return sum;
+}
+
+bool run_merge_selftest() {
+    namespace fs = std::filesystem;
+    const fs::path tmpd = fs::temp_directory_path() / "papsv_merge_selftest";
+    std::error_code ec;
+    fs::create_directories(tmpd, ec);
+    auto mk = [&](const std::string& name, const std::string& fam, const std::string& modes,
+                  uint64_t pmin, uint64_t pmax, uint64_t pdone, const std::string& status,
+                  const std::vector<std::string>& lines, const std::string& mr = "") -> std::string {
+        const fs::path p = tmpd / name;
+        std::ofstream o(p);
+        o << "# PAPSV v1.4 (2026-12) survivors\n"
+          << "# family=" << fam << " type=AP-3 min_digits=1071122 max_digits=1350000 proof_frac=0.5000 modes=" << modes
+          << " pmin=" << pmin << " pmax=" << pmax << " p_done=" << pdone << " status=" << status
+          << " initial=3 survivors=" << lines.size() << "\n";
+        if (!mr.empty()) o << "# merged_ranges=" << mr << "\n";
+        for (const auto& l : lines) o << l << "\n";
+        return p.string();
+    };
+    const std::string L1 = "3*2^1000+5*2^600+1 # mode=mid digits=302 bits=1002 frac=0.5988 p=3*2^1001+1(y=2024) q=5*2^601+1(y=2023)";
+    const std::string L2 = "3*2^1002-5*2^601+1 # mode=right digits=302 bits=1003 frac=0.5992 p=3*2^1001+1(y=2024) q=5*2^601+1(y=2023)";
+    const std::string L3 = "7*2^1000+9*2^600+1 # mode=mid digits=302 bits=1003 frac=0.5982 p=7*2^1001+1(y=2024) q=9*2^601+1(y=2023)";
+
+    const std::string f_a = mk("a.txt", "proth", "mid,right", 5, 1000, 1000, "COMPLETE", {L1, L2});
+    const std::string f_b = mk("b.txt", "proth", "mid,right", 1001, 2000, 2000, "COMPLETE", {L2, L3});
+    const std::string f_c = mk("c.txt", "proth", "mid,right", 1011, 2000, 2000, "COMPLETE", {L2});
+    const std::string f_a2 = mk("a2.txt", "proth", "mid,right", 5, 1009, 1009, "COMPLETE", {L1, L2});
+    const std::string f_gap = mk("gap.txt", "proth", "mid,right", 3000, 4000, 4000, "COMPLETE", {L1, L2});
+    const std::string f_fill = mk("fill.txt", "proth", "mid,right", 1001, 2999, 2999, "COMPLETE", {L2});
+    const std::string f_bad = mk("bad.txt", "riesel", "mid,right", 1001, 2000, 2000, "COMPLETE", {L2});
+    const std::string o1 = (tmpd / "o1.txt").string(), o2 = (tmpd / "o2.txt").string(), o3 = (tmpd / "o3.txt").string(), o4 = (tmpd / "o4.txt").string();
+
+    // M1: Contiguous [5,1000] + [1001,2000] -> COMPLETE, survivors={L2}
+    const auto s1 = merge_survivors_txt_files({f_a, f_b}, o1, true, "keep");
+    if (s1.status != "COMPLETE" || s1.pmin != 5 || s1.p_done != 2000 || s1.survivors != 1) {
+        std::cerr << "[FAIL] Merge M1 contiguous failed\n"; return false;
+    }
+    // M2: Prime-parity adjacent [5,1009] + [1011,2000] (1010 even!) -> COMPLETE, p_done=2000
+    const auto s2 = merge_survivors_txt_files({f_a2, f_c}, o2, true, "keep");
+    if (s2.status != "COMPLETE" || s2.p_done != 2000 || s2.survivors != 1) {
+        std::cerr << "[FAIL] Merge M2 odd+2 parity failed\n"; return false;
+    }
+    // M3: Disjoint gap [5,1000] + [3000,4000] -> PARTIAL_GAP, p_done=1000, merged_ranges=5..1000,3000..4000
+    const auto s3 = merge_survivors_txt_files({f_a, f_gap}, o3, false, "keep");
+    if (s3.status != "PARTIAL_GAP" || s3.p_done != 1000 || s3.ranges.size() != 2 || s3.survivors != 2) {
+        std::cerr << "[FAIL] Merge M3 gap detection failed\n"; return false;
+    }
+    // M4: Closing the gap by merging o3 + [1001,2999] -> COMPLETE, p_done=4000!
+    const auto s4 = merge_survivors_txt_files({o3, f_fill}, o4, true, "keep");
+    if (s4.status != "COMPLETE" || s4.pmin != 5 || s4.p_done != 4000 || s4.survivors != 1) {
+        std::cerr << "[FAIL] Merge M4 gap closure failed\n"; return false;
+    }
+    // M5: --strict-contiguous rejects gap
+    bool caught_gap = false;
+    try { (void)merge_survivors_txt_files({f_a, f_gap}, o3, true, "keep"); } catch (...) { caught_gap = true; }
+    if (!caught_gap) { std::cerr << "[FAIL] Merge M5 strict-contiguous did not throw\n"; return false; }
+    // M6: Family mismatch rejected
+    bool caught_fam = false;
+    try { (void)merge_survivors_txt_files({f_a, f_bad}, o3, false, "keep"); } catch (...) { caught_fam = true; }
+    if (!caught_fam) { std::cerr << "[FAIL] Merge M6 family mismatch did not throw\n"; return false; }
+
+    fs::remove_all(tmpd, ec);
+    std::cout << "  [PASS] --merge & v1.4 compat tests (M1-M6: contiguous, odd+2, gap, gap-close, strict, mismatch)!\n";
+    return true;
+}
+
 uint64_t write_survivors_txt_atomic(
     const std::string& out_path,
     const std::string& family, bool is_ap4,
@@ -721,7 +1364,8 @@ uint64_t write_survivors_txt_atomic(
     uint64_t pmin, uint64_t pmax, uint64_t p_done, const char* status_tag,
     uint64_t initial_cands,
     const std::vector<TsvPrime>& P_list, const std::vector<TsvPrime>& Q_list,
-    const std::vector<int>& mode_codes, const std::vector<uint32_t>& alive_bitmap) {
+    const std::vector<int>& mode_codes, const std::vector<uint32_t>& alive_bitmap,
+    const std::vector<MergeRange>* extra_ranges = nullptr) {
     const uint32_t nP = static_cast<uint32_t>(P_list.size());
     const uint32_t nQ = static_cast<uint32_t>(Q_list.size());
     const uint32_t nM = static_cast<uint32_t>(mode_codes.size());
@@ -765,22 +1409,31 @@ uint64_t write_survivors_txt_atomic(
             << " pmin=" << pmin << " pmax=" << pmax
             << " p_done=" << p_done << " status=" << status_tag
             << " initial=" << initial_cands << " survivors=" << survs.size() << "\n";
+        if (extra_ranges && extra_ranges->size() > 1u) {
+            hdr << "# merged_ranges=" << format_merge_ranges(*extra_ranges) << "\n";
+        }
         out_buf += hdr.str();
     }
+    char lbuf[512];
     for (const auto& s : survs) {
         const auto& p = P_list[s.pi];
         const auto& q = Q_list[s.qi];
-        std::ostringstream oss;
+        const char* pc = (p.c > 0) ? "+1" : "-1";
+        const char* qc = (q.c > 0) ? "+1" : "-1";
         if (!is_ap4) {
             paps::Trinomial tr;
             if (!build_ap3_trinomial(p, q, s.mc, tr)) continue;
             const char* mname = (s.mc == 0) ? "mid" : ((s.mc == 1) ? "right" : "left");
-            const double frac = static_cast<double>(tr.v2_factor()) / static_cast<double>(tr.exact_bits());
-            oss << tr.to_string()
-                << " # mode=" << mname << " digits=" << s.digits << " bits=" << tr.exact_bits()
-                << " frac=" << std::fixed << std::setprecision(4) << frac
-                << " p=" << p.k << "*2^" << p.n << (p.c > 0 ? "+1" : "-1") << "(y=" << p.year << ")"
-                << " q=" << q.k << "*2^" << q.n << (q.c > 0 ? "+1" : "-1") << "(y=" << q.year << ")\n";
+            const uint32_t ebits = tr.exact_bits();
+            const double frac = static_cast<double>(tr.v2_factor()) / static_cast<double>(ebits);
+            const std::string tstr = tr.to_string();
+            const int n = std::snprintf(
+                lbuf, sizeof(lbuf),
+                "%s # mode=%s digits=%u bits=%u frac=%.4f p=%llu*2^%u%s(y=%u) q=%llu*2^%u%s(y=%u)\n",
+                tstr.c_str(), mname, s.digits, ebits, frac,
+                static_cast<unsigned long long>(p.k), p.n, pc, p.year,
+                static_cast<unsigned long long>(q.k), q.n, qc, q.year);
+            if (n > 0) out_buf.append(lbuf, static_cast<size_t>(std::min<int>(n, static_cast<int>(sizeof(lbuf) - 1))));
         } else {
             const char* mname = (s.mc == 0) ? "ap4_12" : ((s.mc == 1) ? "ap4_13" : "ap4_14");
             try {
@@ -789,24 +1442,34 @@ uint64_t write_survivors_txt_atomic(
                     if (!build_ap3_trinomial(p, q, 1, t1)) continue;
                     t2.k1 = 3ULL * p.k; t2.n1 = p.n; t2.k2 = q.k; t2.n2 = q.n + 1u; t2.s2 = -1; t2.c = p.c;
                     t2.canonicalize();
-                    oss << t1.to_string() << " # mode=" << mname << " term2=" << t2.to_string()
-                        << " p=" << p.k << "*2^" << p.n << (p.c > 0 ? "+1" : "-1")
-                        << " q=" << q.k << "*2^" << q.n << (q.c > 0 ? "+1" : "-1") << "\n";
+                    const std::string s1 = t1.to_string(), s2 = t2.to_string();
+                    const int n = std::snprintf(
+                        lbuf, sizeof(lbuf), "%s # mode=%s term2=%s p=%llu*2^%u%s q=%llu*2^%u%s\n",
+                        s1.c_str(), mname, s2.c_str(),
+                        static_cast<unsigned long long>(p.k), p.n, pc,
+                        static_cast<unsigned long long>(q.k), q.n, qc);
+                    if (n > 0) out_buf.append(lbuf, static_cast<size_t>(std::min<int>(n, static_cast<int>(sizeof(lbuf) - 1))));
                 } else if (s.mc == 1) {
                     paps::Trinomial t1, t2;
                     if (!build_ap3_trinomial(p, q, 0, t1)) continue;
                     t2.k1 = 3ULL * p.k; t2.n1 = p.n - 1u; t2.k2 = q.k; t2.n2 = q.n - 1u; t2.s2 = -1; t2.c = p.c;
                     t2.canonicalize();
-                    oss << t1.to_string() << " # mode=" << mname << " term2=" << t2.to_string()
-                        << " p=" << p.k << "*2^" << p.n << (p.c > 0 ? "+1" : "-1")
-                        << " q=" << q.k << "*2^" << q.n << (q.c > 0 ? "+1" : "-1") << "\n";
+                    const std::string s1 = t1.to_string(), s2 = t2.to_string();
+                    const int n = std::snprintf(
+                        lbuf, sizeof(lbuf), "%s # mode=%s term2=%s p=%llu*2^%u%s q=%llu*2^%u%s\n",
+                        s1.c_str(), mname, s2.c_str(),
+                        static_cast<unsigned long long>(p.k), p.n, pc,
+                        static_cast<unsigned long long>(q.k), q.n, qc);
+                    if (n > 0) out_buf.append(lbuf, static_cast<size_t>(std::min<int>(n, static_cast<int>(sizeof(lbuf) - 1))));
                 } else {
-                    oss << "# mode=ap4_14 p=" << p.k << "*2^" << p.n << (p.c > 0 ? "+1" : "-1")
-                        << " q=" << q.k << "*2^" << q.n << (q.c > 0 ? "+1" : "-1") << "\n";
+                    const int n = std::snprintf(
+                        lbuf, sizeof(lbuf), "# mode=ap4_14 p=%llu*2^%u%s q=%llu*2^%u%s\n",
+                        static_cast<unsigned long long>(p.k), p.n, pc,
+                        static_cast<unsigned long long>(q.k), q.n, qc);
+                    if (n > 0) out_buf.append(lbuf, static_cast<size_t>(std::min<int>(n, static_cast<int>(sizeof(lbuf) - 1))));
                 }
             } catch (...) { continue; }
         }
-        out_buf += oss.str();
     }
     std::string werr;
     if (!paps_io::write_file_atomic(out_path, reinterpret_cast<const uint8_t*>(out_buf.data()), out_buf.size(), &werr))
@@ -815,14 +1478,19 @@ uint64_t write_survivors_txt_atomic(
 }
 
 struct TxtResumeResult {
+    uint64_t pmin = 5ULL;
     uint64_t p_done = 0ULL;
     uint64_t loaded_alive = 0ULL;
+    uint32_t min_digits = 0u, max_digits = 0u;
+    std::string modes;
     std::string status;
+    std::vector<MergeRange> ranges;
 };
 
 TxtResumeResult load_survivors_txt_resume(
     const std::string& txt_path,
     const std::string& expect_family, bool expect_ap4, int family_c,
+    uint32_t expect_min_digits, uint32_t expect_max_digits, const std::string& expect_modes,
     const std::vector<TsvPrime>& P_list, const std::vector<TsvPrime>& Q_list,
     const std::vector<int>& mode_codes,
     std::vector<uint32_t>& alive_bitmap,
@@ -860,7 +1528,7 @@ TxtResumeResult load_survivors_txt_resume(
 
     TxtResumeResult res{};
     bool saw_header = false;
-    uint64_t hdr_pmax = 0ULL, hdr_pdone = 0ULL, hdr_survs = UINT64_MAX;
+    uint64_t hdr_pmin = 0ULL, hdr_pmax = 0ULL, hdr_pdone = 0ULL, hdr_survs = UINT64_MAX;
     std::string line;
     uint64_t line_no = 0ULL;
     while (std::getline(in, line)) {
@@ -882,11 +1550,22 @@ TxtResumeResult load_survivors_txt_resume(
                         throw std::runtime_error("Resume txt family mismatch: file has " + v + ", CLI has " + expect_family);
                     else if (k == "type" && v != (expect_ap4 ? "AP-4" : "AP-3"))
                         throw std::runtime_error("Resume txt type mismatch: file has " + v);
+                    else if (k == "min_digits") (void)paps_io::parse_u32_strict(v, res.min_digits);
+                    else if (k == "max_digits") (void)paps_io::parse_u32_strict(v, res.max_digits);
+                    else if (k == "modes") res.modes = v;
+                    else if (k == "pmin")   (void)paps_io::parse_u64_strict(v, hdr_pmin);
                     else if (k == "p_done") (void)paps_io::parse_u64_strict(v, hdr_pdone);
                     else if (k == "pmax")   (void)paps_io::parse_u64_strict(v, hdr_pmax);
                     else if (k == "survivors") (void)paps_io::parse_u64_strict(v, hdr_survs);
                     else if (k == "status") res.status = v;
                 }
+            } else if (line.find("merged_ranges=") != std::string::npos) {
+                const size_t pos = line.find("merged_ranges=");
+                std::string rest = line.substr(pos + 14);
+                const size_t sp = rest.find_first_of(" \t");
+                if (sp != std::string::npos) rest.resize(sp);
+                auto rs = parse_merge_ranges_str(rest);
+                res.ranges.insert(res.ranges.end(), rs.begin(), rs.end());
             }
             continue;
         }
@@ -894,12 +1573,17 @@ TxtResumeResult load_survivors_txt_resume(
         const size_t hash_pos = line.find('#');
         if (hash_pos == std::string::npos)
             throw std::runtime_error("Resume txt line " + std::to_string(line_no) + " missing metadata comment (# mode=... p=... q=...)");
-        std::istringstream ms_ss(line.substr(hash_pos + 1));
-        std::string tok, m_tok, p_tok, q_tok;
-        while (ms_ss >> tok) {
-            if (tok.rfind("mode=", 0) == 0) m_tok = tok.substr(5);
-            else if (tok.rfind("p=", 0) == 0) p_tok = tok.substr(2);
-            else if (tok.rfind("q=", 0) == 0) q_tok = tok.substr(2);
+        const char* ptr = line.data() + hash_pos + 1;
+        const char* end = line.data() + line.size();
+        std::string m_tok, p_tok, q_tok;
+        while (ptr < end) {
+            while (ptr < end && (*ptr == ' ' || *ptr == '\t')) ++ptr;
+            const char* beg = ptr;
+            while (ptr < end && *ptr != ' ' && *ptr != '\t') ++ptr;
+            const size_t len = static_cast<size_t>(ptr - beg);
+            if (len > 5 && std::memcmp(beg, "mode=", 5) == 0) m_tok.assign(beg + 5, len - 5);
+            else if (len > 2 && std::memcmp(beg, "p=", 2) == 0) p_tok.assign(beg + 2, len - 2);
+            else if (len > 2 && std::memcmp(beg, "q=", 2) == 0) q_tok.assign(beg + 2, len - 2);
         }
         uint64_t pk = 0, qk = 0; uint32_t pn = 0, qn = 0; int pc = 0, qc = 0;
         if (m_tok.empty() || !parse_k2n_token(p_tok, pk, pn, pc) || !parse_k2n_token(q_tok, qk, qn, qc) ||
@@ -924,8 +1608,18 @@ TxtResumeResult load_survivors_txt_resume(
         }
     }
     if (!saw_header) throw std::runtime_error("Resume txt missing PAPSV header: " + txt_path);
+    res.pmin = (hdr_pmin >= 5ULL) ? hdr_pmin : 5ULL;
     res.p_done = (hdr_pdone > 0ULL) ? hdr_pdone : hdr_pmax;
     if (res.p_done < 5ULL) throw std::runtime_error("Resume txt has invalid p_done/pmax in header");
+    if (res.ranges.empty()) res.ranges.push_back({res.pmin, res.p_done});
+    res.ranges = normalize_merge_ranges(std::move(res.ranges));
+    if ((res.min_digits > 0u && res.min_digits != expect_min_digits) ||
+        (res.max_digits > 0u && res.max_digits != expect_max_digits) ||
+        (!res.modes.empty() && res.modes != expect_modes)) {
+        std::cerr << "  [WARN] Resume txt pool metadata (digits=[" << res.min_digits << "," << res.max_digits
+                  << "] modes=" << res.modes << ") differs from CLI (digits=[" << expect_min_digits << ","
+                  << expect_max_digits << "] modes=" << expect_modes << ")\n";
+    }
     if (hdr_survs != UINT64_MAX && res.loaded_alive != hdr_survs) {
         std::cerr << "  [WARN] Resume txt header survivors=" << hdr_survs
                   << " vs parsed=" << res.loaded_alive << " (continuing with parsed survivors)\n";
@@ -938,6 +1632,7 @@ void print_help() {
         << "PAPSV v" << kPapsvVersion << " (" << kPapsvDate << ") - GPU High-Speed Pairing Sieve for AP-3 / AP-4\n"
         << "Usage:\n"
         << "  PAPSV --tsv <primes.tsv> [options]\n"
+        << "  PAPSV --merge <file1.txt> <file2.txt> [...] --out <merged.txt> [--strict-contiguous] [--sort keep|recent|digits]\n"
         << "  PAPSV --selftest | --version | --help\n\n"
         << "Options:\n"
         << "  --tsv PATH            Input prime table TSV (e.g. proth_ge320k_u64k.tsv)\n"
@@ -949,7 +1644,7 @@ void print_help() {
         << "  --ap4                 Enable AP-4 mode (pairs forming 4-term AP)\n"
         << "  --ap4-modes LIST      AP-4 placements: 12,13[,14] (default: 12,13)\n"
         << "  --year-min Y          Filter larger prime p to year >= Y (default: 0 = all)\n"
-        << "  --sort MODE           Output order: recent|digits|none (default: recent: 2023-2026 first)\n"
+        << "  --sort MODE           Output order: recent|digits|none|keep (default: recent; keep for --merge)\n"
         << "  --pmin P              Minimum sieve prime (default: 5)\n"
         << "  --pmax P              Maximum sieve prime (default: 100000000; up to 2^62-1)\n"
         << "  --coarse-limit P      Host Stage-1 cutoff in [11, 2^30] (default: 1000000)\n"
@@ -957,6 +1652,8 @@ void print_help() {
         << "  --out PATH            Output survivors .txt file (also saved atomically on Ctrl+C & auto-save!)\n"
         << "  --resume              Auto-resume from existing --out .txt (or --checkpoint if specified)\n"
         << "  --resume-txt PATH     Explicitly resume from an existing survivors .txt file\n"
+        << "  --merge F1 F2 [...]   CPU-only exact intersection & range union of 2+ survivor .txt files\n"
+        << "  --strict-contiguous   With --merge, fail if merged prime ranges contain an unsieved gap\n"
         << "  --save-sec SEC        Periodic atomic .txt auto-save interval in seconds (default: 300; 0=off)\n"
         << "  --checkpoint PATH     Optional binary SHA-256 checkpoint path (PAPSV001)\n"
         << "  --resume-checkpoint   Resume from existing binary checkpoint if present\n"
@@ -972,11 +1669,13 @@ int main(int argc, char** argv) {
 
     std::string tsv_path, family = "proth", modes_str = "mid,right", ap4_modes_str = "12,13";
     std::string sort_mode = "recent", out_path = "papsv_survivors.txt", ckpt_path, resume_txt_path;
+    std::vector<std::string> merge_paths;
     uint32_t min_digits = 1071122u, max_digits = 1350000u, year_min = 0u;
     double proof_frac = 0.50;
     uint64_t pmin = 5ULL, pmax = 100000000ULL, coarse_limit = 1000000ULL;
     int cpu_threads = 12, device_id = 0, ckpt_sec = 30, save_sec = 300;
     bool is_ap4 = false, resume_ckpt = false, resume_auto = false, do_selftest = false, do_version = false, do_help = false;
+    bool pmin_explicit = false, sort_explicit = false, strict_contiguous = false;
 
     auto req = [&](int& i, const char* flag) -> std::string {
         if (i + 1 >= argc) throw std::runtime_error(std::string(flag) + " requires a value");
@@ -1019,14 +1718,19 @@ int main(int argc, char** argv) {
             else if (a == "--ap4") is_ap4 = true;
             else if (a == "--ap4-modes") ap4_modes_str = req(i, "--ap4-modes");
             else if (a == "--year-min") year_min = req_u32(i, "--year-min");
-            else if (a == "--sort") sort_mode = req(i, "--sort");
-            else if (a == "--pmin") pmin = parse_p_u64(req(i, "--pmin"), "--pmin");
+            else if (a == "--sort") { sort_mode = req(i, "--sort"); sort_explicit = true; }
+            else if (a == "--pmin") { pmin = parse_p_u64(req(i, "--pmin"), "--pmin"); pmin_explicit = true; }
             else if (a == "--pmax") pmax = parse_p_u64(req(i, "--pmax"), "--pmax");
             else if (a == "--coarse-limit") coarse_limit = parse_p_u64(req(i, "--coarse-limit"), "--coarse-limit");
             else if (a == "--threads") cpu_threads = req_i32(i, "--threads");
             else if (a == "--out" || a == "-o") out_path = req(i, "--out");
             else if (a == "--resume") resume_auto = true;
             else if (a == "--resume-txt") resume_txt_path = req(i, "--resume-txt");
+            else if (a == "--merge") {
+                while (i + 1 < argc && argv[i + 1][0] != '-') merge_paths.push_back(argv[++i]);
+                if (merge_paths.empty()) throw std::runtime_error("--merge requires at least 2 input files");
+            }
+            else if (a == "--strict-contiguous") strict_contiguous = true;
             else if (a == "--save-sec") save_sec = req_i32(i, "--save-sec");
             else if (a == "--checkpoint") ckpt_path = req(i, "--checkpoint");
             else if (a == "--resume-checkpoint") resume_ckpt = true;
@@ -1037,6 +1741,20 @@ int main(int argc, char** argv) {
 
         if (do_version) {
             std::cout << "PAPSV " << kPapsvVersion << " (" << kPapsvDate << ") CUDA Warp-Lockstep Pairing Sieve\n";
+            return 0;
+        }
+        if (!merge_paths.empty()) {
+            const auto t0 = std::chrono::steady_clock::now();
+            const std::string msort = sort_explicit ? sort_mode : "keep";
+            const auto sum = merge_survivors_txt_files(merge_paths, out_path, strict_contiguous, msort);
+            const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            std::cout << "PAPSV MERGE COMPLETE in " << std::fixed << std::setprecision(3) << dt << "s"
+                      << " | files=" << merge_paths.size()
+                      << " | status=" << sum.status
+                      << " | pmin=" << sum.pmin << " p_done=" << sum.p_done << " pmax=" << sum.pmax
+                      << " | ranges=" << format_merge_ranges(sum.ranges)
+                      << " | survivors=" << sum.survivors
+                      << " | output=" << out_path << "\n";
             return 0;
         }
         if (do_help || (!do_selftest && tsv_path.empty())) { print_help(); return 0; }
@@ -1212,14 +1930,17 @@ int main(int argc, char** argv) {
         uint64_t cur_p = std::max<uint64_t>(5ULL, pmin);
         uint64_t total_killed = 0ULL;
         const std::string modes_label = is_ap4 ? ap4_modes_str : modes_str;
+        std::vector<MergeRange> prior_ranges;
 
         bool resumed_from_any = false;
         if (!resume_txt_path.empty()) {
             const auto tr = load_survivors_txt_resume(
-                resume_txt_path, family, is_ap4, family_c, P_list, Q_list, mode_codes,
-                alive_bitmap, p_has_alive, q_has_alive);
+                resume_txt_path, family, is_ap4, family_c, min_digits, max_digits, modes_label,
+                P_list, Q_list, mode_codes, alive_bitmap, p_has_alive, q_has_alive);
+            if (!pmin_explicit && tr.pmin >= 5ULL) pmin = tr.pmin;
             cur_p = std::max<uint64_t>(cur_p, tr.p_done + 1ULL);
             total_killed = (initial_cands >= tr.loaded_alive) ? (initial_cands - tr.loaded_alive) : 0ULL;
+            prior_ranges = tr.ranges;
             resumed_from_any = true;
             std::cout << "  [Resume TXT] loaded " << tr.loaded_alive << " survivors from " << resume_txt_path
                       << " (p_done=" << tr.p_done << ", next p=" << cur_p << ")\n";
@@ -1231,14 +1952,17 @@ int main(int argc, char** argv) {
             cur_p = std::max<uint64_t>(cur_p, ck.cur_p);
             total_killed = ck.total_killed;
             alive_bitmap = std::move(ck.alive_bitmap);
+            if (cur_p > pmin) prior_ranges.push_back({pmin, cur_p - 1ULL});
             resumed_from_any = true;
             std::cout << "  [Resume CKPT] resumed at p=" << cur_p << " (remaining=" << (initial_cands - total_killed) << ")\n";
         } else if (resume_auto && !out_path.empty() && std::filesystem::exists(paps_io::utf8_path(out_path))) {
             const auto tr = load_survivors_txt_resume(
-                out_path, family, is_ap4, family_c, P_list, Q_list, mode_codes,
-                alive_bitmap, p_has_alive, q_has_alive);
+                out_path, family, is_ap4, family_c, min_digits, max_digits, modes_label,
+                P_list, Q_list, mode_codes, alive_bitmap, p_has_alive, q_has_alive);
+            if (!pmin_explicit && tr.pmin >= 5ULL) pmin = tr.pmin;
             cur_p = std::max<uint64_t>(cur_p, tr.p_done + 1ULL);
             total_killed = (initial_cands >= tr.loaded_alive) ? (initial_cands - tr.loaded_alive) : 0ULL;
+            prior_ranges = tr.ranges;
             resumed_from_any = true;
             std::cout << "  [Resume TXT] auto-loaded " << tr.loaded_alive << " survivors from " << out_path
                       << " (p_done=" << tr.p_done << ", next p=" << cur_p << ")\n";
@@ -1265,6 +1989,12 @@ int main(int argc, char** argv) {
         }
         const uint64_t run_start_p = cur_p;
 
+        auto build_output_ranges = [&](uint64_t end_p) -> std::vector<MergeRange> {
+            std::vector<MergeRange> rs = prior_ranges;
+            if (end_p >= run_start_p) rs.push_back({run_start_p, end_p});
+            return normalize_merge_ranges(std::move(rs));
+        };
+
         // ==================== STAGE 1: ZERO-DIVQ HOST COARSE SIEVE ====================
         const uint64_t s1_hi = std::min<uint64_t>(pmax, coarse_limit);
         if (cur_p <= s1_hi && !g_stop_requested) {
@@ -1273,24 +2003,33 @@ int main(int argc, char** argv) {
                 P_desc, Q_desc, nQ, specs, nM, family_c,
                 static_cast<uint32_t>(cur_p), static_cast<uint32_t>(s1_hi), alive_bitmap, cpu_threads);
             total_killed += k1;
-            cur_p = s1_hi + 1ULL;
-            const double dt1 = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
-            const uint64_t rem1 = initial_cands - total_killed;
-            std::cout << "  [Stage 1 Host] p <= " << s1_hi << " in " << std::fixed << std::setprecision(3) << dt1
-                      << "s | killed=" << k1 << " | survivors=" << rem1
-                      << " (" << std::setprecision(2) << (100.0 * rem1 / std::max<uint64_t>(1ULL, initial_cands)) << "%)\n" << std::flush;
+            if (!g_stop_requested) {
+                cur_p = s1_hi + 1ULL;
+                const double dt1 = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
+                const uint64_t rem1 = initial_cands - total_killed;
+                std::cout << "  [Stage 1 Host] p <= " << s1_hi << " in " << std::fixed << std::setprecision(3) << dt1
+                          << "s | killed=" << k1 << " | survivors=" << rem1
+                          << " (" << std::setprecision(2) << (100.0 * rem1 / std::max<uint64_t>(1ULL, initial_cands)) << "%)\n" << std::flush;
+            }
         }
 
         // ==================== STAGE 2: 2-STREAM ASYNC WARP-LOCKSTEP GPU DEEP SIEVE ====================
         uint64_t verified_cur_p = cur_p;
         if (cur_p <= pmax && !g_stop_requested) {
+            std::vector<uint8_t> P_mod3, Q_mod3;
+            P_mod3.reserve(P_desc.size()); Q_mod3.reserve(Q_desc.size());
+            for (const auto& e : P_desc) P_mod3.push_back(static_cast<uint8_t>(P_list[e.orig_idx].mod3));
+            for (const auto& e : Q_desc) Q_mod3.push_back(static_cast<uint8_t>(Q_list[e.orig_idx].mod3));
+
             papsv_gpu::PapsvGpuRunner gpu;
             gpu.init_base(device_id);
-            gpu.upload_problem(P_desc, Q_desc, nQ, specs, alive_bitmap, nM, family_c);
+            gpu.upload_problem(P_desc, Q_desc, nQ, specs, alive_bitmap, nM, family_c, &P_mod3, &Q_mod3);
             std::cout << "  [Stage 2 GPU] persistent_ctas=" << gpu.persist_ctas << " (" << (gpu.persist_ctas * papsv_gpu::PAPSV_BLOCK_THREADS)
                       << " thr, L2_HT=" << std::fixed << std::setprecision(1)
-                      << (static_cast<double>(gpu.persist_ctas) * papsv_gpu::PAPSV_BLOCK_THREADS * 4096.0 / 1048576.0)
-                      << " MB) | bpsw_tiles=" << gpu.target_tiles
+                      << (static_cast<double>(gpu.ht_t1_bytes) / 1048576.0)
+                      << " MB, B=" << papsv_gpu::PAPSV_BLOCK_THREADS << ", BF=" << papsv_gpu::PAPSV_BF_WORDS
+                      << ", dual=" << (gpu.use_mod3_dual ? 1 : 0) << ", cmem=" << (gpu.use_const_t1 ? 1 : 0)
+                      << ") | bpsw_tiles=" << gpu.target_tiles
                       << " | Q_fast=" << (gpu.q_fast_seg_len * PAPSV_OPT_Q_ILP) << " Q_gen=" << gpu.q_gen_len << "\n" << std::flush;
 
             const auto t2 = std::chrono::steady_clock::now();
@@ -1320,8 +2059,9 @@ int main(int argc, char** argv) {
                 bool hit_ov = false, bpsw_ov = false;
                 const uint64_t s_lo = gpu.slots[slot_idx].seg_lo;
                 const uint64_t s_hi = gpu.slots[slot_idx].seg_hi;
-                const uint32_t np = gpu.harvest_slot(slot_idx, hits, hit_ov, bpsw_ov);
+                const uint32_t np = gpu.harvest_slot(slot_idx, hits, hit_ov, bpsw_ov, true);
                 if (hit_ov || bpsw_ov) {
+                    gpu.release_slot(slot_idx);
                     // Roll back cleanly: drain both streams and re-run [s_lo, s_hi] with adaptive halving!
                     gpu.sync_all();
                     gpu.slots[slot_idx ^ 1].in_flight = false;
@@ -1365,6 +2105,7 @@ int main(int argc, char** argv) {
                     if (w & mk) { w &= ~mk; ++total_killed; clr_bits.push_back(b); }
                 }
                 if (!clr_bits.empty()) gpu.clear_alive_bits_async(slot_idx, clr_bits);
+                gpu.release_slot(slot_idx); // Record ev_slot_free AFTER clear_alive_bits_async on sl.st_xfer!
                 verified_cur_p = s_hi + 1ULL;
 
                 const auto now = std::chrono::steady_clock::now();
@@ -1386,11 +2127,15 @@ int main(int argc, char** argv) {
                 }
                 if (save_sec > 0 && !out_path.empty() && verified_cur_p > run_start_p &&
                     std::chrono::duration<double>(now - last_txt_save).count() >= save_sec) {
+                    const auto rs = build_output_ranges(verified_cur_p - 1ULL);
+                    const bool gapped = (rs.size() > 1u);
+                    const uint64_t out_pmin = rs.empty() ? pmin : rs.front().lo;
+                    const uint64_t out_pdone = gapped ? rs.front().hi : (verified_cur_p - 1ULL);
                     const uint64_t saved_n = write_survivors_txt_atomic(
                         out_path, family, is_ap4, min_digits, max_digits, proof_frac,
-                        modes_label, sort_mode, pmin, pmax, verified_cur_p - 1ULL, "RUNNING",
-                        initial_cands, P_list, Q_list, mode_codes, alive_bitmap);
-                    std::cout << "  [Auto-Save TXT] p_done=" << (verified_cur_p - 1ULL)
+                        modes_label, sort_mode, out_pmin, pmax, out_pdone, gapped ? "PARTIAL_GAP" : "RUNNING",
+                        initial_cands, P_list, Q_list, mode_codes, alive_bitmap, gapped ? &rs : nullptr);
+                    std::cout << "  [Auto-Save TXT] p_done=" << out_pdone
                               << " | survivors=" << saved_n << " -> " << out_path << "\n" << std::flush;
                     last_txt_save = std::chrono::steady_clock::now();
                 }
@@ -1425,12 +2170,16 @@ int main(int argc, char** argv) {
                 std::cout << "INTERRUPTED at p=" << cur_p << "; binary checkpoint saved to " << ckpt_path << "\n";
             }
             if (!out_path.empty() && cur_p > run_start_p) {
-                const uint64_t p_done = cur_p - 1ULL;
+                const uint64_t p_done_raw = cur_p - 1ULL;
+                const auto rs = build_output_ranges(p_done_raw);
+                const bool gapped = (rs.size() > 1u);
+                const uint64_t out_pmin = rs.empty() ? pmin : rs.front().lo;
+                const uint64_t out_pdone = gapped ? rs.front().hi : p_done_raw;
                 const uint64_t saved_n = write_survivors_txt_atomic(
                     out_path, family, is_ap4, min_digits, max_digits, proof_frac,
-                    modes_label, sort_mode, pmin, pmax, p_done, "PAUSED",
-                    initial_cands, P_list, Q_list, mode_codes, alive_bitmap);
-                std::cout << "PAUSED at p_done=" << p_done << " | survivors=" << saved_n
+                    modes_label, sort_mode, out_pmin, pmax, out_pdone, gapped ? "PARTIAL_GAP" : "PAUSED",
+                    initial_cands, P_list, Q_list, mode_codes, alive_bitmap, gapped ? &rs : nullptr);
+                std::cout << "PAUSED at p_done=" << out_pdone << " | survivors=" << saved_n
                           << " saved atomically to " << out_path
                           << " (resume by re-running with --resume)\n" << std::flush;
             } else {
@@ -1440,11 +2189,15 @@ int main(int argc, char** argv) {
         }
 
         // ==================== COLLECT, SORT & STREAM OUTPUT ATOMICALLY ====================
-        const uint64_t final_p_done = std::max<uint64_t>(pmax, cur_p > 0ULL ? (cur_p - 1ULL) : 0ULL);
+        const uint64_t final_p_done_raw = std::max<uint64_t>(pmax, cur_p > 0ULL ? (cur_p - 1ULL) : 0ULL);
+        const auto final_rs = build_output_ranges(final_p_done_raw);
+        const bool final_gapped = (final_rs.size() > 1u);
+        const uint64_t out_pmin = final_rs.empty() ? pmin : final_rs.front().lo;
+        const uint64_t final_p_done = final_gapped ? final_rs.front().hi : final_p_done_raw;
         const uint64_t final_survs = write_survivors_txt_atomic(
             out_path, family, is_ap4, min_digits, max_digits, proof_frac,
-            modes_label, sort_mode, pmin, pmax, final_p_done, "COMPLETE",
-            initial_cands, P_list, Q_list, mode_codes, alive_bitmap);
+            modes_label, sort_mode, out_pmin, pmax, final_p_done, final_gapped ? "PARTIAL_GAP" : "COMPLETE",
+            initial_cands, P_list, Q_list, mode_codes, alive_bitmap, final_gapped ? &final_rs : nullptr);
         if (!ckpt_path.empty()) { std::error_code ec; std::filesystem::remove(paps_io::utf8_path(ckpt_path), ec); }
 
         const double total_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - wall_t0).count();

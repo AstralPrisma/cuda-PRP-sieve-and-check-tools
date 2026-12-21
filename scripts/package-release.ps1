@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string]$SuiteVersion = "v2026.12.21.1",
+    [string]$SuiteVersion = "v2026.12.22",
     [string]$RawDirectory = (Join-Path $PSScriptRoot "..\release-assets\raw"),
     [string]$OutputDirectory = (Join-Path $PSScriptRoot "..\release-assets\packages"),
     [string]$BuildMetadataPath = "",
@@ -31,7 +31,7 @@ $versions = [ordered]@{
     GFPDIVSV = "1.5"
     GFPPSV = "1.1"
     PAPS = "1.2.1"
-    PAPSV = "1.4"
+    PAPSV = "2.0"
 }
 $selected = [ordered]@{}
 foreach ($tool in $Tools) { $selected[$tool] = $versions[$tool] }

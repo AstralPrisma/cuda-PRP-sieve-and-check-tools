@@ -1,3 +1,12 @@
+## v2026.12.22 (2026-12-22)
+
+- **Major Tier-1 Deep-Sieve Overhaul (`PAPSV 1.4 -> 2.0`, `5.82x` on RTX 5090)**:
+  - **Architecture**: Mod-3 exact bipartite split (`p == q (mod 3)`) + 1-Insert/2-Probe + 512-slot thread-contiguous `uint16_t` HT (`1 KB/thr`, 100% L2-resident on RTX 4060/4090/5090 at `B=128, BF=64 -> 12 warps/SM = 3.0 w/SMSP`) + 1-CTA-per-hit-prime 64-bit SMEM exact Pass-2 emitter (`~295x` Pass-2 speedup, `0` host FP).
+  - **Math & Micro-Arch**: Exact `(k<<(n&15)) < 2^32` filter (`Q_gen: 58 -> 13`), half-width 4-`IMAD.WIDE` `d_mont62_mul_u32_add1` (zero-cost Proth `+1`), 0-reduce 1-limb `step_down_16/32/64_t1`, 15-`u64` compact Radix-8 lazy `[0,2s)` stepping, 3-stage 2-`IMAD32` lazy bijective hash (`0 IMAD.WIDE`), 8-slot register deferred HT flush (`+16.9%`), L1-cached HT loads (`+29.5%`), branchless parallel `(3,2)` Bloom (`+11.2%` + `+1.03%` ABBA), `__constant__ c[3]` broadcast (`+5.4%`), 16-bit per-half HT tags (`+1.7%`), `GFP_OPT_STAGE0_32K=1` (`+2.0%`), per-slot `slots[2].st_xfer` streams, and `sm_count * 6` tail-free BPSW scaling.
+  - **Measured RTX 5090 (`sm_120`, 7-pair ABBA)**: **`3.58 M -> 20.69 M primes/s`** (static release binary **`20.83 M primes/s`**, `5.82x`, `528-559 W` / `92-97%` TDP, `87%` zero-HT ceiling; `21.26 M/s` live production after dead-Q compaction); Tier 0 (`1e9..1.2e9`) **`2.18 M -> 4.46 M primes/s`** (`2.05x`).
+  - **Correctness & Tooling**: Fixed `ptxas 12.8 sm_120` warp-shattering bug in legacy Tier-0/general probe loops via uniform `__ballot_sync + __syncwarp()`, fixed BPSW partial-warp `__ballot_sync` UB and 3 inline-PTX `"=&"` constraints, added CPU-only **`--merge`** with `PARTIAL_GAP` safety & `--strict-contiguous`, accelerated `.txt` saves ~14x, and expanded `--selftest` to 7 suites (all PASS + `compute-sanitizer memcheck` & `synccheck` **0 errors**, 100% exact parity across `1e8/1e9/2p32/1e10/1e12/1e13` and `v1.4` `--resume-txt`).
+- All other 15 tools (including `PAPS 1.2.1`) remain unchanged from `v2026.12.21.1`.
+
 ## v2026.12.21.1 (2026-12-21)
 
 - **Critical Correctness Fix (`PAPS 1.2 -> 1.2.1`)**:
