@@ -15,20 +15,21 @@ if (-not [IO.File]::Exists((Join-Path $boostPath "boost\multiprecision\cpp_int.h
     throw "BOOST_ROOT does not contain boost\multiprecision\cpp_int.hpp"
 }
 if ([IO.Path]::GetPathRoot($sourceDirectory) -ine [IO.Path]::GetPathRoot($boostPath)) {
-    throw "Place Boost headers on the same drive as this source tree so published binaries can use relative include paths"
+    $boostInclude = $boostPath
+} else {
+    $sourceUri = [Uri]($sourceDirectory.TrimEnd('\') + '\')
+    $boostUri = [Uri]($boostPath.TrimEnd('\') + '\')
+    $boostInclude = [Uri]::UnescapeDataString($sourceUri.MakeRelativeUri($boostUri).ToString()).Replace('/', '\')
+    if (-not $boostInclude) { $boostInclude = '.' }
 }
-$sourceUri = [Uri]($sourceDirectory.TrimEnd('\') + '\')
-$boostUri = [Uri]($boostPath.TrimEnd('\') + '\')
-$boostRelative = [Uri]::UnescapeDataString($sourceUri.MakeRelativeUri($boostUri).ToString()).Replace('/', '\')
-if (-not $boostRelative) { $boostRelative = '.' }
 New-Item -ItemType Directory -Path $outputPath -Force | Out-Null
 Push-Location $sourceDirectory
 try {
     foreach ($arch in $Architectures) {
         if ($arch -notmatch '^sm_\d+$') { throw "Invalid architecture: $arch" }
-        & $nvcc -O3 -std=c++17 --threads 1 "-arch=$arch" --default-stream per-thread `
+        & $nvcc -O3 -std=c++17 --threads 1 "-arch=$arch" --default-stream per-thread --cudart=static `
             -Xcompiler=/utf-8 -Xcompiler=/Zc:preprocessor -Xcompiler=/wd4038 `
-            "-I$boostRelative" CSPS.cu -o (Join-Path $outputPath "CSPS_$arch.exe")
+            "-I$boostInclude" CSPS.cu csps_baseb.cu -o (Join-Path $outputPath "CSPS_$arch.exe")
         if ($LASTEXITCODE -ne 0) { throw "nvcc failed for $arch" }
     }
 }

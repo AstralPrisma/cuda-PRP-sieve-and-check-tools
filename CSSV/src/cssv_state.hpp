@@ -7,6 +7,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -30,6 +31,12 @@
 
 namespace cssv {
 
+inline void append_u64_dec(std::string& out, u64 v) {
+    char buf[24];
+    auto res = std::to_chars(buf, buf + sizeof(buf), v);
+    out.append(buf, static_cast<size_t>(res.ptr - buf));
+}
+
 // No floating point conversion: a sieve depth must never be silently rounded.
 inline u64 parse_integer(const std::string& text) {
     if (text.empty() || text.size() > 4096)
@@ -52,8 +59,6 @@ inline u64 parse_integer(const std::string& text) {
         if (i < text.size() && (text[i] == '+' || text[i] == '-')) negative = text[i++] == '-';
         const size_t begin = i;
         while (i < text.size() && text[i] >= '0' && text[i] <= '9') {
-            // A saturated exponent is sufficient to reject overflow/nonintegral
-            // nonzero values, without overflowing the parser itself.
             exponent = std::min(100000, exponent * 10 + (text[i++] - '0'));
         }
         if (i == begin) throw std::runtime_error("missing scientific exponent");
@@ -117,6 +122,13 @@ inline void validate(const Snapshot& state) {
             throw std::runtime_error("CSSV state contains a factor outside its completed sieve range");
 }
 
+inline bool host_is_little_endian() {
+    const uint16_t v = 1;
+    uint8_t b = 0;
+    std::memcpy(&b, &v, 1);
+    return b == 1;
+}
+
 inline void put32(std::vector<uint8_t>& bytes, uint32_t value) {
     for (unsigned i = 0; i < 4; ++i) bytes.push_back(uint8_t(value >> (i * 8)));
 }
@@ -142,8 +154,6 @@ inline std::runtime_error file_error(const char* operation, const std::filesyste
                               " (OS error " + std::to_string(code) + ")");
 }
 
-// Temporary file is in the destination directory, exclusively created, flushed,
-// then atomically renamed. A failure before publication leaves the old file intact.
 inline void atomic_write(const std::filesystem::path& destination, const uint8_t* bytes, size_t size) {
     if (destination.empty() || destination.filename().empty()) throw std::runtime_error("empty output path");
     static std::atomic<unsigned long long> serial{0};
@@ -174,8 +184,17 @@ inline void atomic_write(const std::filesystem::path& destination, const uint8_t
             throw file_error("cannot close temporary output", temporary, GetLastError());
         }
         fd = INVALID_HANDLE_VALUE;
-        if (!MoveFileExW(temporary.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-            throw file_error("cannot atomically publish output", destination, GetLastError());
+        bool moved = false;
+        DWORD last_err = 0;
+        for (int attempt = 0; attempt < 8; ++attempt) {
+            if (MoveFileExW(temporary.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                moved = true;
+                break;
+            }
+            last_err = GetLastError();
+            Sleep(static_cast<DWORD>(5 + attempt * 10));
+        }
+        if (!moved) throw file_error("cannot atomically publish output", destination, last_err);
     } catch (...) {
         if (fd != INVALID_HANDLE_VALUE) CloseHandle(fd);
         DeleteFileW(temporary.c_str());
@@ -229,11 +248,12 @@ inline void atomic_write(const std::filesystem::path& destination, const uint8_t
 inline void save_state(const std::string& path, const Snapshot& state) {
     state_detail::validate(state);
     std::vector<uint8_t> bytes;
-    bytes.reserve(state_detail::HEADER_BYTES + state.factors.size() * 8 + state_detail::DIGEST_BYTES);
+    const size_t fbytes = state.factors.size() * 8;
+    bytes.reserve(state_detail::HEADER_BYTES + fbytes + state_detail::DIGEST_BYTES);
     const char magic[] = "CSSVST01";
     bytes.insert(bytes.end(), magic, magic + 8);
     state_detail::put32(bytes, 1);  // schema version
-    state_detail::put32(bytes, 0);  // reserved; reject unknown extensions
+    state_detail::put32(bytes, 0);  // reserved
     const Config& c = state.cfg;
     for (u64 value : {c.start, c.end, c.terms, c.pmin, c.pmax, state.frontier, u64(state.factors.size())})
         state_detail::put64(bytes, value);
@@ -242,7 +262,13 @@ inline void save_state(const std::string& path, const Snapshot& state) {
     state_detail::put32(bytes, c.both ? 1 : 0);
     state_detail::put32(bytes, c.reference ? 1 : 0);
     if (bytes.size() != state_detail::HEADER_BYTES) throw std::runtime_error("internal CSSV state schema mismatch");
-    for (u64 p : state.factors) state_detail::put64(bytes, p);
+    if (state_detail::host_is_little_endian() && fbytes > 0) {
+        const size_t off = bytes.size();
+        bytes.resize(off + fbytes);
+        std::memcpy(bytes.data() + off, state.factors.data(), fbytes);
+    } else {
+        for (u64 p : state.factors) state_detail::put64(bytes, p);
+    }
     CheckpointSha256 hash;
     hash.update(bytes.data(), bytes.size());
     const auto digest = hash.final();
@@ -294,7 +320,11 @@ inline Snapshot load_state(const std::string& path) {
         bytes.size() != at + expected * 8 + state_detail::DIGEST_BYTES)
         throw std::runtime_error("CSSV state dimensions or length mismatch");
     state.factors.resize(expected);
-    for (u64& p : state.factors) p = state_detail::get64(bytes, at);
+    if (state_detail::host_is_little_endian() && expected > 0) {
+        std::memcpy(state.factors.data(), bytes.data() + at, expected * 8);
+    } else {
+        for (u64& p : state.factors) p = state_detail::get64(bytes, at);
+    }
     state_detail::validate(state);
     return state;
 }
@@ -303,21 +333,19 @@ inline void write_factors(const std::string& path, const Snapshot& state) {
     state_detail::validate(state);
     const size_t width = state.cfg.both ? 2 : 1;
     std::string text;
-    // Avoid reserving 80 MB for sparse output, but bound any growth by 84 MB.
-    text.reserve(state.factors.size() * 3);
+    text.reserve(state.factors.size() * 4 + 64);
     for (size_t i = 0; i < state.factors.size(); i += width) {
         for (size_t j = 0; j < width; ++j) {
-            if (j) text += ' ';
+            if (j) text.push_back(' ');
             const u64 p = state.factors[i + j];
-            text += std::to_string(p == NONE ? 0 : p);
+            if (p == NONE) text.push_back('0');
+            else append_u64_dec(text, p);
         }
-        text += '\n';
+        text.push_back('\n');
     }
     state_detail::atomic_write(std::filesystem::u8path(path), reinterpret_cast<const uint8_t*>(text.data()), text.size());
 }
 
-// An OS lock, not a stale-PID file. Keep the sidecar after unlocking so another
-// process can never acquire a different inode under the same lock filename.
 class PathLock {
 public:
     explicit PathLock(const std::string& output_path) {

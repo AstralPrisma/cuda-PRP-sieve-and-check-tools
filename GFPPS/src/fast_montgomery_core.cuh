@@ -4114,16 +4114,16 @@ inline cpp_int pow2_mod_fast(uint32_t e, const cpp_int& n) {
     const uint32_t sh = (nbits > k) ? (nbits - k) : 0u;
     const cpp_int n_top = n >> sh;
     const uint32_t keff = static_cast<uint32_t>(boost::multiprecision::msb(n_top) + 1);
-    const uint32_t target_prec = delta + 16u;
-    uint32_t cur = 32u;
+    const uint32_t target_prec = std::max<uint32_t>(48u, delta + 16u);
+    uint32_t cur = 48u;
     const uint32_t init_sh = (keff > 60u) ? (keff - 60u) : 0u;
-    const uint64_t nt60 = static_cast<uint64_t>(n_top >> init_sh);
+    const uint64_t nt60 = static_cast<uint64_t>(n_top >> init_sh) + (init_sh > 0u ? 1ull : 0ull);
     const uint32_t nt_bits = keff - init_sh;
     cpp_int x = (cpp_int(1) << (nt_bits + cur)) / nt60;
     while (cur < target_prec) {
-        const uint32_t next = std::min(target_prec, cur * 2u);
-        const uint32_t dsh = (keff > next + 4u) ? (keff - (next + 4u)) : 0u;
-        const cpp_int nd = (n_top >> dsh) + 1;
+        const uint32_t next = std::min(target_prec, cur * 2u - 4u);
+        const uint32_t dsh = (keff > next + 8u) ? (keff - (next + 8u)) : 0u;
+        const cpp_int nd = (dsh > 0u) ? ((n_top >> dsh) + 1) : n_top;
         const uint32_t dbits = keff - dsh;
         cpp_int prod = fast_redc::fast_mul_cpu(nd, x);
         cpp_int term = (cpp_int(1) << (dbits + cur + 1u)) - prod;

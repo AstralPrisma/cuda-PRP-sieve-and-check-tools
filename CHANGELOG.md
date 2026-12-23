@@ -1,3 +1,13 @@
+## v2026.12.24 (2026-12-24)
+
+- **CSPS `1.5 -> 2.0.2` (Base-B 1.0-Conv Engine + Critical Windows Zero-GMP Newton Reciprocal Fix)**:
+  - **Algorithm & Performance (`2.0`)**: Dedicated `terms=2` Base-B 1.0-Conv 5-kernel NTT engine (`catena_baseb_engine.cuh`) + `PRIMESEEKER_LAYOUT_CACHE` / MPS autotune cache (`3.00x` 1x / `9.60x` 8x MPS on RTX 5090, `2.00x-2.38x` on RTX 4060).
+  - **Windows Zero-GMP Checkpoint & Resume (`2.0.1 -> 2.0.2`)**: Replaced Boost `O(N^2)` division with exact `O(M)` mod `N` + cached `O(M log M)` Barrett/REDC + divide-and-conquer Base-B conversion (`17.5s -> 0.21s` checkpoint save). Fixed a critical precision-drift bug in `fast_newton_recip` (`catena_baseb_engine.cuh`) and `pow2_mod_fast` (`fast_montgomery_core.cuh`) where doubling precision without guard bits (`next = cur * 2`) followed the divergent recurrence `C_{k+1} = C_k^2 + 1`, causing 484-bit quotient drift and an infinite hang in `while (r >= b)` when resuming large Base-B checkpoints on Windows. Fixed via `cur = 48`, rounded-up `dt60`, `next = min(target, 2*cur - 4)`, and `+8` divisor guard bits (`C_{k+1} <= C_k^2/16 + 1.008 < 2` inductively for all bit widths). Verified on 1.97M-bit `Catena(x=62033,terms=2,step=1)+1` resume (`3.97s`, bit-exact checksum parity with Linux GMP).
+  - *Audit Note*: Because every caller enforces exact Euclidean post-conditions (`0 <= r < b`), the old bug could only hang (liveness) and never emit silently corrupted results.
+- **CSSV `1.5 -> 2.0`**: Two-round sieve optimization with on-GPU deterministic BPSW (`cssv_gpu_bpsw.cuh`, `gfp_bpsw_gpu.cuh`).
+- **GFPPS `1.7 -> 1.7.1`**: Applied the same guard-bit Newton reciprocal fix to `pow2_mod_fast` in `GFPPS/src/fast_montgomery_core.cuh` (Windows zero-GMP `delta > 128` path); `--selftest` 17/17 PASS on both Linux & Windows RTX 4060.
+- All other 13 tools retain their verified `v2026.12.22` builds unchanged.
+
 ## v2026.12.22 (2026-12-22)
 
 - **Major Tier-1 Deep-Sieve Overhaul (`PAPSV 1.4 -> 2.0`, `5.82x` on RTX 5090)**:

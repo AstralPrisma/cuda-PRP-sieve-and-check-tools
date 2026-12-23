@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string]$SuiteVersion = "v2026.12.22",
+    [string]$SuiteVersion = "v2026.12.24",
     [string]$RawDirectory = (Join-Path $PSScriptRoot "..\release-assets\raw"),
     [string]$OutputDirectory = (Join-Path $PSScriptRoot "..\release-assets\packages"),
     [string]$BuildMetadataPath = "",
@@ -19,15 +19,15 @@ $versions = [ordered]@{
     GFPS = "4.11"
     GPRPS = "2.10"
     PRPS = "2.9"
-    GFPPS = "1.7"
+    GFPPS = "1.7.1"
     GFNSV = "1.6"
     GPRSV_K = "2.7"
     GPRSV_N = "1.4"
     GNCWSV = "1.3.0"
     GHCWSV = "1.8"
     GHCWPS = "2.0"
-    CSPS = "1.5"
-    CSSV = "1.5"
+    CSPS = "2.0.2"
+    CSSV = "2.0"
     GFPDIVSV = "1.5"
     GFPPSV = "1.1"
     PAPS = "1.2.1"
