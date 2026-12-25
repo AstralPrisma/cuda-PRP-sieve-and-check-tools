@@ -27,7 +27,7 @@ source_hash="$(sha256sum "${src}" | awk '{print $1}')"
 mkdir -p "${out_dir}"
 out_dir="$(cd -- "${out_dir}" && pwd)"
 cd "${tool_dir}"
-"${nvcc_bin}" -O3 -std=c++17 \
+"${nvcc_bin}" -O3 -std=c++17 --threads 0 \
   -gencode arch=compute_86,code=sm_86 \
   -gencode arch=compute_89,code=sm_89 \
   -gencode arch=compute_100,code=sm_100 \

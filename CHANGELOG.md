@@ -1,3 +1,18 @@
+## v2026.12.25 (2026-12-25)
+
+- **PRPS `2.9 -> 3.0` (3-Pass Fused NTT + Absorber-4k Engine + Critical Prime-Residue Absorber Self-Healing Fix)**:
+  - **Core Engine & Certificate Acceleration**: Upgraded base-2 `k*2^n ± 1` engine to 3-pass fused NTT (`outer_m ∈ {1, 3, 5}`) + zero-SMEM carry-absorber fold (`absorber-4k`) + relaxed DIT+CRT fusion + GPU-resident Shamir multi-exp proof compression (`PRPS_CERT` / `PRPS_PROOFNOTES`, byte-identical to `prst -proof build 512`), `0 B` local spill across `sm_86`/`sm_89`/`sm_100`/`sm_120`; added `--threads 0` parallel multi-SM builds to `build-linux.sh` and `build-windows.ps1`.
+  - **Critical Prime-Residue Absorber Fix**: On real Riesel primes `N = D*R - 1` with `(a/N) = -1` (e.g. `1225*2^1317269-1`, `a = 3`), step `n-1` hits `X_{n-1} = (D-a)*R - 1` (all `low` digits equal to `2^g - 1`), and on Proth primes `N = D*R + 1`, trailing steps hit `±R` (all-zero low digits), deterministically tripping the carry-absorber invariant. Fixed with two complementary layers:
+    1. **Zero-overhead tail guard**: Last 64 squarings (`done_sq >= n - 64`) switch to exact 5-kernel `FastCarryMap` mode (`<0.001%` runtime cost), eliminating trips on all Riesel primes and `1 - 2^-63` of Proth primes.
+    2. **Automatic rollback & cert self-healing**: Periodic 5% `d_safe_digits` snapshots automatically roll back (including `PRPS_POINTS` truncation) and finish in `exact-5k` if any extreme mid-chain sparse residue (e.g., Proth `j > 64` or small-order witness) ever trips; `PRPS_CERT` similarly retries in `exact-5k` automatically.
+  - **Additional Fixes**: Fixed `finalize_pending_carries()` skipping `sticky_fail` check when `!pending_carries` (e.g. after final `PRPS_POINTS` emit); unified omitted CLI Fermat witness default from `2` to `3` to match `--help`; expanded `--selftest` with real absorber-scale primes (`1*2^11213-1`, `5*2^5947+1`, `3*2^2816+1`, `1*2^44497-1`) and a live Layer-2 rollback stress test (`1*2^65536+1, a=2`).
+  - **Verification**: Verified `1225*2^1317269-1` (`a=3`) on Linux RTX 4090 (with `PRPS_POINTS`/`PRPS_CERT`/`PRPS_PROOFNOTES` 100% byte-identical vs `PRPS_NO_ABSORBER=1` and verified `probable prime` in `0.7s` by `prst -proof build 512`) and Windows RTX 4060 (`58.7s`, `result=PRP, res64=0000000000000001`).
+- **GPRSV_K `2.7 -> 2.8` (Compact16 Pinned H2D Streaming + Steady-State Auto-Probe)**:
+  - Added `Compact16` (`2 B/prime` in 128-prime chunks: 1 `uint64_t` base + 128 `uint16_t` half-offsets) pinned H2D prime batching with automatic raw fallback, cutting PCIe host-to-device prime transfer bandwidth by ~4x.
+  - Added steady-state GPU BPSW vs CPU `primesieve` throughput auto-probe (`probe_gpu_bpsw_pps`, warming lazy `sqrt(p)` iterator init before timing) for optimal prime-source selection.
+  - Verified `0 B` spill across all 4 SM targets (Linux static `GLIBC_2.34` + Windows CUDA 13.3) and `--selftest` 17,929/17,929 PASS on both Linux & Windows RTX 4060.
+- All other 14 tools retain their verified `v2026.12.24` builds unchanged.
+
 ## v2026.12.24 (2026-12-24)
 
 - **CSPS `1.5 -> 2.0.2` (Base-B 1.0-Conv Engine + Critical Windows Zero-GMP Newton Reciprocal Fix)**:

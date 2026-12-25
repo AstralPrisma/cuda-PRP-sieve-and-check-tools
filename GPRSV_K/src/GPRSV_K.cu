@@ -106,7 +106,7 @@ constexpr uint64_t PMAX_MAX = (UINT64_C(1) << 62) - 1;
 constexpr uint32_t BMAX_MAX = (UINT32_C(1) << 31);
 constexpr uint32_t NMAX_MAX = (UINT32_C(1) << 31);
 constexpr uint64_t SIGN_BIT = UINT64_C(1) << 63;
-constexpr const char* APP_VERSION = "2.7";
+constexpr const char* APP_VERSION = "2.8";
 enum class FileFormat : int { Unknown = 0, ABCD, ABC, NewPGen };
 enum class PrimeMode : int { Auto = 0, Gpu, PrimeSieve, Segmented, MillerRabin };
 struct Options {
@@ -1029,39 +1029,62 @@ static std::string wide_to_utf8(const std::wstring& w) {
 };
 
 
+static constexpr uint32_t HOST_COMPACT_CHUNK_SHIFT = 7u;
+static constexpr size_t   HOST_COMPACT_CHUNK_SIZE  = static_cast<size_t>(1u) << HOST_COMPACT_CHUNK_SHIFT; // 128
+
 struct PrimeBatch {
     std::shared_ptr<void> owner;
-    const uint64_t* data = nullptr;
+    const uint64_t* data = nullptr;       // non-compact: raw primes; compact: chunk bases (1 per 128 primes)
+    const uint16_t* half_offs = nullptr;  // compact only: (p - base) >> 1
     size_t count = 0;
+    size_t chunk_count = 0;
+    uint64_t first_prime = 0;
+    uint64_t last_prime = 0;
     bool pinned = false;
+    bool compact16 = false;
 
     void clear() {
         owner.reset();
         data = nullptr;
+        half_offs = nullptr;
         count = 0;
+        chunk_count = 0;
+        first_prime = 0;
+        last_prime = 0;
         pinned = false;
+        compact16 = false;
     }
     bool empty() const { return count == 0; }
     uint64_t first() const {
         if (empty()) fail("Internal empty prime batch");
-        return data[0];
+        return compact16 ? first_prime : data[0];
     }
     uint64_t last() const {
         if (empty()) fail("Internal empty prime batch");
-        return data[count - 1];
+        return compact16 ? last_prime : data[count - 1];
     }
 };
 
 struct PinnedPrimeRegion {
     uint64_t* ptr = nullptr;
     size_t capacity = 0;
+    uint16_t* c_offs = nullptr;
+    size_t c_capacity = 0;
+    uint64_t* c_bases = nullptr;
+    size_t c_base_capacity = 0;
     size_t count = 0;
+    size_t c_chunks = 0;
+    uint64_t first_p = 0;
+    uint64_t last_p = 0;
+    bool compact16 = false;
 
     PinnedPrimeRegion() = default;
     PinnedPrimeRegion(const PinnedPrimeRegion&) = delete;
     PinnedPrimeRegion& operator=(const PinnedPrimeRegion&) = delete;
     ~PinnedPrimeRegion() {
         if (ptr) cudaFreeHost(ptr);
+        if (c_offs) cudaFreeHost(c_offs);
+        if (c_bases) cudaFreeHost(c_bases);
     }
 };
 
@@ -1107,6 +1130,10 @@ public:
         }
 
         region->count = 0;
+        region->c_chunks = 0;
+        region->first_p = 0;
+        region->last_p = 0;
+        region->compact16 = false;
         PinnedPrimeRegion* raw = region.release();
         auto self = shared_from_this();
         return std::shared_ptr<PinnedPrimeRegion>(
@@ -1117,7 +1144,7 @@ public:
 
     void grow(PinnedPrimeRegion& region, size_t needed) {
         if (needed <= region.capacity) return;
-        size_t grown = region.capacity + region.capacity / 2 + 4096;
+        size_t grown = region.capacity ? (region.capacity + region.capacity / 2 + 4096) : std::max<size_t>(initial_capacity_, needed);
         if (grown < needed) grown = needed;
         if (grown > std::numeric_limits<size_t>::max() / sizeof(uint64_t))
             fail("Pinned prime-region capacity overflow");
@@ -1126,8 +1153,8 @@ public:
         CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&replacement),
                                  grown * sizeof(uint64_t),
                                  cudaHostAllocPortable));
-        std::memcpy(replacement, region.ptr, region.count * sizeof(uint64_t));
-        CUDA_CHECK(cudaFreeHost(region.ptr));
+        if (region.ptr && region.count) std::memcpy(replacement, region.ptr, region.count * sizeof(uint64_t));
+        if (region.ptr) CUDA_CHECK(cudaFreeHost(region.ptr));
         size_t old_capacity = region.capacity;
         region.ptr = replacement;
         region.capacity = grown;
@@ -1135,7 +1162,41 @@ public:
         {
             std::lock_guard<std::mutex> lock(mu_);
             allocated_bytes_ += (grown - old_capacity) * sizeof(uint64_t);
-            ++growths_;
+            if (old_capacity != 0) ++growths_;
+        }
+    }
+
+    void grow_compact(PinnedPrimeRegion& region, size_t needed) {
+        if (needed <= region.c_capacity) return;
+        size_t grown = region.c_capacity ? (region.c_capacity + region.c_capacity / 2 + 4096) : std::max<size_t>(initial_capacity_, needed);
+        if (grown < needed) grown = needed;
+        grown = (grown + HOST_COMPACT_CHUNK_SIZE - 1) & ~(HOST_COMPACT_CHUNK_SIZE - 1);
+        const size_t new_bases = grown >> HOST_COMPACT_CHUNK_SHIFT;
+
+        uint16_t* rep_offs = nullptr;
+        uint64_t* rep_bases = nullptr;
+        CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&rep_offs),
+                                 grown * sizeof(uint16_t),
+                                 cudaHostAllocPortable));
+        CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&rep_bases),
+                                 new_bases * sizeof(uint64_t),
+                                 cudaHostAllocPortable));
+        if (region.c_offs && region.count) std::memcpy(rep_offs, region.c_offs, region.count * sizeof(uint16_t));
+        if (region.c_bases && region.c_chunks) std::memcpy(rep_bases, region.c_bases, region.c_chunks * sizeof(uint64_t));
+        if (region.c_offs) CUDA_CHECK(cudaFreeHost(region.c_offs));
+        if (region.c_bases) CUDA_CHECK(cudaFreeHost(region.c_bases));
+        const size_t old_bytes = region.c_capacity * sizeof(uint16_t) + region.c_base_capacity * sizeof(uint64_t);
+        const size_t new_bytes = grown * sizeof(uint16_t) + new_bases * sizeof(uint64_t);
+        const bool was_init = (region.c_capacity != 0);
+        region.c_offs = rep_offs;
+        region.c_capacity = grown;
+        region.c_bases = rep_bases;
+        region.c_base_capacity = new_bases;
+
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            allocated_bytes_ += (new_bytes - old_bytes);
+            if (was_init) ++growths_;
         }
     }
 
@@ -1164,15 +1225,19 @@ public:
 
 private:
     void allocate_initial(PinnedPrimeRegion& region) {
-        if (initial_capacity_ > std::numeric_limits<size_t>::max() / sizeof(uint64_t))
-            fail("Pinned prime-region allocation overflow");
-        CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&region.ptr),
-                                 initial_capacity_ * sizeof(uint64_t),
+        const size_t cap = (initial_capacity_ + HOST_COMPACT_CHUNK_SIZE - 1) & ~(HOST_COMPACT_CHUNK_SIZE - 1);
+        const size_t bases = cap >> HOST_COMPACT_CHUNK_SHIFT;
+        CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&region.c_offs),
+                                 cap * sizeof(uint16_t),
                                  cudaHostAllocPortable));
-        region.capacity = initial_capacity_;
+        CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&region.c_bases),
+                                 bases * sizeof(uint64_t),
+                                 cudaHostAllocPortable));
+        region.c_capacity = cap;
+        region.c_base_capacity = bases;
         {
             std::lock_guard<std::mutex> lock(mu_);
-            allocated_bytes_ += initial_capacity_ * sizeof(uint64_t);
+            allocated_bytes_ += cap * sizeof(uint16_t) + bases * sizeof(uint64_t);
         }
     }
 
@@ -1206,13 +1271,14 @@ public:
                 PrimeMode requested, uint64_t mr_switch_sqrt, uint32_t segment_mib,
                 uint32_t requested_prime_threads, uint32_t prime_region_batches,
                 uint32_t prime_prefetch, uint32_t cuda_streams,
-                bool quiet, int cuda_device = 0)
-        : pmin_(pmin), pmax_(pmax), batch_size_(batch_size),
+                bool quiet, int cuda_device = 0, uint64_t cpu_small_prime = 100000ULL)
+        : pmin_(pmin), pmax_(pmax),
+          batch_size_((batch_size + HOST_COMPACT_CHUNK_SIZE - 1) & ~(HOST_COMPACT_CHUNK_SIZE - 1)),
           segment_mib_(segment_mib),
           ps_region_batches_(std::max<uint32_t>(1, prime_region_batches)),
           prime_prefetch_(std::max<uint32_t>(1, prime_prefetch)),
           cuda_streams_(std::max<uint32_t>(1, cuda_streams)),
-          quiet_(quiet), cuda_device_(cuda_device) {
+          quiet_(quiet), cuda_device_(cuda_device), cpu_small_prime_(cpu_small_prime) {
         uint64_t root = isqrt_u64(pmax_);
         unsigned hardware_threads = std::thread::hardware_concurrency();
         if (hardware_threads == 0) hardware_threads = 1;
@@ -1315,7 +1381,7 @@ public:
             std::ostringstream oss;
             oss << "parallel libprimesieve (" << prime_threads_ << " iterator"
                 << (prime_threads_ == 1 ? "" : "s") << ", "
-                << ps_region_batches_ << " batches/region, direct pinned regions, "
+                << ps_region_batches_ << " batches/region, Compact16 2B/p pinned H2D, "
                 << ps_->loaded_name() << ")";
             return oss.str();
         }
@@ -1435,8 +1501,65 @@ private:
                     ps_pinned_pool_->acquire();
                 if (!result) break;
 
-                // One jump per coarse region, not one jump per CUDA batch.
-                // libprimesieve now writes directly into page-locked memory.
+                const bool try_compact = (region.low > std::max<uint64_t>(cpu_small_prime_, 2ULL)) &&
+                                         !(region.low <= UINT32_MAX && region.high > UINT32_MAX);
+                result->compact16 = try_compact;
+                uint64_t cur_base = 0;
+
+                auto fallback_compact_to_raw = [&](size_t cur_n) {
+                    ps_pinned_pool_->grow(*result, cur_n + 4096);
+                    for (size_t k = 0; k < cur_n; ++k) {
+                        result->ptr[k] = result->c_bases[k >> HOST_COMPACT_CHUNK_SHIFT] +
+                                         (static_cast<uint64_t>(result->c_offs[k]) << 1);
+                    }
+                    result->compact16 = false;
+                };
+
+                auto append_primes = [&](const uint64_t* src, size_t cnt) {
+                    if (cnt == 0) return;
+                    if (result->count > std::numeric_limits<size_t>::max() - cnt)
+                        fail("prime span overflow");
+                    if (result->count == 0) result->first_p = src[0];
+                    result->last_p = src[cnt - 1];
+
+                    if (result->compact16) {
+                        if (result->count + cnt > result->c_capacity)
+                            ps_pinned_pool_->grow_compact(*result, result->count + cnt);
+                        uint16_t* offs = result->c_offs;
+                        uint64_t* bases = result->c_bases;
+                        size_t n = result->count;
+                        for (size_t j = 0; j < cnt; ++j) {
+                            const uint64_t q = src[j];
+                            if ((n & (HOST_COMPACT_CHUNK_SIZE - 1)) == 0) {
+                                cur_base = q;
+                                bases[n >> HOST_COMPACT_CHUNK_SHIFT] = cur_base;
+                                offs[n++] = 0u;
+                            } else {
+                                const uint64_t diff = q - cur_base;
+                                if ((diff & 1ULL) != 0ULL || (diff >> 1) > 65535ULL) {
+                                    result->count = n;
+                                    result->c_chunks = (n + HOST_COMPACT_CHUNK_SIZE - 1) >> HOST_COMPACT_CHUNK_SHIFT;
+                                    fallback_compact_to_raw(n);
+                                    const size_t rem = cnt - j;
+                                    if (result->count + rem > result->capacity)
+                                        ps_pinned_pool_->grow(*result, result->count + rem);
+                                    std::memcpy(result->ptr + result->count, src + j, rem * sizeof(uint64_t));
+                                    result->count += rem;
+                                    return;
+                                }
+                                offs[n++] = static_cast<uint16_t>(diff >> 1);
+                            }
+                        }
+                        result->count = n;
+                        result->c_chunks = (n + HOST_COMPACT_CHUNK_SIZE - 1) >> HOST_COMPACT_CHUNK_SHIFT;
+                    } else {
+                        if (result->count + cnt > result->capacity)
+                            ps_pinned_pool_->grow(*result, result->count + cnt);
+                        std::memcpy(result->ptr + result->count, src, cnt * sizeof(uint64_t));
+                        result->count += cnt;
+                    }
+                };
+
                 ps_->jump_iterator(&it, region.low - 1, region.high);
                 if (bulk_prime_copy) {
                     for (;;) {
@@ -1449,13 +1572,7 @@ private:
                             ? span.first : std::lower_bound(span.first, end, region.low);
                         const auto* stop = (end[-1] <= region.high)
                             ? end : std::upper_bound(first, end, region.high);
-                        const size_t count = static_cast<size_t>(stop - first);
-                        if (count > std::numeric_limits<size_t>::max() - result->count)
-                            fail("prime span overflow");
-                        if (result->count + count > result->capacity)
-                            ps_pinned_pool_->grow(*result, result->count + count);
-                        if (count) std::memcpy(result->ptr + result->count, first, count * sizeof(uint64_t));
-                        result->count += count;
+                        append_primes(first, static_cast<size_t>(stop - first));
                         if (stop != end) break;
                     }
                 } else {
@@ -1466,9 +1583,7 @@ private:
                             fail("libprimesieve returned PRIMESIEVE_ERROR");
                         if (q > region.high) break;
                         if (q < region.low) continue;
-                        if (result->count == result->capacity)
-                            ps_pinned_pool_->grow(*result, result->count + 1);
-                        result->ptr[result->count++] = q;
+                        append_primes(&q, 1);
                     }
                 }
                 if (g_interrupted) break;
@@ -1514,9 +1629,26 @@ private:
                     size_t n = std::min<size_t>(
                         remaining, static_cast<size_t>(batch_size_));
                     batch.owner = ps_current_region_;
-                    batch.data = ps_current_region_->ptr + ps_current_region_offset_;
                     batch.count = n;
                     batch.pinned = true;
+                    if (ps_current_region_->compact16) {
+                        const size_t base_off = ps_current_region_offset_ >> HOST_COMPACT_CHUNK_SHIFT;
+                        const size_t chunks = (n + HOST_COMPACT_CHUNK_SIZE - 1) >> HOST_COMPACT_CHUNK_SHIFT;
+                        batch.compact16 = true;
+                        batch.data = ps_current_region_->c_bases + base_off;
+                        batch.half_offs = ps_current_region_->c_offs + ps_current_region_offset_;
+                        batch.chunk_count = chunks;
+                        batch.first_prime = batch.data[0] + (static_cast<uint64_t>(batch.half_offs[0]) << 1);
+                        batch.last_prime = batch.data[(n - 1) >> HOST_COMPACT_CHUNK_SHIFT] +
+                                           (static_cast<uint64_t>(batch.half_offs[n - 1]) << 1);
+                    } else {
+                        batch.compact16 = false;
+                        batch.data = ps_current_region_->ptr + ps_current_region_offset_;
+                        batch.half_offs = nullptr;
+                        batch.chunk_count = 0;
+                        batch.first_prime = batch.data[0];
+                        batch.last_prime = batch.data[n - 1];
+                    }
                     ps_current_region_offset_ += n;
                     if (ps_current_region_offset_ == ps_current_region_->count)
                         finish_current_primesieve_region();
@@ -1665,6 +1797,7 @@ private:
     uint32_t cuda_streams_ = 3;
     bool quiet_;
     int cuda_device_ = 0;
+    uint64_t cpu_small_prime_ = 100000ULL;
     PrimeMode mode_ = PrimeMode::Auto;
 
     std::unique_ptr<PrimeSieveRuntime> ps_;
@@ -2823,7 +2956,7 @@ __device__ __forceinline__ uint32_t d_mark_residue_t(
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-#define GPRSVK_SIEVE_MIN_BLOCKS 4
+#define GPRSVK_SIEVE_MIN_BLOCKS 3
 #else
 #define GPRSVK_SIEVE_MIN_BLOCKS 6
 #endif
@@ -3510,6 +3643,7 @@ struct GpuCompletion {
     uint64_t prime_count = 0;
     uint64_t last_prime = 0;
     uint64_t removed = 0;
+    uint64_t h2d_bytes = 0;
     double h2d_ms = 0.0;
     double reset_ms = 0.0;
     double kernel_ms = 0.0;
@@ -3805,8 +3939,136 @@ public:
         gpu_pg_ready_ = false;
     }
 
+    double probe_gpu_bpsw_pps(uint64_t probe_lo, uint64_t probe_hi) {
+        if ((probe_lo & 1ULL) == 0ULL) ++probe_lo;
+        if ((probe_hi & 1ULL) == 0ULL && probe_hi > probe_lo) --probe_hi;
+        if (probe_hi <= probe_lo) return 0.0;
+        init_gpu_primegen();
+        const uint64_t max_span = (static_cast<uint64_t>(gpu_chunk_odds_) << 1) - 2ULL;
+        if (probe_hi - probe_lo > max_span) probe_hi = probe_lo + max_span;
+        auto& g = gpu_pg_[0];
+        const uint32_t total_odds = static_cast<uint32_t>(((probe_hi - probe_lo) >> 1) + 1ULL);
+        const uint32_t s0_blocks = (total_odds + GPU_STAGE0_TILE_ODDS - 1u) / GPU_STAGE0_TILE_ODDS;
+        const uint32_t s12_blocks = static_cast<uint32_t>(prop_.multiProcessorCount) * 8u;
+        auto run_once = [&]() -> std::pair<uint32_t, float> {
+            CUDA_CHECK(cudaEventRecord(g.ev_start, g.stream));
+            CUDA_CHECK(cudaMemsetAsync(g.d_counts.ptr, 0, 4u * sizeof(uint32_t), g.stream));
+            gprsvk_presieve_stage0<<<s0_blocks, 256, 0, g.stream>>>(
+                probe_lo, total_odds, d_small_primes_.ptr, small_prime_count_, GPU_STAGE0_SMALL_LIMIT,
+                g.d_s1_idx.ptr, g.d_counts.ptr + 0);
+            gprsvk_sprp2_stage1<<<s12_blocks, 128, 0, g.stream>>>(
+                probe_lo, g.d_s1_idx.ptr, g.d_counts.ptr + 0,
+                g.d_s2_d5_idx.ptr, g.d_counts.ptr + 1,
+                g.d_s2_gen_idx.ptr, g.d_counts.ptr + 2);
+#if GPRSVK_OPT_D5_LADDER
+            if (probe_hi > UINT32_MAX) {
+                gprsvk_bpsw_stage2_d5<<<s12_blocks, 128, 0, g.stream>>>(
+                    probe_lo, g.d_s2_d5_idx.ptr, g.d_counts.ptr + 1,
+                    g.d_primes.ptr, g.d_counts.ptr + 3);
+            }
+#endif
+            gprsvk_bpsw_stage2_gen<<<s12_blocks, 128, 0, g.stream>>>(
+                probe_lo, g.d_s2_gen_idx.ptr, g.d_counts.ptr + 2,
+                g.d_primes.ptr, g.d_counts.ptr + 3);
+            CUDA_CHECK(cudaEventRecord(g.ev_gen_done, g.stream));
+            CUDA_CHECK(cudaMemcpyAsync(g.h_prime_cnt.ptr, g.d_counts.ptr + 3, sizeof(uint32_t),
+                                       cudaMemcpyDeviceToHost, g.stream));
+            CUDA_CHECK(cudaStreamSynchronize(g.stream));
+            float ms = 0.0f;
+            CUDA_CHECK(cudaEventElapsedTime(&ms, g.ev_start, g.ev_gen_done));
+            return {*g.h_prime_cnt.ptr, ms};
+        };
+        (void)run_once();
+        auto res = run_once();
+        if (res.second <= 0.0f || res.first == 0u) return 0.0;
+        return static_cast<double>(res.first) / (static_cast<double>(res.second) / 1000.0);
+    }
+
+    void submit_compact16(const PrimeBatch& batch) {
+        const size_t prime_count = batch.count;
+        const size_t chunk_count = batch.chunk_count;
+        if (prime_count == 0) return;
+        if (order_.size() >= slots_.size())
+            fail("Internal CUDA pipeline overflow: retire a slot before submit");
+
+        size_t slot_index = next_slot_;
+        for (size_t tries = 0; tries < slots_.size(); ++tries) {
+            if (!slots_[slot_index]->in_flight) break;
+            slot_index = (slot_index + 1) % slots_.size();
+        }
+        Slot& s = *slots_[slot_index];
+        if (s.in_flight) fail("No free CUDA submission slot");
+        next_slot_ = (slot_index + 1) % slots_.size();
+
+        ensure_compact_device_capacity(s, prime_count, chunk_count);
+        ++direct_pinned_batches_;
+
+        const uint64_t min_p_batch = batch.first_prime;
+        const uint64_t max_p_batch = batch.last_prime;
+
+        CUDA_CHECK(cudaEventRecord(s.start, s.stream));
+        CUDA_CHECK(cudaMemcpyAsync(s.d_primes.ptr, batch.data,
+                                   chunk_count * sizeof(uint64_t),
+                                   cudaMemcpyHostToDevice, s.stream));
+        CUDA_CHECK(cudaMemcpyAsync(s.d_half_offs.ptr, batch.half_offs,
+                                   prime_count * sizeof(uint16_t),
+                                   cudaMemcpyHostToDevice, s.stream));
+        CUDA_CHECK(cudaEventRecord(s.h2d_done, s.stream));
+
+        uint32_t* bits_m = p_.opt.only_twins ? d_twin_.ptr : d_minus_.ptr;
+        uint32_t* bits_p = p_.opt.only_twins ? d_twin_.ptr : d_plus_.ptr;
+        uint64_t* fac_m  = p_.opt.only_twins ? d_twin_factor_.ptr : d_minus_factor_.ptr;
+        uint64_t* fac_p  = p_.opt.only_twins ? d_twin_factor_.ptr : d_plus_factor_.ptr;
+
+        const bool is_b2 = (p_.opt.base == 2u);
+        const bool tier0 = (max_p_batch <= UINT32_MAX);
+        const bool fast_p = (min_p_batch > p_.opt.max_k);
+        auto launch_tw = [&](auto tier_tag, auto b2_tag, auto fp_tag) {
+            constexpr int T = decltype(tier_tag)::value;
+            constexpr bool B2 = decltype(b2_tag)::value;
+            constexpr bool FP = decltype(fp_tag)::value;
+            twinsieve_kernel_t<T, B2, true, FP><<<p_.opt.blocks, p_.opt.threads, 0, s.stream>>>(
+                s.d_primes.ptr, s.d_half_offs.ptr, nullptr, prime_count,
+                p_.opt.base, p_.opt.n, bdiv_, d_inv_lut2_.ptr,
+                p_.opt.min_k, p_.opt.max_k, stride_shift_,
+                p_.exact_multiplier_known ? p_.exact_multiplier : 0ULL,
+                p_.opt.only_twins,
+                bits_m, bits_p, fac_m, fac_p, s.d_removed.ptr);
+        };
+        auto dispatch_fp = [&](auto tier_tag, auto b2_tag) {
+            if (fast_p) launch_tw(tier_tag, b2_tag, std::true_type{});
+            else        launch_tw(tier_tag, b2_tag, std::false_type{});
+        };
+        if (is_b2) {
+            if (tier0) dispatch_fp(std::integral_constant<int, 0>{}, std::true_type{});
+            else       dispatch_fp(std::integral_constant<int, 1>{}, std::true_type{});
+        } else {
+            if (tier0) dispatch_fp(std::integral_constant<int, 0>{}, std::false_type{});
+            else       dispatch_fp(std::integral_constant<int, 1>{}, std::false_type{});
+        }
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaEventRecord(s.kernel_done, s.stream));
+        CUDA_CHECK(cudaMemcpyAsync(s.h_removed.ptr, s.d_removed.ptr,
+                                   sizeof(unsigned long long),
+                                   cudaMemcpyDeviceToHost, s.stream));
+        CUDA_CHECK(cudaEventRecord(s.done, s.stream));
+
+        s.host_owner = batch.owner;
+        s.prime_count = prime_count;
+        s.last_prime = max_p_batch;
+        s.h2d_bytes = chunk_count * sizeof(uint64_t) + prime_count * sizeof(uint16_t);
+        s.in_flight = true;
+        order_.push_back(slot_index);
+    }
+
     void submit(const PrimeBatch& batch, size_t offset, size_t prime_count) {
         if (prime_count == 0) return;
+        if (batch.compact16) {
+            if (offset != 0 || prime_count != batch.count)
+                fail("Internal compact16 batch requires full slice");
+            submit_compact16(batch);
+            return;
+        }
         if (!batch.data || offset > batch.count || prime_count > batch.count - offset)
             fail("Internal invalid prime batch span");
         const uint64_t* primes = batch.data + offset;
@@ -3895,6 +4157,7 @@ public:
         s.host_owner = std::move(owner);
         s.prime_count = prime_count;
         s.last_prime = max_p_batch;
+        s.h2d_bytes = prime_count * sizeof(uint64_t);
         s.in_flight = true;
         order_.push_back(slot_index);
     }
@@ -3915,6 +4178,7 @@ public:
         GpuCompletion c;
         c.prime_count = s.prime_count;
         c.last_prime = s.last_prime;
+        c.h2d_bytes = s.h2d_bytes;
         const uint64_t cur_rem = static_cast<uint64_t>(*s.h_removed.ptr);
         c.removed = cur_rem - s.prev_removed;
         s.prev_removed = cur_rem;
@@ -3955,6 +4219,7 @@ public:
 private:
     struct Slot {
         DeviceBuffer<uint64_t> d_primes;
+        DeviceBuffer<uint16_t> d_half_offs;
         DeviceBuffer<unsigned long long> d_removed;
         PinnedBuffer<uint64_t> h_primes;
         PinnedBuffer<unsigned long long> h_removed;
@@ -3967,6 +4232,7 @@ private:
         bool in_flight = false;
         uint64_t prime_count = 0;
         uint64_t last_prime = 0;
+        uint64_t h2d_bytes = 0;
         std::shared_ptr<void> host_owner;
     };
 
@@ -3993,6 +4259,15 @@ private:
         if (s.d_primes.count >= needed) return;
         size_t grown = needed + needed / 4 + 4096;
         s.d_primes.allocate(grown);
+    }
+
+    void ensure_compact_device_capacity(Slot& s, size_t prime_needed, size_t chunk_needed) {
+        if (s.d_primes.count < chunk_needed) {
+            s.d_primes.allocate(chunk_needed + chunk_needed / 4 + 256);
+        }
+        if (s.d_half_offs.count < prime_needed) {
+            s.d_half_offs.allocate(prime_needed + prime_needed / 4 + 4096);
+        }
     }
 
     void ensure_staging_capacity(Slot& s, size_t needed) {
@@ -4474,6 +4749,7 @@ static uint64_t run_sieve(Problem& p) {
     double generator_wait_seconds = 0.0;
     double gpu_backpressure_seconds = 0.0;
     double gpu_h2d_ms = 0.0, gpu_reset_ms = 0.0;
+    uint64_t gpu_h2d_bytes = 0;
     double gpu_kernel_ms = 0.0, gpu_d2h_ms = 0.0, gpu_total_ms = 0.0;
     double gpu_primegen_ms = 0.0;
     auto start = std::chrono::steady_clock::now();
@@ -4551,15 +4827,97 @@ static uint64_t run_sieve(Problem& p) {
     const uint64_t gpu_start_excl = std::max(p.opt.min_prime, p.opt.cpu_small_prime);
     const uint64_t gpu_span = (p.opt.max_prime > gpu_start_excl) ? (p.opt.max_prime - gpu_start_excl) : 0ULL;
     bool use_gpu_primegen = false;
+    std::unique_ptr<GpuSieve> gpu;
 #if GPRSVK_OPT_GPU_PRIMES
     if (p.opt.prime_mode == PrimeMode::Gpu) {
         use_gpu_primegen = (gpu_span > 0ULL);
-    } else if (p.opt.prime_mode == PrimeMode::Auto) {
-        use_gpu_primegen = (gpu_span >= 2000000ULL);
+    } else if (p.opt.prime_mode == PrimeMode::Auto && gpu_span >= 2000000ULL) {
+        PrimeSieveRuntime probe_ps;
+        if (!probe_ps.available()) {
+            use_gpu_primegen = true;
+        } else {
+            gpu = std::make_unique<GpuSieve>(p);
+            const uint64_t mid_p = gpu_start_excl + (gpu_span / 2ULL);
+            const uint64_t probe_lo = std::max<uint64_t>(gpu_start_excl + 1ULL,
+                                                         (mid_p > 64000000ULL) ? (mid_p - 32000000ULL) : (gpu_start_excl + 1ULL));
+            const uint64_t gpu_probe_hi = std::min<uint64_t>(p.opt.max_prime, probe_lo + 32000000ULL);
+            const double gpu_pps = gpu->probe_gpu_bpsw_pps(probe_lo, gpu_probe_hi);
+
+            unsigned hw_t = std::thread::hardware_concurrency();
+            if (hw_t == 0) hw_t = 1;
+            const uint32_t probe_threads = (p.opt.prime_threads == 0)
+                ? std::max<uint32_t>(1, std::min<uint32_t>(16, hw_t >= 4 ? hw_t / 2 : hw_t))
+                : p.opt.prime_threads;
+            const uint64_t cpu_probe_span = std::min<uint64_t>(gpu_span,
+                std::max<uint64_t>(32000000ULL, static_cast<uint64_t>(probe_threads) * 8000000ULL));
+            const uint64_t cpu_probe_hi = std::min<uint64_t>(p.opt.max_prime, probe_lo + cpu_probe_span);
+            const uint64_t slice = std::max<uint64_t>(1000000ULL, (cpu_probe_hi - probe_lo + probe_threads) / probe_threads);
+
+            // Scale probe span so steady-state sieving dominates over one-time sqrt(p) iterator init
+            const uint64_t warm_slice = std::max<uint64_t>(16000000ULL, slice);
+            const uint64_t real_cpu_hi = std::min<uint64_t>(p.opt.max_prime,
+                probe_lo + std::min<uint64_t>(gpu_span, static_cast<uint64_t>(probe_threads) * warm_slice));
+            const uint64_t r_slice = std::max<uint64_t>(2000000ULL, (real_cpu_hi - probe_lo + probe_threads) / probe_threads);
+            std::atomic<uint64_t> cpu_cnt{0};
+            std::atomic<uint32_t> ready_cnt{0};
+            std::atomic<bool> go_flag{false};
+            std::chrono::steady_clock::time_point t_cpu0;
+            std::vector<std::thread> workers;
+            uint32_t active_threads = 0;
+            for (uint32_t ti = 0; ti < probe_threads; ++ti) {
+                const uint64_t slo = probe_lo + static_cast<uint64_t>(ti) * r_slice;
+                if (slo > real_cpu_hi) break;
+                ++active_threads;
+            }
+            workers.reserve(active_threads);
+            for (uint32_t ti = 0; ti < active_threads; ++ti) {
+                const uint64_t slo = probe_lo + static_cast<uint64_t>(ti) * r_slice;
+                const uint64_t shi = std::min<uint64_t>(real_cpu_hi, slo + r_slice - 1ULL);
+                workers.emplace_back([&, slo, shi] {
+                    PrimeSieveIteratorAbi it{};
+                    probe_ps.init_empty_iterator(&it);
+                    probe_ps.jump_iterator(&it, slo - 1ULL, shi);
+                    // Pull first span to finish lazy sqrt(p) initialization before timing steady-state!
+                    auto sp0 = probe_ps.next_span(&it);
+                    ready_cnt.fetch_add(1, std::memory_order_release);
+                    while (!go_flag.load(std::memory_order_acquire)) std::this_thread::yield();
+                    uint64_t local = 0;
+                    if (sp0.second > 0 && sp0.first[sp0.second - 1] < shi) {
+                        for (;;) {
+                            const auto sp = probe_ps.next_span(&it);
+                            const auto* end = sp.first + sp.second;
+                            if (end[-1] == std::numeric_limits<uint64_t>::max()) break;
+                            const auto* first = (sp.first[0] >= slo) ? sp.first : std::lower_bound(sp.first, end, slo);
+                            const auto* stop  = (end[-1] <= shi) ? end : std::upper_bound(first, end, shi);
+                            local += static_cast<uint64_t>(stop - first);
+                            if (stop != end) break;
+                        }
+                    }
+                    probe_ps.free_iterator(&it);
+                    cpu_cnt.fetch_add(local, std::memory_order_relaxed);
+                });
+            }
+            while (ready_cnt.load(std::memory_order_acquire) < active_threads) std::this_thread::yield();
+            t_cpu0 = std::chrono::steady_clock::now();
+            go_flag.store(true, std::memory_order_release);
+            for (auto& th : workers) th.join();
+            const double cpu_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_cpu0).count();
+            const double cpu_pps = (cpu_s > 0.0) ? (static_cast<double>(cpu_cnt.load()) / cpu_s) : 0.0;
+            const double eff_cpu_pps = std::min(cpu_pps, 3.5e9);
+            use_gpu_primegen = (gpu_pps > eff_cpu_pps * 1.05);
+            if (!p.opt.quiet) {
+                std::cout << "Auto prime-generator probe (@p=" << probe_lo << "): libprimesieve="
+                          << std::fixed << std::setprecision(1) << (cpu_pps / 1.0e6) << "M p/s ("
+                          << probe_threads << " thr) vs GPU-BPSW=" << (gpu_pps / 1.0e6)
+                          << "M p/s -> selected " << (use_gpu_primegen ? "gpu (VRAM BPSW)" : "primesieve (Compact16 H2D)") << "\n";
+            }
+            if (!use_gpu_primegen) {
+                gpu->shutdown_gpu_primegen();
+                if (p.opt.min_prime < p.opt.cpu_small_prime) gpu.reset();
+            }
+        }
     }
 #endif
-
-    std::unique_ptr<GpuSieve> gpu;
 
     if (use_gpu_primegen) {
         const uint64_t cpu_hi = std::min(p.opt.max_prime, p.opt.cpu_small_prime);
@@ -4589,7 +4947,8 @@ static uint64_t run_sieve(Problem& p) {
         if ((next_lo & 1ULL) == 0ULL) ++next_lo;
 
         if (!g_interrupted && !efficiency_stopped && next_lo <= p.opt.max_prime) {
-            gpu = std::make_unique<GpuSieve>(p);
+            if (gpu && (cpu_primes > 0)) { gpu->shutdown_gpu_primegen(); gpu.reset(); }
+            if (!gpu) gpu = std::make_unique<GpuSieve>(p);
             gpu->init_gpu_primegen();
             if (!p.opt.quiet) {
                 std::cout << "Prime generator: on-GPU 3-stage deterministic BPSW (wheel1155 + SMEM q<="
@@ -4641,13 +5000,14 @@ static uint64_t run_sieve(Problem& p) {
             }
         }
     } else {
-        if (p.opt.min_prime >= p.opt.cpu_small_prime && p.opt.max_prime > p.opt.cpu_small_prime)
+        if (!gpu && p.opt.min_prime >= p.opt.cpu_small_prime && p.opt.max_prime > p.opt.cpu_small_prime)
             gpu = std::make_unique<GpuSieve>(p);
 
         PrimeStream stream(p.opt.min_prime, p.opt.max_prime, p.opt.batch_primes,
                            p.opt.prime_mode, p.opt.mr_switch_sqrt, p.opt.segment_mib,
                            p.opt.prime_threads, p.opt.prime_region_batches,
-                           p.opt.prime_prefetch, p.opt.cuda_streams, p.opt.quiet, p.opt.device);
+                           p.opt.prime_prefetch, p.opt.cuda_streams, p.opt.quiet, p.opt.device,
+                           p.opt.cpu_small_prime);
         if (!p.opt.quiet) {
             std::cout << "Prime generator: " << stream.description() << "\n"
                       << "Prime pipeline: " << p.opt.prime_prefetch
@@ -4674,6 +5034,7 @@ static uint64_t run_sieve(Problem& p) {
             largest_prime = c.last_prime;
             ++gpu_batches;
             gpu_h2d_ms += c.h2d_ms;
+            gpu_h2d_bytes += c.h2d_bytes;
             gpu_reset_ms += c.reset_ms;
             gpu_kernel_ms += c.kernel_ms;
             gpu_d2h_ms += c.d2h_ms;
@@ -4721,18 +5082,22 @@ static uint64_t run_sieve(Problem& p) {
                 while (!efficiency_stopped && gpu->in_flight() >= gpu->capacity())
                     retire_one(true, false);
                 if (efficiency_stopped) break;
-                const uint64_t* ptr = batch.data + first_gpu_index;
-                const size_t cnt = batch.count - first_gpu_index;
-                if (ptr[0] <= UINT32_MAX && ptr[cnt - 1] > UINT32_MAX) {
-                    size_t split = static_cast<size_t>(
-                        std::upper_bound(ptr, ptr + cnt, static_cast<uint64_t>(UINT32_MAX)) - ptr);
-                    gpu->submit(batch, first_gpu_index, split);
-                    while (!efficiency_stopped && gpu->in_flight() >= gpu->capacity())
-                        retire_one(true, false);
-                    if (!efficiency_stopped)
-                        gpu->submit(batch, first_gpu_index + split, cnt - split);
+                if (batch.compact16) {
+                    gpu->submit(batch, 0, batch.count);
                 } else {
-                    gpu->submit(batch, first_gpu_index, cnt);
+                    const uint64_t* ptr = batch.data + first_gpu_index;
+                    const size_t cnt = batch.count - first_gpu_index;
+                    if (ptr[0] <= UINT32_MAX && ptr[cnt - 1] > UINT32_MAX) {
+                        size_t split = static_cast<size_t>(
+                            std::upper_bound(ptr, ptr + cnt, static_cast<uint64_t>(UINT32_MAX)) - ptr);
+                        gpu->submit(batch, first_gpu_index, split);
+                        while (!efficiency_stopped && gpu->in_flight() >= gpu->capacity())
+                            retire_one(true, false);
+                        if (!efficiency_stopped)
+                            gpu->submit(batch, first_gpu_index + split, cnt - split);
+                    } else {
+                        gpu->submit(batch, first_gpu_index, cnt);
+                    }
                 }
                 maybe_report(false);
             }
@@ -4799,7 +5164,7 @@ static uint64_t run_sieve(Problem& p) {
                           << "M p/s), stream-total=" << std::setprecision(3) << gpu_total_ms / 1000.0 << "s.\n";
             } else {
                 double h2d_gbps = gpu_h2d_ms > 0.0
-                    ? (static_cast<double>(gpu_primes) * sizeof(uint64_t) / 1.0e9) /
+                    ? (static_cast<double>(gpu_h2d_bytes) / 1.0e9) /
                       (gpu_h2d_ms / 1000.0) : 0.0;
                 std::cout << "CUDA events (summed across " << p.opt.cuda_streams
                           << " stream" << (p.opt.cuda_streams == 1 ? "" : "s") << ", "
