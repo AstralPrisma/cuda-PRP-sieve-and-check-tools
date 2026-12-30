@@ -19,7 +19,7 @@ Source code is tracked in Git. Prebuilt **Windows x64 (CUDA 13.3)** and **Linux 
 | --- | ---: | --- | --- |
 | [`GFPS/`](GFPS/) | **4.11** | `b^(2^n) + 1` (`1 <= n <= 20`) | Half-length negacyclic 3/4-prime NTT (`< 2^30` primes, branchless lazy Montgomery/Shoup), 1-pass shared-memory carry, DFT-merged twist, `BGFNCK2` checkpoints. |
 | [`GPRPS/`](GPRPS/) | **2.10** | `k*b^n ± 1` (general base `b >= 2`) | 2-kernel Montgomery fold, fused `scale_w` witness multiply, automatic `b = 2^m -> b = 2` reduction, 4-bit graph batching, `GPRPS` checkpoints. |
-| [`PRPS/`](PRPS/) | **3.0** | `k*2^n ± 1` (base-2 specialized) | Unified 4-SM binary; 3-pass fused NTT + zero-SMEM absorber fold + GPU Shamir multi-exp `prst` proof compression + dual-layer prime-residue absorber self-healing. |
+| [`PRPS/`](PRPS/) | **3.1** | `k*2^n ± 1` (base-2 specialized) | Unified 4-SM binary; 2-Prime/3-Prime smart alternating NTT engine (`kP2=880803841`), 3-plane fused 40-bit `DIT+CRT3` relaxed absorber fold, `prps_v5|` hardware-adaptive autotuner, GPU Shamir `prst` proof compression, cross-mode `GSRPCK1` checkpoints. |
 | [`GFPPS/`](GFPPS/) | **1.7.1** | `k*n! ± 1`, `k*n# ± 1`, `k*n!/d ± 1`, `k*n#/q ± 1` | Balanced-signed 2.5-Conv half-length Montgomery core (`fast_montgomery_core.cuh`), hybrid `3pass` carry-fused NTT, 16k-bit graph batching, `GFPPS001`/`GFPPS002` checkpoints. |
 | [`GHCWPS/`](GHCWPS/) | **2.0** | `b^n * n^b ± 1` | 1.0-Conv multi-limb `D = n^b * b^r` engine (`ghcwps_1conv.cuh`) with `GHCW1C01` checkpoints and fallback to `fast_montgomery_core.cuh`. |
 | [`CSPS/`](CSPS/) | **2.0.2** | `∏(x + j*d)^(x + j*d + 1) ± 1` (`d ∈ {1, 2}`) | Catena Siderum PRP checker sharing `fast_montgomery_core.cuh`. |
@@ -42,6 +42,11 @@ Source code is tracked in Git. Prebuilt **Windows x64 (CUDA 13.3)** and **Linux 
 ---
 
 ## Latest Release: [`v2026.12.25`](docs/releases/v2026.12.25.md)
+
+**PRPS 3.1 (2-Prime / 3-Prime Smart Alternating Engine) + PRPS FP64 v3.2 (V100 Lockstep Batch)**:
+
+- **`PRPS 3.1`**: Adds native 3-prime 64-bit limb (`uint64_t`) NTT (`kP2=880803841, g=26`) alongside the zero-regression 2-prime path, 3-plane fused `DIT+CRT3` + 40-bit (`r0[lo32]+s_hi8[hi8]`) relaxed absorber fold (**-58.3%** DIT→Fold traffic, `0` spill on all 529 `sm_120` kernels & all active hot kernels), `(k, crem)` fold split supporting `crem >= 32` & `D < 2^60`, `--force-primes <auto|2|3>`, cross-mode `GSRPCK1` checkpoints, and `prps_v5|` `sm_count`-scaled MPS autotuner. On 575 W RTX 5090 (MPS `A→B→C→C→B→A`): `5.52M` **`93.8k sq/s`** (**`+34.6%`** vs PRPS 3.0, **`+7.5%`** vs kite 0.1.48), `4.50M` **`+26.5%`**, `2.20M` **`+24.2%`**, `3.42M` **`+6.6%`**, with zero regression on 2-prime peak ranges (`1.286M / 1.90M / 10.0M`).
+- **`PRPS/fp64-proto v3.2`**: Production V100 (`sm_70`) FP64 IBDWT Riesel engine with zero-spin host sync (`cudaDeviceScheduleBlockingSync`), heterogeneous lockstep batching + per-slot 512-pt `prst` proof export (`--batch-check` + `--batch-proof-dir`), and `--plan-batch`.
 
 **PRPS 3.0 Engine Overhaul + Prime-Residue Absorber Self-Healing & GPRSV_K 2.8 Compact16 H2D Streaming**, verified on **RTX 5090 / RTX 4090 (Linux CUDA 12.8)** and **RTX 4060 Laptop (Windows CUDA 13.3 + WSL2 CUDA 12.8)** with byte-exact `prst` certificate verification:
 

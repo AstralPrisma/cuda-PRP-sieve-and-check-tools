@@ -1,13 +1,15 @@
-# PRPS — Proth/Riesel Prime Seeker (CUDA)
+# PRPS — Proth/Riesel Prime Seeker (CUDA, v3.1)
 
 Checks candidates of the fixed form **`k*2^n + 1`** (Proth) and
 **`k*2^n - 1`** (Riesel) with a Fermat probable-prime test on the GPU, and can
-emit a **prst-verifiable certificate** for every check.
+emit a **`prst`-verifiable 512-point certificate and proof notes** for every
+check.
 
 PRPS is the base-2 specialisation of [GPRPS](../GPRPS/): the base is fixed at 2
 and the exponentiation chain is reduced to `x0 = a^k` followed by `n`
 squarings. That is what makes certificates cheap enough to produce on every
-run, and it is why one binary covers the whole base-2 Proth/Riesel workload.
+run, and it is why one unified binary covers the whole base-2 Proth/Riesel
+workload.
 
 ## One unified binary
 
@@ -20,46 +22,79 @@ Both build scripts therefore produce exactly one artifact:
 
 | Platform | Artifact | Runtime dependency |
 | --- | --- | --- |
-| Windows x64 | `PRPS.exe` | `libgmp-gw1.dll` next to it |
-| Linux x86-64 | `PRPS` | system `libgmp` / `libgmpxx` |
-
-The 1.2 Linux binary is built on Ubuntu 24.04 and requires GLIBC 2.38 and
-GLIBCXX 3.4.32.  The PRPS 1.0 Linux package (GLIBC 2.34) remains the option for
-Ubuntu 22.04 hosts.
+| Windows x64 | `PRPS.exe` | `libgmp-gw1.dll` next to it (NVIDIA Driver R580+, CUDA 13.3) |
+| Linux x86-64 | `PRPS` | `libc.so.6` (`GLIBC <= 2.34`), `libm.so.6` (static `cudart`/`libstdc++`/`libgcc`/`libgmp`; NVIDIA Driver R570+) |
 
 No PTX is embedded, so support for a future SM architecture requires a rebuild
 (or adding `-gencode arch=compute_120,code=compute_120` for driver-side JIT).
 
-## Fast base-2 engine
+## Fast base-2 engine (v3.1: 2-Prime / 3-Prime Smart Alternating Engine)
 
-PRPS 1.2 replaces the former generic exponentiation path with an engine
-specialised for `N = D*M + c`, where `M = 2^(g*low)` and
-`D = k*2^(n mod g) < 2^32`:
+PRPS 3.1 upgrades the v3.0 3-pass fused NTT + zero-SMEM prime-absorber engine
+into a **2-Prime / 3-Prime sawtooth alternating engine** that eliminates 2-prime
+length-cliff slowdowns while keeping 100% zero regression on 2-prime peak ranges:
 
-* **2-kernel Montgomery fold** instead of the former CRT → 64-bit carry array →
-  three CUB scans → weighted-prefix long division chain.  The linear convolution
-  output is reduced in one folded pass that keeps the redundant invariant
-  `0 <= X < (D+1)*M`, so the inner loop has no conditional subtraction, no CUB
-  prefix scan and no 64-bit intermediate array.
-* **Hybrid `{1, 3, 5, 6} × 2^s` two-prime NTT** over `P0 = 880803841` and
-  `P1 = 943718401` (chosen so that `inv(P0) mod P1 = 15`).  Outer global stages
-  use single-root Montgomery twiddles; fused shared-memory tiles use `uint2`
-  Harvey-Shoup twiddles.  At n = 3.5M the transform is 393,216 points instead
-  of 524,288.
-* **Certificates and proof notes from a GPU-resident product tree**; GMP only
-  serialises the final bytes.  Sixty-six per-shape CUDA Graphs become nine
-  power-of-two graphs, and the unused 127-entry sliding-window table is gone.
-* A schema-2 tuning cache (`.gprps_tuning_cache`) selects `(tile_log, outer_m)`
-  per GPU, so a new card is tuned once rather than on every run.
+* **Native 2-Prime & 3-Prime `< 2^30` NTT engines side-by-side**:
+  * **2-Prime**: `P0 = 943,718,401` (`g = 7`), `P1 = 975,175,681` (`g = 17`),
+    `inv(P0) mod P1 = 31`, `uint32_t` base-`2^g` limbs (`g ∈ [15, 25]`). All
+    v3.0 2-prime kernels remain completely isolated with zero added branches or
+    register pressure.
+  * **3-Prime (new in v3.1)**: adds `P2 = 880,803,841` (`105 * 2^23 + 1`,
+    `g = 26`, `P0*P1*P2 ≈ 2^89.39`, `inv(P0*P1) mod P2 = 293,601,411`) with
+    native `uint64_t` base-`2^g` limbs (`g ∈ [30, 38]`). In 2-prime length-cliff
+    ranges (e.g., `n = 2.20M`, `4.50M`, `5.52M`, `8.30M`), 3-prime cuts total
+    NTT points by **25%** (e.g., `3 × 320K = 960K` vs `2 × 640K = 1,280K` at
+    `n = 5.52M`) and shrinks L2 working set.
+* **Zero-division 64-bit input reduction & ultra-compact 3-way Garner CRT**:
+  * DIF input loads reduce 38-bit limbs to `[0, 1.61*P_m)` in 4 INT32
+    instructions via 29-bit split + Shoup multiply (0 DIV, 0 CALL, 0 spill).
+  * 3-way Garner CRT eliminates 60-bit modular reduction via
+    `x01 ≡ a + t1 * (P0 mod P2) (mod P2)` and lazy positive differences.
+  * Generalized `(k, crem)` fold split and `u128_divmod_k_shl` support
+    `crem = n % g >= 32` and fold divisors `D = k << crem` up to `2^60` without
+    64-bit overflow, using `longlong2` two-limb block carry pairs.
+* **3-Plane Fused `DIT + CRT3 + 40-bit (lo32 + hi8)` Relaxed Absorber Fold**:
+  * Runs all 3 inverse outer NTT planes in parallel in shared memory with
+    strictly CTA-uniform single-PC barriers (`compute-sanitizer synccheck` 0
+    errors), computes 3-way Garner CRT + 3-chunk scatter in-warp, and stores
+    40-bit relaxed sums split across `r0[lo32]` + `s_hi8[hi8]` (**-58.3%**
+    DIT→Fold boundary traffic), removing 100% of CRT3 and 3-tap halo from the
+    fold kernel (`0` spills across all 529 `sm_120` kernels and all 3P `sm_89`
+    kernels).
+* **Dual-layer prime-residue absorber self-healing**:
+  * First 32 and last 64 squarings run in exact 5-kernel `FastCarryMap` mode
+    (zero overhead on sparse real-prime residues), backed by automatic
+    mid-chain snapshot rollback and `PRPS_CERT` exact-5k self-healing.
+* **`prps_v5|` hardware-adaptive startup autotuner & atomic cache**:
+  * Automatically races pruned 2-prime and 3-prime layouts (`tile_log`,
+    `outer_m`, `top_C`, `carry_blk`, `dit_crt_fuse`) whenever
+    `3 * L3 <= 1.20 * (2 * L2)`, scaling MPS calibration streams with
+    `sm_count` and `min_L` so both 24-SM laptop GPUs and 170-SM RTX 5090 cards
+    select the true fastest mode per geometry bucket and cache it atomically.
+  * Explicit override via `--force-primes <auto|2|3>` or `PRPS_FORCE_PRIMES=2|3`.
+* **GPU-resident Shamir multi-exp certificates & cross-mode checkpoints**:
+  * `PRPS_CERT` and 22-file `PRPS_PROOFNOTES` are 100% bit-exact identical
+    between 2-prime and 3-prime and independently verified by `prst -proof build 512`
+    and `prst -proof cert`.
+  * `GSRPCK1` v1 checkpoints seamlessly interoperate between `--force-primes 2`
+    and `--force-primes 3` (and PRPS 3.0).
 
-The fast path covers base 2, `n >= 128`, `D < 2^32` and at most 1,048,576 active
-limbs.  Outside that envelope, or with `PRPS_FORCE_LEGACY=1`, the original
-generic implementation runs instead, so the output format is unchanged.
+### Measured performance (575 W RTX 5090, MPS `A→B→C→C→B→A` interleaved)
 
-Measured on an RTX 4060 Laptop (24 MB L2, CUDA 13.3), including certificate
-generation: `4787*2^4096-1` 32.3 s → 1.06 s; `7985*2^100000-1` 17.7 s → 2.99 s;
-`7985*2^1000000-1` 130.5 s → 28.70 s; `2393*2^3500000-1` 961 s → 205 s.  These
-are single-host before/after measurements, not a cross-GPU scaling claim.
+| `n` (`k`) | `PRPS 3.0` (`sq/s`, K) | `PRPS 3.1 (auto)` (`sq/s`, K) | Selected Plan | `3.1` vs `3.0` |
+| --- | ---: | ---: | --- | ---: |
+| `1,286,601` (`7143`) | `369,612` (17) | **`372,954`** (17) | `2P 128K t1024 df=0` | `+0.90%` |
+| `1,900,002` (`9987`) | `245,869` (11) | **`246,375`** (11) | `2P 192K t4096 df=0` | `+0.21%` |
+| `2,200,001` (`1005`) | `191,440` (10) | **`237,814`** (10) | **`3P 128K t4096 df=1`** | **`+24.22%`** |
+| `3,420,001` (`1225`) | `145,561` (6) | **`155,194`** (9) | **`3P 192K t4096 df=1`** | **`+6.62%`** |
+| `4,500,001` (`1005`) | `96,832` (5) | **`122,489`** (6) | **`3P 256K t1024 df=0`** | **`+26.50%`** |
+| `5,520,152` (`1005`) | `69,702` (5) | **`93,798`** (5) | **`3P 320K t4096 df=1`** | **`+34.57%`** |
+| `10,000,029` (`1005`) | `45,850` (3) | **`46,276`** (3) | `2P 1024K t4096 df=0` | `+0.93%` |
+
+On a 24-SM RTX 4060 Laptop (`sm_89`, serial auto), 3-prime is automatically
+selected at `600k (+6.3%)`, `1.90M (+5.9%)`, `2.20M (+24.9%)`, `3.42M (+3.0%)`,
+`4.50M (+24.4%)`, and `5.52M (+31.6%)`, while `1.286M` and `10.0M` stay on
+2-prime with zero regression.
 
 ## Build
 
@@ -102,14 +137,15 @@ Global options:
 
 | Option | Meaning |
 | --- | --- |
+| `--force-primes <auto\|2\|3>` | select 2-prime, 3-prime, or hardware-adaptive auto NTT engine (env: `PRPS_FORCE_PRIMES`) |
 | `--force-ntt-blocks <1..4096>` | disable auto-tuning and force the NTT block cap |
 | `--force-window-bits <1..8>` | disable automatic sliding-window selection |
 | `--duty-percent <1..100>` | GPU duty cycle for a full check; default 100 |
 | `--verify-cpp-int` | repeat `--check` independently with Boost cpp_int on the CPU |
-| `--tuning-cache-dir <path>` | persistent NTT tuning cache; default `.gprps_tuning_cache` |
+| `--tuning-cache-dir <path>` | persistent NTT tuning cache (`prps_v5\|`); default `.gprps_tuning_cache` |
 | `--tuning-cache-max-age-hours N` | refresh cached tuning after N hours; default 24 |
 | `--no-tuning-cache` | disable the persistent tuning cache |
-| `--checkpoint <path>` | save a portable SHA-256-protected check state |
+| `--checkpoint <path>` | save a portable SHA-256-protected check state (`GSRPCK1`, interoperable across 2P/3P) |
 | `--checkpoint-every-bits <N>` | periodic save interval; 0 = end/interrupt only |
 | `--resume-checkpoint` | require and resume the checkpoint file |
 
@@ -130,8 +166,8 @@ appends the remaining points instead of starting over.
 
 * interrupt with Ctrl+C → the current state is saved before exiting
 * kill the process → at most `--checkpoint-every-bits` of work is lost
-  (50000 bits ≈ 30 s at n = 3.5M)
-* resume with the same `--checkpoint` plus `--resume-checkpoint`
+* resume with the same `--checkpoint` plus `--resume-checkpoint` (works across
+  `--force-primes 2` and `--force-primes 3`)
 * a completed run deletes the checkpoint automatically, after the certificate
   has been written
 
@@ -146,22 +182,13 @@ dumped to `PRPS_POINTS` and the number of points is taken from `PRPS_COUNT`
 so that the format is unchanged from GPRPS.
 
 The resulting file is byte-identical to what `prst` produces for the same
-candidate, and `prst -proof cert` verifies it. Certificate sizes are roughly
-437 KB at n = 3.5M; checking one takes a few seconds of CPU (it expands the
-points into X and performs M squarings, not the full chain).
+candidate, and `prst -proof cert` verifies it.
 
 ## Proof notes
 
-A certificate alone is not a proof. `prst` splits that into three steps, and
-the middle one — `-proof build` — has to be run by whoever checks the result,
-because it is the step that ties the proof to the number being tested. The
-checker therefore needs the *notes* produced during the test, not the finished
-certificate.
-
-Setting `PRPS_PROOFNOTES=<directory>` writes exactly the eleven files that
-`prst -proof save 512` writes, in the same binary format.  The directory must
-already exist; PRPS reports `PRPS_PROOFNOTES: cannot write ...` instead of
-creating it.
+Setting `PRPS_PROOFNOTES=<directory>` writes the 11 binary files (`+ 11 .md5`
+sidecars = 22 files total) that `prst -proof save 512` writes, in the exact
+same binary format. The directory must already exist.
 
 | File | `type` | `index` | Value |
 | --- | --- | --- | --- |
@@ -169,16 +196,6 @@ creating it.
 | `prst_<fp>.proof.<count>` | 1 | `n` | the final point |
 | `prst_<fp>.prod.0` … `.prod.8` | 3 | 0 … 8 | the nine level products |
 | `<file>.md5` | — | — | lowercase hex MD5 of the data file |
-
-`<fp>` in the file name is the certificate fingerprint (`N mod 3417905339`),
-while the 20-byte header carries `unique_fingerprint(<fp>, "<witness>.<n>")` —
-the value `prst` stamps on these files. Header layout: magic `0x9F2B3CD4`,
-appid 4, type, one reserved byte, fingerprint, index, limb count, then
-little-endian 32-bit limbs.
-
-The notes come from the same product tree the certificate is built from, so
-enabling them costs no extra GPU work. Roughly 4.4 MB per test at n = 3.5M
-(nine products plus the two endpoints).
 
 ```bash
 PRPS_POINTS=pts.bin PRPS_COUNT=512 PRPS_CERT=cert PRPS_PROOFNOTES=notes \
@@ -188,40 +205,31 @@ prst "1129*2^2300001-1" -fermat a 3 -proof build 512 cert rebuilt.cert keep
 prst "1129*2^2300001-1" -fermat -proof cert rebuilt.cert
 ```
 
-`keep` matters: without it `prst` deletes the notes after a successful build,
-and a second run then reports the first file as missing.
-
 Only the Fermat family is supported, which is what `k*2^n±1` work uses.
-For `k*2^n-1` pick an odd `n`: with an even `n`, `k ≡ 1 (mod 3)` makes the
-candidate divisible by 3 and the base-3 witness is not invertible modulo N.
-
 
 ## Relationship to GPRPS
 
-`PRPS/src/PRPS.cu` is a **standalone translation unit** — the build does not
-read, include or generate anything from `GPRPS/`. It was derived from GPRPS
-once, by replacing the sliding-window exponentiation with the fixed
-`a^k` + `n` squarings chain and adding the certificate writer; after that it
-evolves on its own.
+`PRPS/src/PRPS.cu` is a **standalone single-file translation unit** — the build
+does not read, include or generate anything from `GPRPS/`.
 
-## Verified
+## Verified (v3.1)
 
-Byte-identical certificates against `prst` at n = 1024, 4096, 4097, 100000,
-1000000 and 3500000, for both `c = -1` and `c = +1`, and across `sm_89` and
-`sm_120` hardware. Residues also match GPRPS's independent chain on the same
-candidates. The Linux and Windows binaries produce identical residues and
-identical certificate files.
-
-The 1.2 engine was re-verified from a clean build.  `--selftest` passes on
-Windows and WSL2 Linux.  For `4787*2^4096-1` the RES64 `03E0C01440B1A03C`, the
-544-byte certificate, the 357,072-byte point dump and all 22 proof-note files
-are byte-identical to the `prst` reference, and `prst -proof build 512` followed
-by `prst -proof cert` accepts the rebuilt certificate.  The 12-case suite
-(including `--force-ntt-blocks` and scale-100k/1m), nine boundary cases and an
-interrupted `n = 500,000` checkpoint/resume run also match `prst`.
-
-Proof notes were checked at two sizes: all 22 files for
-`4787*2^4096-1` are byte-identical to `prst -proof save 512`, and for
-`1129*2^2300001-1` (about 692,000 digits) `prst -proof build 512` accepts the
-notes in 5.5 s and reproduces a certificate byte-identical to the one PRPS
-wrote, whose `-proof cert` then returns the same RES64 as the check itself.
+* `--selftest` passes on Windows 11 (CUDA 13.3 `sm_89`), WSL2 Linux (`sm_89`),
+  and native Linux RTX 5090 (`sm_120`, CUDA 12.8), covering 2-prime, 3-prime,
+  `demont_base2g_canonical_u64`, `crem >= 32`, large `k = 10^9 + 7` (`D > 2^52`),
+  `df = 0 / 1`, real primes, and `F16` Layer-2 absorber rollback.
+* `compute-sanitizer --tool memcheck` and `--tool synccheck`: **0 errors**
+  across 3-prime `df = 0` and fused 3-plane `DIT + CRT3` (`df = 1`) for
+  `G <= 3`, `G = 4`, `G = 5 / R = 5`, `G >= 5`, square, mul-cached, and Proth.
+* `ptxas -v` (2,116 kernels = 529 × 4 SMs): **0 spills** across all 529 `sm_120`
+  kernels on both Linux (CUDA 12.8) and Windows (CUDA 13.3), **0 spills** across
+  all 529 `sm_100` kernels on Linux CUDA 12.8 (525/529 on Windows CUDA 13.3),
+  and **0 spills** across all active hot kernels on `sm_86`/`sm_89` (528/529;
+  only 1 unused cold shape `ntt_top_fused_dif_3p_kernel<7, 3, 8>` has 16 B stack).
+* Byte-identical 512-point `PRPS_CERT` and all 22 `PRPS_PROOFNOTES` between
+  2-prime and 3-prime (`9993*2^600002-1`, `prst -proof cert` & `prst -proof build 512`
+  verified, `certificate RES64: 788E6EDAB24CDDE5`); full-chain 3-prime residues
+  verified on RTX 5090 for `600k`, `1.286M`, `3.42M`, `5.52M`, and real primes
+  `1*2^132049-1` & `1*2^756839-1`.
+* Cross-mode `GSRPCK1` checkpoint resume (`2P → 3P` and `3P → 2P`) verified
+  bit-exact.
