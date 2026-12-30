@@ -1,9 +1,10 @@
 /*
- * PRPS FP64 Riesel Production Engine v3.1 (V100 sm_70 / P100 sm_60 / A100 sm_80 / H100 sm_90)
+ * PRPS FP64 Riesel Production Engine v3.2 (V100 sm_70 / P100 sm_60 / A100 sm_80 / H100 sm_90)
  * Native IEEE-754 FP64 2-Pass IBDWT for N = k*2^n - 1 (Riesel)
- * Full PRPS 3.0 CLI, SHA-256 Atomic Checkpoints (Single + Heterogeneous Batch),
+ * Full PRPS 3.0 CLI, SHA-256 Atomic Checkpoints (Single + Heterogeneous Batch + .points),
  * Gerbicz-Li Error Checking & Rollback, Automatic FFT Upshift (max_err >= 0.38),
- * PRPS_POINTS / GPU Shamir PRPS_CERT / 22-file prst-compatible PRPS_PROOFNOTES.
+ * PRPS_POINTS / GPU Shamir PRPS_CERT / 22-file prst-compatible PRPS_PROOFNOTES (Single + Batch),
+ * BlockingSync zero-spin host wait & --plan-batch auto batch planner.
  * Copyright (C) 2026 AstralPrisma (A.P.)
  */
 
@@ -83,6 +84,31 @@
         exit(1); \
     } \
 } while (0)
+
+static bool prps_use_spin_sync() {
+    static bool spin = []() {
+        const char* e = std::getenv("PRPS_SPIN_SYNC");
+        return (e && std::strcmp(e, "1") == 0);
+    }();
+    return spin;
+}
+
+static unsigned int prps_event_flags() {
+    return prps_use_spin_sync() ? cudaEventDisableTiming
+                                : (cudaEventDisableTiming | cudaEventBlockingSync);
+}
+
+static void init_cuda_blocking_sync() {
+    static std::once_flag once;
+    std::call_once(once, []() {
+        if (prps_use_spin_sync()) return;
+        cudaError_t err = cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync);
+        if (err != cudaSuccess && err != cudaErrorSetOnActiveProcess) {
+            fprintf(stderr, "warn: cudaSetDeviceFlags(BlockingSync): %s\n", cudaGetErrorString(err));
+        }
+        (void)cudaGetLastError();
+    });
+}
 
 using cpx = double2;
 
@@ -4439,6 +4465,9 @@ struct RuntimeOptions {
     uint64_t gerbicz_M = 0;   // 0 = auto
     bool disable_gerbicz = false;
     double err_threshold = 0.38;
+    std::string batch_proof_dir;
+    int batch_proof_count = 0; // 0 = default (PRPS_COUNT env or 512)
+    bool keep_batch_points = false;
 };
 
 static RuntimeOptions& rt_opts() {
@@ -4691,13 +4720,14 @@ static std::vector<uint64_t> prps_calc_points(uint64_t iterations, int count) {
 
 static uint64_t prps_make_prime(uint64_t g, uint64_t limit = 1000) {
     static std::vector<uint32_t> primes;
-    if (primes.empty()) {
+    static std::once_flag primes_once;
+    std::call_once(primes_once, []() {
         for (uint32_t x = 2; x < 1000; ++x) {
             bool ok = true;
             for (uint32_t d = 2; d * d <= x; ++d) if (x % d == 0) { ok = false; break; }
             if (ok) primes.push_back(x);
         }
-    }
+    });
     g |= 1ull;
     for (;;) {
         bool comp = false;
@@ -5786,7 +5816,9 @@ static void write_cert_and_proofnotes_files(
     const std::vector<uint32_t>& p0_limbs,
     const std::vector<uint32_t>& pn_limbs,
     const std::vector<std::vector<uint32_t>>& D_limbs,
-    double compress_sec)
+    double compress_sec,
+    bool quiet = false,
+    std::mutex* stdout_mtx = nullptr)
 {
     const uint32_t m_final = (uint32_t)(n >> pc_depth);
     std::vector<uint8_t> cert(28 + xl.size() * 4, 0u);
@@ -5837,10 +5869,16 @@ static void write_cert_and_proofnotes_files(
         write_giant(tag + ".proof." + std::to_string(proof_count), 1u, (uint32_t)n, pn_limbs);
         for (int lv = 0; lv < pc_depth; ++lv)
             write_giant(tag + ".prod." + std::to_string(lv), 3u, (uint32_t)lv, D_limbs[(size_t)lv]);
-        std::cout << "prps-proof: dir=" << nd << ", files=" << (2 + pc_depth)
-                  << ", tag=prst_" << cert_fp << "\n" << std::flush;
+        if (!quiet) {
+            std::unique_lock<std::mutex> lk;
+            if (stdout_mtx) lk = std::unique_lock<std::mutex>(*stdout_mtx);
+            std::cout << "prps-proof: dir=" << nd << ", files=" << (2 + pc_depth)
+                      << ", tag=prst_" << cert_fp << "\n" << std::flush;
+        }
     }
-    if (!cert_path.empty()) {
+    if (!cert_path.empty() && !quiet) {
+        std::unique_lock<std::mutex> lk;
+        if (stdout_mtx) lk = std::unique_lock<std::mutex>(*stdout_mtx);
         std::cout << "prps-cert: path=" << cert_path << ", bytes=" << cert.size()
                   << ", fingerprint=" << cert_fp << ", M=" << m_final
                   << ", seconds=" << std::fixed << std::setprecision(1) << compress_sec << "\n" << std::flush;
@@ -6132,7 +6170,7 @@ static CheckResult run_single_check(uint64_t k, uint64_t n, uint64_t witness, Ch
                 for (int i = 0; i < 2; ++i) {
                     CK(cudaMalloc(&d_io_slot[i], (size_t)s.L * sizeof(double)));
                     CK(cudaHostAlloc(&pin_buf[i], (size_t)s.L * sizeof(double), cudaHostAllocDefault));
-                    CK(cudaEventCreateWithFlags(&pin_ev[i], cudaEventDisableTiming));
+                    CK(cudaEventCreateWithFlags(&pin_ev[i], prps_event_flags()));
                 }
             }
         }
@@ -6854,11 +6892,422 @@ static CheckResult run_single_check(uint64_t k, uint64_t n, uint64_t witness, Ch
 
 
 // ============================================================================
-// PHASE 2 HETEROGENEOUS LOCKSTEP BATCH RUNNER (--batch-check),
+// PHASE 3 (--plan-batch, BATCH GPU SHAMIR PROOF COMPRESSION,
+//          HETEROGENEOUS LOCKSTEP BATCH RUNNER --batch-check),
 // BENCH CLI (--bench-square / --bench-mul), SELFTEST (--selftest), & MAIN
 // ============================================================================
 
-struct BatchJobSpec { uint64_t k, n, witness; };
+struct BatchJobSpec {
+    uint64_t k = 0, n = 0, witness = 3;
+    std::string proof_dir;
+};
+
+struct BatchTestHooks {
+    bool quiet = false;
+    uint64_t stop_after_lockstep_sq = 0; // selftest hook: simulate SIGINT at lockstep_sq >= value
+};
+
+static uint32_t try_select_shape_L(uint64_t k, uint64_t n, uint32_t force_L = 0, int force_H = 0) {
+    double bits_tot = (double)n + std::log2((double)k);
+    for (const auto& s : kShapes) {
+        if (force_L != 0) {
+            if (s.L == force_L && (force_H == 0 || s.H == force_H)) return s.L;
+        } else {
+            if (s.L == 491520) continue;
+            if (gpu_shape_valid_for(k, n, s) && bits_tot / (double)s.L <= safe_bpw(s.L, k)) return s.L;
+        }
+    }
+    return 0;
+}
+
+struct BatchPlanInfo {
+    uint64_t k = 0, n = 0;
+    Shape sh{};
+    int recommended_K = 1;
+    int auto_B = 0;
+    uint64_t min_n_same_L = 0;
+    uint64_t max_n_same_L = 0;
+    size_t est_vram_mib = 0;
+    std::string gpu_name;
+    int sm_count = 80;
+    size_t total_vram_mib = 12288;
+};
+
+static BatchPlanInfo compute_batch_plan(uint64_t k, uint64_t n) {
+    const RuntimeOptions& opt = rt_opts();
+    BatchPlanInfo info;
+    info.k = k; info.n = n;
+
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, 0) == cudaSuccess) {
+        info.gpu_name = prop.name;
+        info.sm_count = prop.multiProcessorCount;
+        info.total_vram_mib = (size_t)(prop.totalGlobalMem >> 20);
+    } else {
+        info.gpu_name = "unknown";
+        (void)cudaGetLastError();
+    }
+
+    if (!can_use_gpu_for(k, n) && opt.force_L == 0) {
+        info.sh = {0, 0, 0, 0};
+        info.recommended_K = 1;
+        info.auto_B = 0;
+        info.min_n_same_L = 1;
+        info.max_n_same_L = n;
+        return info;
+    }
+
+    Shape sh = select_shape(k, n, opt.force_L, opt.force_H);
+    info.sh = sh;
+
+    // Exact [min_n_same_L, max_n_same_L] via binary search on identical select_shape logic
+    if (opt.force_L != 0) {
+        info.min_n_same_L = 1;
+        info.max_n_same_L = 25000000ull;
+    } else {
+        uint64_t lo = 1, hi = n;
+        while (lo < hi) {
+            uint64_t mid = lo + (hi - lo) / 2;
+            if (try_select_shape_L(k, mid, 0, opt.force_H) == sh.L) hi = mid;
+            else lo = mid + 1;
+        }
+        info.min_n_same_L = lo;
+
+        lo = n; hi = 25000000ull;
+        while (lo < hi) {
+            uint64_t mid = lo + (hi - lo + 1) / 2;
+            if (try_select_shape_L(k, mid, 0, opt.force_H) == sh.L) lo = mid;
+            else hi = mid - 1;
+        }
+        info.max_n_same_L = lo;
+    }
+
+    // Calibrated K* for V100 12GB (empirically measured on Tesla V100-PCIE-12GB across 144K..1024K:
+    // SM-wave aligned for 0 tail wave, >=97% peak throughput, avoids H=512 K=32/B=8 cliff, <=~1h/batch)
+    // Scaled gracefully by VRAM & SM count for other GPUs.
+    int K_rec = 32;
+    if (sh.L <= 163840)      K_rec = 32; // 8K..160K: 32*15=480 blks (6.0 waves), #1 fastest on 144K/160K (~15-16 min/batch)
+    else if (sh.L <= 229376) K_rec = 40; // 192K..224K: 40*6=240 blks (3.0 waves), #1 fastest (+25% over K=30, ~26-41 min/batch)
+    else if (sh.L <= 262144) K_rec = 32; // 256K: 32*15=480 blks (6.0 waves), #1 fastest (~40-46 min/batch)
+    else if (sh.L <= 524288) K_rec = 24; // 288K..512K: 24*10=240 blks (3.0 waves), 97-100% peak (avoids K=32 40% cliff)
+    else if (sh.L <= 786432) K_rec = 16; // 576K..768K: 16*15=240 blks (3.0 waves), 97.8% peak
+    else                     K_rec = 12; // 1024K: 12*20=240 blks (3.0 waves)
+
+    if (info.sm_count > 0 && info.sm_count < 60) {
+        K_rec = std::max(8, (K_rec * info.sm_count + 79) / 80);
+    }
+
+    // Enforce safe GPU VRAM ceiling (48*K*L slabs + U-slabs + 512 MiB overhead <= 80% of total VRAM)
+    size_t vram_budget_bytes = (size_t)((double)info.total_vram_mib * 0.80) << 20;
+    auto est_bytes = [&](int K_try) -> size_t {
+        int B_try = (opt.force_B > 0) ? opt.force_B : auto_batch_B(sh, K_try);
+        if (B_try <= 0) B_try = std::min(sh.H / 2, std::max(1, info.sm_count));
+        size_t slab_bytes = 48ull * (size_t)K_try * (size_t)sh.L;
+        size_t u_bytes = 5ull * 32ull * (size_t)K_try * (size_t)B_try * (size_t)sh.W();
+        size_t pin_bytes = 16ull * (size_t)sh.L * sizeof(double);
+        return slab_bytes + u_bytes + pin_bytes + (512ull << 20);
+    };
+    while (K_rec > 1 && est_bytes(K_rec) > vram_budget_bytes) --K_rec;
+
+    info.recommended_K = K_rec;
+    info.auto_B = (opt.force_B > 0) ? opt.force_B : auto_batch_B(sh, K_rec);
+    info.est_vram_mib = (est_bytes(K_rec) + (1ull << 20) - 1) >> 20;
+    return info;
+}
+
+static void run_plan_batch(uint64_t k, uint64_t n) {
+    auto info = compute_batch_plan(k, n);
+    auto json_esc = [](const std::string& s) {
+        std::string out;
+        for (char ch : s) {
+            if (ch == '"' || ch == '\\') out.push_back('\\');
+            out.push_back(ch);
+        }
+        return out;
+    };
+    std::cout << "{\"k\":" << info.k
+              << ",\"n\":" << info.n
+              << ",\"L\":" << info.sh.L
+              << ",\"W\":" << info.sh.W()
+              << ",\"H\":" << info.sh.H
+              << ",\"Rw\":" << info.sh.Rw
+              << ",\"Mw\":" << info.sh.Mw
+              << ",\"recommended_K\":" << info.recommended_K
+              << ",\"auto_B\":" << info.auto_B
+              << ",\"min_n_same_L\":" << info.min_n_same_L
+              << ",\"max_n_same_L\":" << info.max_n_same_L
+              << ",\"est_vram_mib\":" << info.est_vram_mib
+              << ",\"gpu_name\":\"" << json_esc(info.gpu_name) << "\""
+              << ",\"sm_count\":" << info.sm_count
+              << ",\"total_vram_mib\":" << info.total_vram_mib
+              << "}\n" << std::flush;
+}
+
+// Reusable GPU-resident k<=4 Shamir + 3-bit sliding-window proof compressor (byte-identical to single-slot & prst)
+struct ProofCompressResult {
+    uint32_t cert_fp = 0;
+    uint64_t cert_res64 = 0;
+    double compress_sec = 0.0;
+    double peak_err = 0.0;
+    uint32_t final_L = 0;
+    int fft_upshifts = 0;
+};
+
+static ProofCompressResult compress_points_file_gpu(
+    uint64_t k, uint64_t n, uint64_t witness,
+    Shape init_sh, double err_threshold, int proof_count,
+    const std::string& points_path,
+    const std::string& cert_path,
+    const std::string& notes_dir,
+    bool quiet,
+    std::mutex* graph_capture_mtx = nullptr,
+    std::mutex* stdout_mtx = nullptr)
+{
+    auto comp_t0 = std::chrono::steady_clock::now();
+    int pc_depth = 0; while ((1 << pc_depth) < proof_count) ++pc_depth;
+    if ((1 << pc_depth) != proof_count) throw std::runtime_error("proof_count must be power of two");
+
+    auto Nlimbs = make_riesel_Nlimbs(k, n);
+    size_t nlimbs = Nlimbs.size();
+    uint32_t cert_fp = riesel_cert_fp(k, n);
+
+    std::vector<std::vector<uint64_t>> pts_canon_ram((size_t)(proof_count + 1));
+    {
+        std::ifstream pin(points_path, std::ios::binary);
+        if (!pin) throw std::runtime_error("batch PRPS_CERT: cannot open " + points_path);
+        char pm[8]; uint32_t ph[2] = {}; uint64_t pr = 0;
+        if (!pin.read(pm, 8) || !pin.read(reinterpret_cast<char*>(ph), 8) || !pin.read(reinterpret_cast<char*>(&pr), 8) ||
+            std::memcmp(pm, "PRPSPTS1", 8) != 0 || (int)ph[0] != proof_count + 1 || pr < 2 || (pr & (pr - 1)) != 0)
+            throw std::runtime_error("batch PRPS_CERT: invalid points dump header in " + points_path);
+        int pg = __builtin_ctzll(pr);
+        int pcc = (int)ph[1];
+        std::vector<uint32_t> row((size_t)pcc);
+        for (int t = 0; t <= proof_count; ++t) {
+            uint32_t pos = 0;
+            if (!pin.read(reinterpret_cast<char*>(&pos), 4) ||
+                !pin.read(reinterpret_cast<char*>(row.data()), (std::streamsize)pcc * 4))
+                throw std::runtime_error("batch PRPS_CERT: truncated points dump in " + points_path);
+            pts_canon_ram[(size_t)t] = base2g_to_u64(row.data(), (size_t)pcc, pg, nlimbs);
+        }
+    }
+    auto p0_u32_limbs = u64_to_u32_limbs(pts_canon_ram[0]);
+    auto pn_u32_limbs = u64_to_u32_limbs(pts_canon_ram[(size_t)proof_count]);
+
+    Shape sh = init_sh;
+    ProofCompressResult res;
+    res.cert_fp = cert_fp;
+    res.final_L = sh.L;
+
+    std::vector<std::vector<uint32_t>> D_limbs((size_t)pc_depth);
+    std::vector<uint32_t> xl;
+
+    for (int pass = 0; pass < 3; ++pass) {
+        BatchEngine eng(sh, 0, {{k, n}});
+        {
+            std::unique_lock<std::mutex> lk;
+            if (graph_capture_mtx) lk = std::unique_lock<std::mutex>(*graph_capture_mtx);
+            eng.build_graphs(true);
+        }
+        cudaStream_t st = eng.stream_;
+        eng.reset_max_err();
+
+        size_t free_vram = 0, tot_vram = 0;
+        cudaMemGetInfo(&free_vram, &tot_vram);
+        size_t f_bytes = eng.slab_F_bytes();
+        size_t s_bytes = eng.slab_D_bytes() + 2 * eng.slab_U_bytes();
+        int k_max = (free_vram > (f_bytes + s_bytes) * 18 + (256ull << 20)) ? 4 : 3;
+        int num_slots = (1 << k_max) - 1;
+
+        double* h_pin_io = nullptr;
+        cudaEvent_t ev_h2d = nullptr;
+        CK(cudaHostAlloc(&h_pin_io, (size_t)sh.L * sizeof(double), cudaHostAllocDefault));
+        CK(cudaEventCreateWithFlags(&ev_h2d, prps_event_flags()));
+        bool h2d_pending = false;
+
+        DevStateSlab d_dv = eng.alloc_slab(), d_Y = eng.alloc_slab(), d_X = eng.alloc_slab();
+        std::vector<DevStateSlab> d_tree((size_t)pc_depth), d_D((size_t)pc_depth), d_comb((size_t)num_slots);
+        std::vector<cpx*> d_tabF((size_t)num_slots, nullptr);
+        std::vector<cudaGraph_t> g_muls((size_t)num_slots, nullptr);
+        std::vector<cudaGraphExec_t> e_muls((size_t)num_slots, nullptr);
+        for (int i = 0; i < pc_depth; ++i) { d_tree[i] = eng.alloc_slab(); d_D[i] = eng.alloc_slab(); }
+        for (int s = 0; s < num_slots; ++s) {
+            d_comb[s] = eng.alloc_slab();
+            CK(cudaMalloc(&d_tabF[s], f_bytes));
+            std::unique_lock<std::mutex> lk;
+            if (graph_capture_mtx) lk = std::unique_lock<std::mutex>(*graph_capture_mtx);
+            CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+            eng.mul_cached_on(eng.active_slab(), d_tabF[s], true);
+            CK(cudaStreamEndCapture(st, &g_muls[s]));
+            CK(cudaGraphInstantiate(&e_muls[s], g_muls[s], nullptr, nullptr, 0));
+        }
+
+        auto cleanup_cert_gpu = [&]() {
+            if (h2d_pending) { (void)cudaEventSynchronize(ev_h2d); h2d_pending = false; }
+            if (ev_h2d) { cudaEventDestroy(ev_h2d); ev_h2d = nullptr; }
+            if (h_pin_io) { cudaFreeHost(h_pin_io); h_pin_io = nullptr; }
+            for (int s = 0; s < num_slots; ++s) {
+                if (e_muls[s]) cudaGraphExecDestroy(e_muls[s]);
+                if (g_muls[s]) cudaGraphDestroy(g_muls[s]);
+                if (d_tabF[s]) cudaFree(d_tabF[s]);
+                eng.free_slab(d_comb[s]);
+            }
+            for (int i = 0; i < pc_depth; ++i) { eng.free_slab(d_tree[i]); eng.free_slab(d_D[i]); }
+            eng.free_slab(d_X); eng.free_slab(d_Y); eng.free_slab(d_dv);
+        };
+
+        try {
+            auto do_sq_n = [&](int cnt) { eng.square_n((uint64_t)cnt, true); };
+            auto do_mul_slot = [&](int slot) { CK(cudaGraphLaunch(e_muls[(size_t)slot], st)); };
+            auto cache_into = [&](const DevStateSlab& src, int slot) { eng.cache_col(src, d_tabF[(size_t)slot]); };
+            std::vector<int64_t> dig_tmp;
+            auto load_pt = [&](int pt_idx, const DevStateSlab& dst) {
+                eng.cands_[0]->limbs_to_balanced_dig(pts_canon_ram[(size_t)pt_idx], dig_tmp);
+                if (h2d_pending) { CK(cudaEventSynchronize(ev_h2d)); h2d_pending = false; }
+                for (uint32_t j = 0; j < sh.L; ++j) h_pin_io[j] = (double)dig_tmp[j];
+                CK(cudaMemcpyAsync(eng.d_host_io_, h_pin_io, (size_t)sh.L * sizeof(double), cudaMemcpyHostToDevice, st));
+                CK(cudaEventRecord(ev_h2d, st));
+                h2d_pending = true;
+                eng.shp_.launch_encode(eng.d_host_io_, dst.d_D, eng.cands_[0]->meta_, st);
+                size_t ubytes = (size_t)eng.shp_.B * eng.shp_.sh.W() * sizeof(cpx);
+                CK(cudaMemsetAsync(dst.d_U0, 0, ubytes, st));
+                CK(cudaMemsetAsync(dst.d_U1, 0, ubytes, st));
+            };
+            auto mul_into = [&](const DevStateSlab& A, const DevStateSlab& B) {
+                cache_into(A, 0);
+                eng.copy_slab(B, eng.active_slab());
+                do_mul_slot(0);
+                eng.copy_slab(eng.active_slab(), B);
+            };
+            auto powmod_w3 = [&](const DevStateSlab& reg, uint64_t e, int extra_sq = 0) {
+                cache_into(reg, 0); // x^1 -> slot 0
+                eng.copy_slab(reg, eng.active_slab());
+                do_sq_n(1); cache_into(eng.active_slab(), 4); // x^2 -> slot 4
+                eng.copy_slab(reg, eng.active_slab());
+                do_mul_slot(4); cache_into(eng.active_slab(), 1); // x^3 -> slot 1
+                do_mul_slot(4); cache_into(eng.active_slab(), 2); // x^5 -> slot 2
+                do_mul_slot(4); cache_into(eng.active_slab(), 3); // x^7 -> slot 3
+                int bit = 63; while (bit > 0 && ((e >> bit) & 1ull) == 0) --bit;
+                eng.copy_slab(reg, eng.active_slab());
+                --bit;
+                while (bit >= 0) {
+                    if (((e >> bit) & 1ull) == 0) {
+                        int z = 1; while (bit - z >= 0 && ((e >> (bit - z)) & 1ull) == 0) ++z;
+                        do_sq_n(z); bit -= z;
+                    } else {
+                        int wl = 1; uint64_t wv = 1ull;
+                        if (bit >= 2 && ((e >> (bit - 2)) & 1ull)) { wl = 3; wv = (e >> (bit - 2)) & 7ull; }
+                        else if (bit >= 1 && ((e >> (bit - 1)) & 1ull)) { wl = 2; wv = (e >> (bit - 1)) & 3ull; }
+                        do_sq_n(wl); do_mul_slot((int)(wv >> 1)); bit -= wl;
+                    }
+                }
+                if (extra_sq > 0) do_sq_n(extra_sq);
+                eng.copy_slab(eng.active_slab(), reg);
+            };
+            auto shamir_mul_into = [&](const DevStateSlab* bases, const uint64_t* exps, int nb, const DevStateSlab& acc) {
+                int ncomb = (1 << nb) - 1;
+                for (int m = 1; m <= ncomb; ++m) {
+                    int lsb = m & -m;
+                    int bi = __builtin_ctz(lsb);
+                    int prev = m ^ lsb;
+                    if (prev == 0) {
+                        eng.copy_slab(bases[bi], d_comb[(size_t)(m - 1)]);
+                        cache_into(d_comb[(size_t)(m - 1)], m - 1);
+                    } else {
+                        eng.copy_slab(d_comb[(size_t)(prev - 1)], eng.active_slab());
+                        do_mul_slot(lsb - 1);
+                        eng.copy_slab(eng.active_slab(), d_comb[(size_t)(m - 1)]);
+                        cache_into(d_comb[(size_t)(m - 1)], m - 1);
+                    }
+                }
+                uint64_t any_e = 0; for (int r = 0; r < nb; ++r) any_e |= exps[r];
+                int top = 63; while (top > 0 && ((any_e >> top) & 1ull) == 0) --top;
+                int top_m = 0; for (int r = 0; r < nb; ++r) if ((exps[r] >> top) & 1ull) top_m |= (1 << r);
+                eng.copy_slab(d_comb[(size_t)(top_m - 1)], eng.active_slab());
+                for (int bit = top - 1; bit >= 0; --bit) {
+                    do_sq_n(1);
+                    int mm = 0; for (int r = 0; r < nb; ++r) if ((exps[r] >> bit) & 1ull) mm |= (1 << r);
+                    if (mm != 0) do_mul_slot(mm - 1);
+                }
+                cache_into(acc, 0);
+                do_mul_slot(0);
+                eng.copy_slab(eng.active_slab(), acc);
+            };
+
+            D_limbs.assign((size_t)pc_depth, {});
+            std::vector<uint64_t> hval((size_t)pc_depth, 0);
+            load_pt(proof_count, d_Y);
+            for (int i = 0; i < pc_depth; ++i) {
+                if (i == 0) {
+                    load_pt(proof_count / 2, d_dv);
+                } else {
+                    for (int j = 0; j < (1 << i); ++j) {
+                        int pidx = (1 + j * 2) << (pc_depth - i - 1);
+                        load_pt(pidx, d_dv);
+                        int tz = 0; while (tz < i && ((j >> tz) & 1) != 0) ++tz;
+                        int done_k = 0;
+                        while (done_k < tz) {
+                            int rem = tz - done_k;
+                            if (rem == 1) {
+                                int lv = i - (done_k + 1);
+                                powmod_w3(d_tree[(size_t)lv], hval[(size_t)lv]);
+                                mul_into(d_tree[(size_t)lv], d_dv);
+                                done_k += 1;
+                            } else {
+                                int nb = std::min(rem, k_max);
+                                DevStateSlab bs[4]; uint64_t es[4];
+                                for (int r = 0; r < nb; ++r) {
+                                    int lv = i - (done_k + 1 + r);
+                                    bs[r] = d_tree[(size_t)lv]; es[r] = hval[(size_t)lv];
+                                }
+                                shamir_mul_into(bs, es, nb, d_dv);
+                                done_k += nb;
+                            }
+                        }
+                        if (tz < i) eng.copy_slab(d_dv, d_tree[(size_t)(i - tz - 1)]);
+                    }
+                }
+                eng.copy_slab(d_dv, d_D[(size_t)i]);
+                auto yl_u64 = eng.cands_[0]->decode_limbs_from(d_Y.d_D, d_Y.d_U0, d_Y.d_U1, eng.d_host_io_, st);
+                auto dl_u64 = eng.cands_[0]->decode_limbs_from(d_dv.d_D, d_dv.d_U0, d_dv.d_U1, eng.d_host_io_, st);
+                auto yl = u64_to_u32_limbs(yl_u64);
+                D_limbs[(size_t)i] = u64_to_u32_limbs(dl_u64);
+                hval[(size_t)i] = prps_make_prime(prps_hash_giants(cert_fp, yl, D_limbs[(size_t)i]));
+                powmod_w3(d_dv, hval[(size_t)i]);
+                mul_into(d_dv, d_Y);
+            }
+            load_pt(0, d_X);
+            for (int i = 0; i < pc_depth; ++i) {
+                uint64_t mi = n >> i;
+                powmod_w3(d_X, hval[(size_t)i], (mi & 1ull) ? 1 : 0);
+                mul_into(d_D[(size_t)i], d_X);
+            }
+            double cerr = eng.read_max_err_all();
+            if (cerr > res.peak_err) res.peak_err = cerr;
+            if (cerr >= err_threshold) {
+                cleanup_cert_gpu();
+                Shape nxt{};
+                if (!next_larger_shape(sh, k, n, nxt))
+                    throw std::runtime_error("batch PRPS_CERT roundoff exceeded threshold at max valid L");
+                sh = nxt;
+                res.final_L = sh.L;
+                ++res.fft_upshifts;
+                continue;
+            }
+            auto X_u64 = eng.cands_[0]->decode_limbs_from(d_X.d_D, d_X.d_U0, d_X.d_U1, eng.d_host_io_, st);
+            res.cert_res64 = X_u64.empty() ? 0ull : X_u64[0];
+            xl = u64_to_u32_limbs(X_u64);
+            cleanup_cert_gpu();
+            break;
+        } catch (...) {
+            cleanup_cert_gpu();
+            throw;
+        }
+    }
+    res.compress_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - comp_t0).count();
+    write_cert_and_proofnotes_files(cert_path, notes_dir, cert_fp, witness, n, proof_count, pc_depth,
+                                    xl, p0_u32_limbs, pn_u32_limbs, D_limbs, res.compress_sec, quiet, stdout_mtx);
+    return res;
+}
 
 static std::vector<BatchJobSpec> parse_batch_spec(const std::string& arg) {
     std::vector<BatchJobSpec> jobs;
@@ -6866,14 +7315,17 @@ static std::vector<BatchJobSpec> parse_batch_spec(const std::string& arg) {
         size_t hash = line.find('#');
         if (hash != std::string::npos) line.resize(hash);
         std::istringstream iss(line);
-        std::string expr; uint64_t w = 3;
+        std::string expr; uint64_t w = 3; std::string pdir;
         if (!(iss >> expr)) return;
-        if (iss >> w) { /* explicit witness */ }
+        if (iss >> w) {
+            std::getline(iss >> std::ws, pdir);
+            while (!pdir.empty() && std::isspace((unsigned char)pdir.back())) pdir.pop_back();
+        }
         auto e = parse_gprps_expression(expr);
         if (e.b != 2 || e.c != -1)
             throw std::runtime_error("PRPS-FP64 batch supports Riesel k*2^n-1 only: " + expr);
         if (w < 2) throw std::runtime_error("witness must be >= 2");
-        jobs.push_back({e.k, e.n, w});
+        jobs.push_back({e.k, e.n, w, pdir});
     };
     if (!arg.empty() && arg[0] == '@') {
         std::ifstream f(arg.substr(1));
@@ -6889,9 +7341,10 @@ static std::vector<BatchJobSpec> parse_batch_spec(const std::string& arg) {
     return jobs;
 }
 
-static std::vector<CheckResult> run_batch_check(const std::vector<BatchJobSpec>& input_jobs, bool quiet = false) {
+static std::vector<CheckResult> run_batch_check(const std::vector<BatchJobSpec>& input_jobs, BatchTestHooks hooks = {}) {
     install_signal_handlers();
     const RuntimeOptions& opt = rt_opts();
+    const bool quiet = hooks.quiet;
     if (opt.ckpt_configured && opt.ckpt_path.empty())
         throw std::runtime_error("--checkpoint-every-bits/--resume-checkpoint requires --checkpoint");
 
@@ -6925,6 +7378,76 @@ static std::vector<CheckResult> run_batch_check(const std::vector<BatchJobSpec>&
     }
 
     int K = (int)slots.size();
+
+    // ---- Per-slot Proof Configuration & Companion .points Resume ----
+    struct ResumedPtsInfo {
+        bool valid = false;
+        uint64_t sc = 0, sb = 0;
+        int pg = 24, pcc = 0;
+        std::string pts_path;
+    };
+    std::vector<ResumedPtsInfo> resumed_pts(K);
+    int resumed_proof_count = 0;
+    bool has_resumed_pts_comp = false;
+    if (has_resumed && !opt.ckpt_path.empty()) {
+        std::ifstream cin((opt.ckpt_path + ".points").c_str());
+        if (cin) {
+            std::string magic; int k_file = 0, pc_file = 0;
+            if ((cin >> magic >> k_file >> pc_file) && magic == "PRPSBPTS1" && k_file == K && pc_file >= 2) {
+                std::string dummy; std::getline(cin, dummy);
+                bool all_parsed = true;
+                for (int i = 0; i < K; ++i) {
+                    int idx = -1, pg = 24, pcc = 0; uint64_t sc = 0, sb = 0;
+                    if (!(cin >> idx >> sc >> sb >> pg >> pcc) || idx != i) { all_parsed = false; break; }
+                    std::getline(cin, dummy);
+                    std::string ppath;
+                    if (!std::getline(cin, ppath)) { all_parsed = false; break; }
+                    while (!ppath.empty() && (ppath.back() == '\r' || ppath.back() == '\n')) ppath.pop_back();
+                    if (!ppath.empty() && ppath != "-") {
+                        resumed_pts[i] = {true, sc, sb, pg, pcc, ppath};
+                    }
+                }
+                if (all_parsed) {
+                    resumed_proof_count = pc_file;
+                    has_resumed_pts_comp = true;
+                }
+            }
+        }
+    }
+
+    std::vector<std::string> slot_proof_dir(K), slot_pts_path(K), slot_cert_path(K), slot_notes_dir(K);
+    bool want_batch_proof = false;
+    for (int i = 0; i < K; ++i) {
+        if (!input_jobs.empty() && !input_jobs[i].proof_dir.empty()) {
+            slot_proof_dir[i] = input_jobs[i].proof_dir;
+        } else if (!opt.batch_proof_dir.empty()) {
+            std::string root = opt.batch_proof_dir;
+            while (!root.empty() && (root.back() == '/' || root.back() == '\\')) root.pop_back();
+            slot_proof_dir[i] = root + "/slot" + std::to_string(i) + "_k" + std::to_string(slots[i].k) + "_n" + std::to_string(slots[i].n);
+        } else if (has_resumed_pts_comp && resumed_pts[i].valid) {
+            slot_proof_dir[i] = std::filesystem::path(resumed_pts[i].pts_path).parent_path().string();
+        }
+        if (!slot_proof_dir[i].empty()) {
+            while (!slot_proof_dir[i].empty() && (slot_proof_dir[i].back() == '/' || slot_proof_dir[i].back() == '\\'))
+                slot_proof_dir[i].pop_back();
+            slot_pts_path[i]  = slot_proof_dir[i] + "/pts.bin";
+            slot_cert_path[i] = slot_proof_dir[i] + "/prst_" + std::to_string(slots[i].n) + ".cert";
+            slot_notes_dir[i] = slot_proof_dir[i] + "/notes";
+            want_batch_proof = true;
+        }
+    }
+
+    int proof_count = 0;
+    if (want_batch_proof) {
+        if (opt.batch_proof_count > 0) proof_count = opt.batch_proof_count;
+        else if (has_resumed_pts_comp && resumed_proof_count > 0) proof_count = resumed_proof_count;
+        else proof_count = read_env_int_bounded("PRPS_COUNT", 512, 2, 65536);
+        if (proof_count < 2 || (proof_count & (proof_count - 1)) != 0)
+            throw std::runtime_error("--batch-proof-count must be a power of two in [2, 65536]");
+        if (has_resumed && (!has_resumed_pts_comp || resumed_proof_count != proof_count))
+            throw std::runtime_error("batch resume with proofs requires matching " + opt.ckpt_path + ".points companion");
+    }
+
     std::vector<std::pair<uint64_t, uint64_t>> kn_list;
     std::vector<std::vector<uint64_t>> Nlimbs_all(K);
     std::vector<std::vector<uint64_t>> safe_limbs(K);
@@ -6945,6 +7468,75 @@ static std::vector<CheckResult> run_batch_check(const std::vector<BatchJobSpec>&
         safe_done[i] = slots[i].done_sq;
     }
 
+    // Per-slot points stream state
+    std::vector<std::vector<uint64_t>> capture_pos(K);
+    std::vector<int> pts_g(K, 24), pts_canon_cnt(K, 0);
+    std::vector<uint64_t> pts_radix(K, 1ull << 24);
+    std::vector<size_t> cap_i(K, 0), safe_cap_i(K, 0);
+    std::vector<uint64_t> safe_pts_bytes(K, 0);
+    std::vector<std::ofstream> pts_out(K);
+    std::vector<std::vector<char>> pts_io_buf(K);
+
+    auto pts_bytes_for = [&](int i, size_t cnt) -> uint64_t {
+        return 24ull + (uint64_t)cnt * (4ull + 4ull * (uint64_t)pts_canon_cnt[i]);
+    };
+
+    if (want_batch_proof) {
+        for (int i = 0; i < K; ++i) {
+            if (slot_proof_dir[i].empty()) continue;
+            std::error_code ec;
+            std::filesystem::create_directories(slot_notes_dir[i], ec);
+            capture_pos[i] = prps_calc_points(slots[i].n, proof_count);
+            pts_g[i] = 24;
+            pts_radix[i] = 1ull << 24;
+            pts_canon_cnt[i] = (int)((slots[i].n + 64 + 23) / 24) + 1;
+            pts_io_buf[i].resize(256u << 10);
+            pts_out[i].rdbuf()->pubsetbuf(pts_io_buf[i].data(), (std::streamsize)pts_io_buf[i].size());
+
+            if (has_resumed) {
+                if (!resumed_pts[i].valid || resumed_pts[i].pts_path != slot_pts_path[i])
+                    throw std::runtime_error("batch resume points mismatch for slot " + std::to_string(i));
+                std::ifstream pchk(slot_pts_path[i], std::ios::binary);
+                char pm[8] = {}; uint32_t ph[2] = {}; uint64_t pr = 0;
+                if (!pchk.read(pm, 8) || !pchk.read(reinterpret_cast<char*>(ph), 8) || !pchk.read(reinterpret_cast<char*>(&pr), 8) ||
+                    std::memcmp(pm, "PRPSPTS1", 8) != 0 || (int)ph[0] != proof_count + 1 ||
+                    pr != (1ull << resumed_pts[i].pg) || (int)ph[1] != resumed_pts[i].pcc)
+                    throw std::runtime_error("batch resume invalid pts.bin header for slot " + std::to_string(i));
+                pchk.close();
+                pts_g[i] = resumed_pts[i].pg;
+                pts_radix[i] = 1ull << pts_g[i];
+                pts_canon_cnt[i] = resumed_pts[i].pcc;
+                cap_i[i] = safe_cap_i[i] = (size_t)resumed_pts[i].sc;
+                safe_pts_bytes[i] = resumed_pts[i].sb;
+                std::filesystem::resize_file(slot_pts_path[i], safe_pts_bytes[i], ec);
+                if (ec) throw std::runtime_error("batch resume truncate failed: " + ec.message());
+                if (slots[i].status == 0 || cap_i[i] < capture_pos[i].size()) {
+                    pts_out[i].open(slot_pts_path[i], std::ios::binary | std::ios::app);
+                    if (!pts_out[i]) throw std::runtime_error("batch resume cannot reopen " + slot_pts_path[i]);
+                }
+            } else {
+                pts_out[i].open(slot_pts_path[i], std::ios::binary | std::ios::trunc);
+                if (!pts_out[i]) throw std::runtime_error("batch PRPS_POINTS cannot open " + slot_pts_path[i]);
+                const char pmagic[8] = {'P','R','P','S','P','T','S','1'};
+                uint32_t hdr[2] = {(uint32_t)(proof_count + 1), (uint32_t)pts_canon_cnt[i]};
+                pts_out[i].write(pmagic, 8);
+                pts_out[i].write(reinterpret_cast<const char*>(hdr), 8);
+                pts_out[i].write(reinterpret_cast<const char*>(&pts_radix[i]), 8);
+                // Emit pos == 0 directly from exact canonical a^k mod N (bit-exact & zero GPU round-trip)
+                std::vector<uint32_t> tmp((size_t)pts_canon_cnt[i], 0u);
+                while (cap_i[i] < capture_pos[i].size() && capture_pos[i][cap_i[i]] == 0) {
+                    uint32_t pos0 = 0;
+                    u64_to_base2g(safe_limbs[i], pts_g[i], pts_canon_cnt[i], tmp.data());
+                    pts_out[i].write(reinterpret_cast<const char*>(&pos0), 4);
+                    pts_out[i].write(reinterpret_cast<const char*>(tmp.data()), (std::streamsize)pts_canon_cnt[i] * 4);
+                    ++cap_i[i];
+                }
+                safe_cap_i[i] = cap_i[i];
+                safe_pts_bytes[i] = pts_bytes_for(i, safe_cap_i[i]);
+            }
+        }
+    }
+
     uint32_t init_fL = opt.force_L ? opt.force_L : resumed_L;
     Shape sh = select_shape_for_batch(kn_list, init_fL, opt.force_H);
     uint64_t max_rem = 0;
@@ -6958,7 +7550,11 @@ static std::vector<CheckResult> run_batch_check(const std::vector<BatchJobSpec>&
         std::unique_ptr<BatchEngine> eng;
         DevStateSlab st_base{}, st_blk{}, st_d{}, st_work{};
         cpx* d_F_tmp = nullptr;
-        void init(Shape s, int fB, const std::vector<std::pair<uint64_t,uint64_t>>& kn, bool gl) {
+        int n_pin = 0;
+        std::vector<double*> d_io_slot;
+        std::vector<double*> pin_buf;
+        std::vector<cudaEvent_t> pin_ev;
+        void init(Shape s, int fB, const std::vector<std::pair<uint64_t,uint64_t>>& kn, bool gl, bool wp) {
             destroy();
             eng = std::make_unique<BatchEngine>(s, fB, kn);
             eng->build_graphs(true);
@@ -6967,8 +7563,26 @@ static std::vector<CheckResult> run_batch_check(const std::vector<BatchJobSpec>&
                 st_d = eng->alloc_slab(); st_work = eng->alloc_slab();
                 CK(cudaMalloc(&d_F_tmp, eng->slab_F_bytes()));
             }
+            if (wp) {
+                int max_pins = (s.L <= 262144) ? 16 : 8;
+                n_pin = std::min<int>(std::max<int>(2, (int)kn.size()), max_pins);
+                d_io_slot.assign((size_t)n_pin, nullptr);
+                pin_buf.assign((size_t)n_pin, nullptr);
+                pin_ev.assign((size_t)n_pin, nullptr);
+                for (int p = 0; p < n_pin; ++p) {
+                    CK(cudaMalloc(&d_io_slot[p], (size_t)s.L * sizeof(double)));
+                    CK(cudaHostAlloc(&pin_buf[p], (size_t)s.L * sizeof(double), cudaHostAllocDefault));
+                    CK(cudaEventCreateWithFlags(&pin_ev[p], prps_event_flags()));
+                }
+            }
         }
         void destroy() {
+            for (int p = 0; p < n_pin; ++p) {
+                if (pin_ev[p]) { cudaEventDestroy(pin_ev[p]); pin_ev[p] = nullptr; }
+                if (pin_buf[p]) { cudaFreeHost(pin_buf[p]); pin_buf[p] = nullptr; }
+                if (d_io_slot[p]) { cudaFree(d_io_slot[p]); d_io_slot[p] = nullptr; }
+            }
+            d_io_slot.clear(); pin_buf.clear(); pin_ev.clear(); n_pin = 0;
             if (d_F_tmp) { cudaFree(d_F_tmp); d_F_tmp = nullptr; }
             if (eng) {
                 eng->free_slab(st_work); eng->free_slab(st_d);
@@ -6983,8 +7597,168 @@ static std::vector<CheckResult> run_batch_check(const std::vector<BatchJobSpec>&
         for (int i = 0; i < K; ++i)
             bctx.eng->cands_[i]->encode_limbs(safe_limbs[i], bctx.eng->d_host_io_, bctx.eng->stream_);
     };
-    bctx.init(sh, opt.force_B, kn_list, gl_enabled);
-    upload_all_safe();
+
+    // ---- Sharded Multi-Thread Async Pinned D2H Proof Emit Pool ----
+    // Slot i is always handled by worker (i % num_emit) -> strict per-slot FIFO write ordering, zero lock contention!
+    struct BatchEmitTask { int pin_idx; int slot_idx; uint32_t pos; size_t cidx; };
+    const int num_emit = want_batch_proof ? std::min<int>(4, std::max<int>(1, K)) : 0;
+    std::mutex pin_mtx;
+    std::condition_variable pin_cv;
+    std::vector<int> free_pins;
+    int emit_in_flight = 0;
+    std::exception_ptr emit_err = nullptr;
+    struct EmitShard {
+        std::mutex mtx;
+        std::condition_variable cv;
+        std::vector<BatchEmitTask> q;
+        bool stop = false;
+        std::thread thr;
+    };
+    std::vector<std::unique_ptr<EmitShard>> emit_shards;
+    for (int w = 0; w < num_emit; ++w) emit_shards.push_back(std::make_unique<EmitShard>());
+
+    auto start_emit_workers = [&]() {
+        if (!want_batch_proof || bctx.n_pin <= 0) return;
+        {
+            std::lock_guard<std::mutex> lk(pin_mtx);
+            free_pins.clear();
+            for (int p = bctx.n_pin - 1; p >= 0; --p) free_pins.push_back(p);
+            emit_in_flight = 0;
+            emit_err = nullptr;
+        }
+        for (int w = 0; w < num_emit; ++w) {
+            auto* shd = emit_shards[w].get();
+            shd->q.clear(); shd->stop = false;
+            shd->thr = std::thread([&, shd]() {
+                std::vector<uint32_t> canon_tmp;
+                for (;;) {
+                    BatchEmitTask tk{};
+                    {
+                        std::unique_lock<std::mutex> lk(shd->mtx);
+                        shd->cv.wait(lk, [&]() { return !shd->q.empty() || shd->stop; });
+                        if (shd->q.empty() && shd->stop) break;
+                        tk = shd->q.front(); shd->q.erase(shd->q.begin());
+                    }
+                    try {
+                        cudaError_t ce = cudaEventSynchronize(bctx.pin_ev[tk.pin_idx]);
+                        if (ce != cudaSuccess)
+                            throw std::runtime_error(std::string("batch emit sync: ") + cudaGetErrorString(ce));
+                        auto* cand = bctx.eng->cands_[tk.slot_idx];
+                        auto limbs = cand->raw_double_to_limbs(bctx.pin_buf[tk.pin_idx]);
+                        int pcc = pts_canon_cnt[tk.slot_idx];
+                        if ((int)canon_tmp.size() < pcc) canon_tmp.resize((size_t)pcc);
+                        u64_to_base2g(limbs, pts_g[tk.slot_idx], pcc, canon_tmp.data());
+                        pts_out[tk.slot_idx].write(reinterpret_cast<const char*>(&tk.pos), 4);
+                        pts_out[tk.slot_idx].write(reinterpret_cast<const char*>(canon_tmp.data()), (std::streamsize)pcc * 4);
+                        if (!pts_out[tk.slot_idx])
+                            throw std::runtime_error("batch pts write failed for slot " + std::to_string(tk.slot_idx));
+                    } catch (...) {
+                        std::lock_guard<std::mutex> lk(pin_mtx);
+                        if (!emit_err) emit_err = std::current_exception();
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(pin_mtx);
+                        free_pins.push_back(tk.pin_idx);
+                        --emit_in_flight;
+                    }
+                    pin_cv.notify_all();
+                }
+            });
+        }
+    };
+    auto flush_emit_workers = [&]() {
+        if (!want_batch_proof) return;
+        std::unique_lock<std::mutex> lk(pin_mtx);
+        pin_cv.wait(lk, [&]() { return emit_in_flight == 0; });
+        if (emit_err) std::rethrow_exception(emit_err);
+    };
+    auto stop_emit_workers = [&]() noexcept {
+        for (int w = 0; w < num_emit; ++w) {
+            auto* shd = emit_shards[w].get();
+            if (shd->thr.joinable()) {
+                { std::lock_guard<std::mutex> lk(shd->mtx); shd->stop = true; }
+                shd->cv.notify_all();
+                shd->thr.join();
+            }
+        }
+    };
+    auto emit_batch_point = [&](int slot_idx, uint64_t pos, size_t cidx) {
+        if (!want_batch_proof || slot_proof_dir[slot_idx].empty()) return;
+        int pin_idx = -1;
+        {
+            std::unique_lock<std::mutex> lk(pin_mtx);
+            pin_cv.wait(lk, [&]() { return !free_pins.empty() || emit_err != nullptr; });
+            if (emit_err) std::rethrow_exception(emit_err);
+            pin_idx = free_pins.back(); free_pins.pop_back();
+            ++emit_in_flight;
+        }
+        auto* cand = bctx.eng->cands_[slot_idx];
+        bctx.eng->shp_.launch_decode(cand->d_D_, cand->d_U0_, cand->d_U1_, cand->meta_, bctx.d_io_slot[pin_idx], bctx.eng->stream_);
+        CK(cudaMemcpyAsync(bctx.pin_buf[pin_idx], bctx.d_io_slot[pin_idx], (size_t)sh.L * sizeof(double), cudaMemcpyDeviceToHost, bctx.eng->stream_));
+        CK(cudaEventRecord(bctx.pin_ev[pin_idx], bctx.eng->stream_));
+        auto* shd = emit_shards[slot_idx % num_emit].get();
+        { std::lock_guard<std::mutex> lk(shd->mtx); shd->q.push_back({pin_idx, slot_idx, (uint32_t)pos, cidx}); }
+        shd->cv.notify_one();
+    };
+
+    auto truncate_batch_points_to_safe = [&]() {
+        if (!want_batch_proof) return;
+        flush_emit_workers();
+        for (int i = 0; i < K; ++i) {
+            if (slot_proof_dir[i].empty()) continue;
+            if (pts_out[i].is_open()) {
+                pts_out[i].flush();
+                pts_out[i].close();
+            }
+            std::error_code ec;
+            std::filesystem::resize_file(slot_pts_path[i], safe_pts_bytes[i], ec);
+            if (ec) throw std::runtime_error("batch rollback: cannot truncate points file: " + ec.message());
+            if (slots[i].status == 0 || safe_cap_i[i] < capture_pos[i].size()) {
+                pts_out[i].clear();
+                pts_out[i].open(slot_pts_path[i], std::ios::binary | std::ios::app);
+                if (!pts_out[i]) throw std::runtime_error("batch rollback: cannot reopen points file");
+            }
+            cap_i[i] = safe_cap_i[i];
+        }
+    };
+
+    auto save_batch_ckpt = [&]() {
+        if (opt.ckpt_path.empty()) return;
+        flush_emit_workers();
+        if (want_batch_proof) {
+            for (int i = 0; i < K; ++i) {
+                if (pts_out[i].is_open()) {
+                    pts_out[i].flush();
+                    if (!pts_out[i]) throw std::runtime_error("batch ckpt: pts flush failed for slot " + std::to_string(i));
+                }
+            }
+        }
+        Fp64BatchCheckpoint bc;
+        bc.fft_L = sh.L; bc.flags = 0;
+        bc.slots = slots;
+        for (int i = 0; i < K; ++i) {
+            bc.slots[i].done_sq = safe_done[i];
+            if (bc.slots[i].status == 0) bc.slots[i].limbs = u64_to_u32_limbs(safe_limbs[i]);
+            else bc.slots[i].limbs.clear();
+        }
+        write_batch_checkpoint(opt.ckpt_path, bc);
+        if (want_batch_proof) {
+            std::string comp_path = opt.ckpt_path + ".points";
+            atomic_write_file(comp_path, [&](std::ostream& o) {
+                o << "PRPSBPTS1 " << K << " " << proof_count << "\n";
+                for (int i = 0; i < K; ++i) {
+                    o << i << " " << (uint64_t)safe_cap_i[i] << " " << safe_pts_bytes[i]
+                      << " " << pts_g[i] << " " << pts_canon_cnt[i] << "\n";
+                    o << (slot_pts_path[i].empty() ? "-" : slot_pts_path[i]) << "\n";
+                }
+            });
+        }
+    };
+
+    int gl_rollbacks = 0, fft_upshifts = 0;
+    double peak_err = 0.0;
+    std::vector<double> slot_peak_err(K, 0.0);
+    auto wall_t0 = std::chrono::steady_clock::now();
 
     uint64_t lockstep_sq = 0, t_base = 0, gl_j = 0;
     bool d_is_one = true;
@@ -6995,24 +7769,18 @@ static std::vector<CheckResult> run_batch_check(const std::vector<BatchJobSpec>&
             bctx.eng->copy_slab(bctx.eng->active_slab(), bctx.st_blk);
         }
     };
-    reset_gl();
 
-    auto save_batch_ckpt = [&]() {
-        if (opt.ckpt_path.empty()) return;
-        Fp64BatchCheckpoint bc;
-        bc.fft_L = sh.L; bc.flags = 0;
-        bc.slots = slots;
+    auto read_active_max_err = [&]() -> double {
+        auto v = bctx.eng->read_all_max_err();
+        double mx = 0.0;
         for (int i = 0; i < K; ++i) {
-            bc.slots[i].done_sq = safe_done[i];
-            if (bc.slots[i].status == 0) bc.slots[i].limbs = u64_to_u32_limbs(safe_limbs[i]);
-            else bc.slots[i].limbs.clear();
+            if (slots[i].status != 0) continue;
+            if (v[i] > slot_peak_err[i]) slot_peak_err[i] = v[i];
+            if (v[i] > mx) mx = v[i];
         }
-        write_batch_checkpoint(opt.ckpt_path, bc);
+        if (mx > peak_err) peak_err = mx;
+        return mx;
     };
-
-    int gl_rollbacks = 0, fft_upshifts = 0;
-    double peak_err = 0.0;
-    auto wall_t0 = std::chrono::steady_clock::now();
 
     auto upshift_batch = [&](double obs) {
         Shape nxt{};
@@ -7023,26 +7791,31 @@ static std::vector<CheckResult> run_batch_check(const std::vector<BatchJobSpec>&
                       << " >= " << opt.err_threshold << "; rolling back to safe checkpoint and upshifting L="
                       << sh.L << " -> " << nxt.L << "\n" << std::flush;
         }
+        stop_emit_workers();
+        truncate_batch_points_to_safe();
         sh = nxt; ++fft_upshifts;
-        bctx.init(sh, opt.force_B, kn_list, gl_enabled);
-        for (int i = 0; i < K; ++i) slots[i].done_sq = safe_done[i];
+        bctx.init(sh, opt.force_B, kn_list, gl_enabled, want_batch_proof);
+        for (int i = 0; i < K; ++i) if (slots[i].status == 0) slots[i].done_sq = safe_done[i];
         upload_all_safe();
         reset_gl();
+        start_emit_workers();
     };
 
     auto rollback_batch = [&]() {
         ++gl_rollbacks;
         if (gl_rollbacks > 4) throw std::runtime_error("batch Gerbicz-Li failed 5 times");
         if (!quiet) std::cout << "prps-batch-gerbicz: mismatch; rolling back batch (retry " << gl_rollbacks << "/4)\n" << std::flush;
-        for (int i = 0; i < K; ++i) slots[i].done_sq = safe_done[i];
+        truncate_batch_points_to_safe();
+        for (int i = 0; i < K; ++i) if (slots[i].status == 0) slots[i].done_sq = safe_done[i];
         upload_all_safe();
         reset_gl();
     };
 
     auto verify_commit_batch = [&]() -> int {
-        double ce = bctx.eng->read_max_err_all();
-        if (ce > peak_err) peak_err = ce;
+        double ce = read_active_max_err();
         if (ce >= opt.err_threshold) { upshift_batch(ce); return 1; }
+        std::vector<std::vector<uint64_t>> decoded_cur(K);
+        bool have_decoded_cur = false;
         if (gl_enabled && lockstep_sq > t_base) {
             uint64_t r_tail = lockstep_sq - (t_base + gl_j * gl_L);
             bool all_ok = true;
@@ -7062,8 +7835,7 @@ static std::vector<CheckResult> run_batch_check(const std::vector<BatchJobSpec>&
                 bctx.eng->copy_slab(bctx.st_blk, bctx.st_work);
                 bctx.eng->cache_col(bctx.st_d, bctx.d_F_tmp);
                 bctx.eng->mul_cached_on(bctx.st_work, bctx.d_F_tmp, true);
-                double e2 = bctx.eng->read_max_err_all();
-                if (e2 > peak_err) peak_err = e2;
+                double e2 = read_active_max_err();
                 if (e2 >= opt.err_threshold) { upshift_batch(e2); return 1; }
                 for (int i = 0; i < K; ++i) if (slots[i].status == 0) {
                     auto rhs = bctx.eng->cands_[i]->decode_limbs_from(
@@ -7077,17 +7849,17 @@ static std::vector<CheckResult> run_batch_check(const std::vector<BatchJobSpec>&
             if (all_ok && r_tail > 0) {
                 bctx.eng->copy_slab(bctx.st_blk, bctx.st_work);
                 for (uint64_t s = 0; s < r_tail; ++s) bctx.eng->step_direct_on(bctx.st_work, true);
-                double e2 = bctx.eng->read_max_err_all();
-                if (e2 > peak_err) peak_err = e2;
+                double e2 = read_active_max_err();
                 if (e2 >= opt.err_threshold) { upshift_batch(e2); return 1; }
+                have_decoded_cur = true;
                 for (int i = 0; i < K; ++i) if (slots[i].status == 0) {
                     auto ref = bctx.eng->cands_[i]->decode_limbs_from(
                         bctx.st_work.d_D + (size_t)i * bctx.eng->shp_.S.D_stride,
                         bctx.st_work.d_U0 + (size_t)i * bctx.eng->shp_.S.U_stride,
                         bctx.st_work.d_U1 + (size_t)i * bctx.eng->shp_.S.U_stride,
                         bctx.eng->d_host_io_, bctx.eng->stream_);
-                    auto cur = bctx.eng->cands_[i]->decode_limbs(bctx.eng->d_host_io_, bctx.eng->stream_);
-                    if (ref != cur) { all_ok = false; break; }
+                    decoded_cur[i] = bctx.eng->cands_[i]->decode_limbs(bctx.eng->d_host_io_, bctx.eng->stream_);
+                    if (ref != decoded_cur[i]) { all_ok = false; break; }
                 }
             }
             if (!all_ok) { rollback_batch(); return 1; }
@@ -7095,8 +7867,13 @@ static std::vector<CheckResult> run_batch_check(const std::vector<BatchJobSpec>&
         // Commit all active slots + finalize any slot that reached done_sq == n!
         for (int i = 0; i < K; ++i) {
             if (slots[i].status != 0) continue;
-            safe_limbs[i] = bctx.eng->cands_[i]->decode_limbs(bctx.eng->d_host_io_, bctx.eng->stream_);
+            safe_limbs[i] = have_decoded_cur ? std::move(decoded_cur[i])
+                                             : bctx.eng->cands_[i]->decode_limbs(bctx.eng->d_host_io_, bctx.eng->stream_);
             safe_done[i] = slots[i].done_sq;
+            if (want_batch_proof && !slot_proof_dir[i].empty()) {
+                safe_cap_i[i] = cap_i[i];
+                safe_pts_bytes[i] = pts_bytes_for(i, safe_cap_i[i]);
+            }
             if (slots[i].done_sq == slots[i].n) {
                 bool is_prp = false;
                 auto r = host_riesel_fermat_reduce(safe_limbs[i], slots[i].witness, slots[i].k, slots[i].n, Nlimbs_all[i], is_prp);
@@ -7110,7 +7887,7 @@ static std::vector<CheckResult> run_batch_check(const std::vector<BatchJobSpec>&
                     for (size_t w = 1; w < safe_limbs[i].size(); ++w) if (safe_limbs[i][w]) raw_one = false;
                     print_prps_check_result(slots[i].k, slots[i].n, slots[i].witness, slots[i].total_bits,
                                             slots[i].done_sq, sec, sec, raw_one, slots[i].checksum0, slots[i].checksum1,
-                                            is_prp, slots[i].res64, peak_err, sh.L,
+                                            is_prp, slots[i].res64, slot_peak_err[i], sh.L,
                                             gl_enabled ? "gerbicz-li-PASS" : "not-requested");
                 }
             }
@@ -7119,85 +7896,267 @@ static std::vector<CheckResult> run_batch_check(const std::vector<BatchJobSpec>&
         return 0;
     };
 
-    if (!quiet) {
-        std::cout << "prps-batch: slots=" << K << ", L=" << sh.L
-                  << " (W=" << sh.W() << "xH=" << sh.H << ", B=" << bctx.eng->shp_.B
-                  << "), gerbicz=" << (gl_enabled ? (std::to_string(gl_L) + "x" + std::to_string(gl_M)) : "off")
-                  << (has_resumed ? ", resumed=yes" : "") << "\n" << std::flush;
+    if (max_rem > 0) {
+        bctx.init(sh, opt.force_B, kn_list, gl_enabled, want_batch_proof);
+        upload_all_safe();
+        reset_gl();
+
+        if (!quiet) {
+            std::cout << "prps-batch: slots=" << K << ", L=" << sh.L
+                      << " (W=" << sh.W() << "xH=" << sh.H << ", B=" << bctx.eng->shp_.B
+                      << "), gerbicz=" << (gl_enabled ? (std::to_string(gl_L) + "x" + std::to_string(gl_M)) : "off")
+                      << (want_batch_proof ? (", proof_count=" + std::to_string(proof_count)) : "")
+                      << (has_resumed ? ", resumed=yes" : "") << "\n" << std::flush;
+        }
+
+        uint64_t ckpt_step = opt.ckpt_every_bits;
+        uint64_t next_ckpt_sq = ckpt_step ? ckpt_step : UINT64_MAX;
+        uint64_t early_probe = 256;
+        uint64_t report_step = std::max<uint64_t>(1, max_rem / 20);
+        uint64_t next_report = report_step;
+        auto sq_t0 = std::chrono::steady_clock::now();
+
+        try {
+            start_emit_workers();
+            for (;;) {
+                uint64_t min_rem = UINT64_MAX;
+                for (int i = 0; i < K; ++i)
+                    if (slots[i].status == 0) min_rem = std::min(min_rem, slots[i].n - slots[i].done_sq);
+                if (min_rem == UINT64_MAX) break;
+
+                uint64_t step = min_rem;
+                if (want_batch_proof) {
+                    for (int i = 0; i < K; ++i) {
+                        if (slots[i].status != 0 || slot_proof_dir[i].empty()) continue;
+                        if (cap_i[i] < capture_pos[i].size() && capture_pos[i][cap_i[i]] > slots[i].done_sq) {
+                            step = std::min(step, capture_pos[i][cap_i[i]] - slots[i].done_sq);
+                        }
+                    }
+                }
+                if (gl_enabled) {
+                    uint64_t to_gl = (t_base + (gl_j + 1) * gl_L) - lockstep_sq;
+                    step = std::min(step, to_gl);
+                }
+                if (!opt.ckpt_path.empty() && next_ckpt_sq > lockstep_sq)
+                    step = std::min(step, next_ckpt_sq - lockstep_sq);
+                if (early_probe > lockstep_sq) step = std::min(step, early_probe - lockstep_sq);
+                if (next_report > lockstep_sq) step = std::min(step, next_report - lockstep_sq);
+                if (hooks.stop_after_lockstep_sq > 0 && hooks.stop_after_lockstep_sq > lockstep_sq)
+                    step = std::min(step, hooks.stop_after_lockstep_sq - lockstep_sq);
+
+                int duty = opt.duty_percent;
+                uint64_t rem_s = step;
+                while (rem_s > 0) {
+                    auto bt0 = (duty < 100) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                    uint64_t chunk = (duty < 100) ? std::min<uint64_t>(rem_s, 64) : rem_s;
+                    bctx.eng->square_n(chunk, true);
+                    lockstep_sq += chunk;
+                    for (int i = 0; i < K; ++i) if (slots[i].status == 0) slots[i].done_sq += chunk;
+                    rem_s -= chunk;
+                    if (duty < 100) { CK(cudaStreamSynchronize(bctx.eng->stream_)); throttle_after_batch(bt0); }
+                }
+
+                // Queue async proof point D2H for any active slot hitting a capture position!
+                if (want_batch_proof) {
+                    for (int i = 0; i < K; ++i) {
+                        if (slots[i].status != 0 || slot_proof_dir[i].empty()) continue;
+                        while (cap_i[i] < capture_pos[i].size() && capture_pos[i][cap_i[i]] == slots[i].done_sq) {
+                            emit_batch_point(i, slots[i].done_sq, cap_i[i]);
+                            ++cap_i[i];
+                        }
+                    }
+                }
+
+                if (lockstep_sq == early_probe) {
+                    early_probe = UINT64_MAX;
+                    double e = read_active_max_err();
+                    if (e >= opt.err_threshold) { upshift_batch(e); early_probe = lockstep_sq + 256; continue; }
+                }
+
+                bool any_hit_end = false;
+                for (int i = 0; i < K; ++i) if (slots[i].status == 0 && slots[i].done_sq == slots[i].n) any_hit_end = true;
+
+                if (gl_enabled && lockstep_sq == t_base + (gl_j + 1) * gl_L) {
+                    if (d_is_one) { bctx.eng->copy_slab(bctx.st_blk, bctx.st_d); d_is_one = false; }
+                    else { bctx.eng->cache_col(bctx.st_blk, bctx.d_F_tmp); bctx.eng->mul_cached_on(bctx.st_d, bctx.d_F_tmp, true); }
+                    bctx.eng->copy_slab(bctx.eng->active_slab(), bctx.st_blk);
+                    ++gl_j;
+                    if (gl_j >= gl_M) { if (verify_commit_batch() != 0) continue; }
+                }
+
+                if (any_hit_end) {
+                    if (verify_commit_batch() != 0) continue;
+                }
+
+                if (hooks.stop_after_lockstep_sq > 0 && lockstep_sq >= hooks.stop_after_lockstep_sq) {
+                    g_stop_requested = 1;
+                }
+                if (g_stop_requested != 0) {
+                    verify_commit_batch();
+                    save_batch_ckpt();
+                    stop_emit_workers();
+                    for (int i = 0; i < K; ++i) if (pts_out[i].is_open()) pts_out[i].close();
+                    throw GprpsInterrupted("batch interrupted and saved atomically");
+                }
+                if (!opt.ckpt_path.empty() && lockstep_sq >= next_ckpt_sq) {
+                    if (verify_commit_batch() != 0) continue;
+                    save_batch_ckpt();
+                    next_ckpt_sq = lockstep_sq + ckpt_step;
+                }
+                if (lockstep_sq >= next_report) {
+                    double e = read_active_max_err();
+                    if (e >= opt.err_threshold) { upshift_batch(e); continue; }
+                    if (!quiet) {
+                        double elap = std::chrono::duration<double>(std::chrono::steady_clock::now() - sq_t0).count();
+                        double pct = std::min(100.0, 100.0 * (double)lockstep_sq / (double)max_rem);
+                        double eta = (lockstep_sq > 0 && max_rem > lockstep_sq)
+                                     ? elap * (double)(max_rem - lockstep_sq) / (double)lockstep_sq : 0.0;
+                        int active_cnt = 0; for (int i = 0; i < K; ++i) if (slots[i].status == 0) ++active_cnt;
+                        std::cout << "batch-progress: [" << render_bar(pct) << "] " << std::fixed << std::setprecision(1) << pct
+                                  << "%, step=" << lockstep_sq << "/" << max_rem
+                                  << ", active=" << active_cnt << "/" << K
+                                  << ", elapsed_s=" << elap << ", eta_s=" << eta
+                                  << ", max_err=" << std::setprecision(4) << peak_err << "\n" << std::flush;
+                    }
+                    next_report = lockstep_sq + report_step;
+                }
+            }
+
+            CK(cudaStreamSynchronize(bctx.eng->stream_));
+            flush_emit_workers();
+            stop_emit_workers();
+        } catch (...) {
+            stop_emit_workers();
+            for (int i = 0; i < K; ++i) if (pts_out[i].is_open()) pts_out[i].close();
+            throw;
+        }
+        for (int i = 0; i < K; ++i) {
+            if (pts_out[i].is_open()) {
+                pts_out[i].flush();
+                pts_out[i].close();
+                if (!pts_out[i]) throw std::runtime_error("batch PRPS_POINTS close failed for slot " + std::to_string(i));
+            }
+        }
+        // Free batch GPU slabs before Shamir proof compression so full 12 GB VRAM is available!
+        bctx.destroy();
+    } else {
+        for (int i = 0; i < K; ++i) if (pts_out[i].is_open()) pts_out[i].close();
     }
 
-    uint64_t ckpt_step = opt.ckpt_every_bits;
-    uint64_t next_ckpt_sq = ckpt_step ? ckpt_step : UINT64_MAX;
-    uint64_t early_probe = 256;
+    // ---- Post-Batch Per-Slot GPU-Resident k<=4 Shamir Certificate & 22 Proofnotes Generation ----
+    std::vector<uint64_t> slot_cert_res64(K, 0);
+    std::vector<uint32_t> slot_cert_fp(K, 0);
+    double cert_wall_sec = 0.0;
+    if (want_batch_proof) {
+        auto ct0 = std::chrono::steady_clock::now();
+        // Ensure prime table is initialized before concurrent worker threads start
+        (void)prps_make_prime(3);
+        size_t free_vram = 0, tot_vram = 0;
+        cudaMemGetInfo(&free_vram, &tot_vram);
+        // Each K=1 k<=4 Shamir thread uses ~420*L bytes VRAM
+        size_t per_thr_vram = 460ull * (size_t)sh.L + (128ull << 20);
+        int max_by_vram = (free_vram > (512ull << 20)) ? (int)((free_vram - (512ull << 20)) / per_thr_vram) : 1;
+        int proof_slots_cnt = 0;
+        for (int i = 0; i < K; ++i) if (!slot_proof_dir[i].empty()) ++proof_slots_cnt;
+        int cert_threads = std::max(1, std::min({4, proof_slots_cnt, max_by_vram}));
 
-    for (;;) {
-        uint64_t min_rem = UINT64_MAX;
-        for (int i = 0; i < K; ++i)
-            if (slots[i].status == 0) min_rem = std::min(min_rem, slots[i].n - slots[i].done_sq);
-        if (min_rem == UINT64_MAX) break;
+        std::atomic<int> next_slot{0};
+        std::mutex graph_mtx, out_mtx, err_mtx;
+        std::exception_ptr cert_err = nullptr;
 
-        uint64_t step = min_rem;
-        if (gl_enabled) {
-            uint64_t to_gl = (t_base + (gl_j + 1) * gl_L) - lockstep_sq;
-            step = std::min(step, to_gl);
-        }
-        if (!opt.ckpt_path.empty() && next_ckpt_sq > lockstep_sq)
-            step = std::min(step, next_ckpt_sq - lockstep_sq);
-        if (early_probe > lockstep_sq) step = std::min(step, early_probe - lockstep_sq);
+        auto cert_worker = [&]() {
+            for (;;) {
+                if (g_stop_requested != 0) break;
+                int i = next_slot.fetch_add(1);
+                if (i >= K) break;
+                if (slot_proof_dir[i].empty()) continue;
+                try {
+                    auto cres = compress_points_file_gpu(
+                        slots[i].k, slots[i].n, slots[i].witness,
+                        sh, opt.err_threshold, proof_count,
+                        slot_pts_path[i], slot_cert_path[i], slot_notes_dir[i],
+                        quiet, &graph_mtx, &out_mtx);
+                    slot_cert_res64[i] = cres.cert_res64;
+                    slot_cert_fp[i] = cres.cert_fp;
+                    if (cres.peak_err > slot_peak_err[i]) slot_peak_err[i] = cres.peak_err;
+                    if (!opt.keep_batch_points) {
+                        std::error_code ec;
+                        std::filesystem::remove(slot_pts_path[i], ec);
+                    }
+                } catch (...) {
+                    std::lock_guard<std::mutex> lk(err_mtx);
+                    if (!cert_err) cert_err = std::current_exception();
+                    break;
+                }
+            }
+        };
 
-        int duty = opt.duty_percent;
-        uint64_t rem_s = step;
-        while (rem_s > 0) {
-            auto bt0 = (duty < 100) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            uint64_t chunk = (duty < 100) ? std::min<uint64_t>(rem_s, 64) : rem_s;
-            bctx.eng->square_n(chunk, true);
-            lockstep_sq += chunk;
-            for (int i = 0; i < K; ++i) if (slots[i].status == 0) slots[i].done_sq += chunk;
-            rem_s -= chunk;
-            if (duty < 100) { CK(cudaStreamSynchronize(bctx.eng->stream_)); throttle_after_batch(bt0); }
+        if (cert_threads == 1) {
+            cert_worker();
+        } else {
+            std::vector<std::thread> thrs;
+            thrs.reserve((size_t)cert_threads);
+            for (int t = 0; t < cert_threads; ++t) thrs.emplace_back(cert_worker);
+            for (auto& t : thrs) t.join();
         }
-
-        if (lockstep_sq == early_probe) {
-            early_probe = UINT64_MAX;
-            double e = bctx.eng->read_max_err_all();
-            if (e > peak_err) peak_err = e;
-            if (e >= opt.err_threshold) { upshift_batch(e); early_probe = lockstep_sq + 256; continue; }
-        }
-
-        bool any_hit_end = false;
-        for (int i = 0; i < K; ++i) if (slots[i].status == 0 && slots[i].done_sq == slots[i].n) any_hit_end = true;
-
-        if (gl_enabled && lockstep_sq == t_base + (gl_j + 1) * gl_L) {
-            if (d_is_one) { bctx.eng->copy_slab(bctx.st_blk, bctx.st_d); d_is_one = false; }
-            else { bctx.eng->cache_col(bctx.st_blk, bctx.d_F_tmp); bctx.eng->mul_cached_on(bctx.st_d, bctx.d_F_tmp, true); }
-            bctx.eng->copy_slab(bctx.eng->active_slab(), bctx.st_blk);
-            ++gl_j;
-            if (gl_j >= gl_M) { if (verify_commit_batch() != 0) continue; }
-        }
-
-        if (any_hit_end) {
-            if (verify_commit_batch() != 0) continue;
-        }
-        if (g_stop_requested != 0) {
-            verify_commit_batch();
-            save_batch_ckpt();
-            throw GprpsInterrupted("batch interrupted and saved atomically");
-        }
-        if (!opt.ckpt_path.empty() && lockstep_sq >= next_ckpt_sq) {
-            if (verify_commit_batch() != 0) continue;
-            save_batch_ckpt();
-            next_ckpt_sq = lockstep_sq + ckpt_step;
-        }
+        if (cert_err) std::rethrow_exception(cert_err);
+        if (g_stop_requested != 0) throw GprpsInterrupted("batch interrupted during proof compression");
+        cert_wall_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - ct0).count();
     }
 
+    // Remove checkpoint + .points companion ONLY AFTER all slots & proofs are complete!
     if (!opt.ckpt_path.empty()) {
-        std::error_code ec; std::filesystem::remove(opt.ckpt_path, ec);
+        std::error_code ec;
+        std::filesystem::remove(opt.ckpt_path, ec);
+        std::filesystem::remove(opt.ckpt_path + ".points", ec);
+    }
+
+    double total_wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - wall_t0).count();
+    const char* gl_tag = gl_enabled ? "gerbicz-li-PASS" : "not-requested";
+
+    if (!quiet) {
+        for (int i = 0; i < K; ++i) {
+            bool has_pf = !slot_proof_dir[i].empty();
+            std::cout << "prps-batch-slot: slot=" << i
+                      << ", k=" << slots[i].k
+                      << ", n=" << slots[i].n
+                      << ", witness=" << slots[i].witness
+                      << ", res64=" << std::uppercase << std::hex << std::setw(16) << std::setfill('0') << slots[i].res64
+                      << std::dec << std::setfill(' ')
+                      << ", result=" << (slots[i].status == 2u ? "PRP" : "COMPOSITE")
+                      << ", cert_res64=";
+            if (has_pf) {
+                std::cout << std::uppercase << std::hex << std::setw(16) << std::setfill('0') << slot_cert_res64[i]
+                          << std::dec << std::setfill(' ');
+            } else {
+                std::cout << "none";
+            }
+            std::cout << ", fingerprint=" << (has_pf ? slot_cert_fp[i] : 0u)
+                      << ", max_err=" << std::fixed << std::setprecision(5) << slot_peak_err[i]
+                      << ", elapsed=" << std::setprecision(3) << total_wall
+                      << ", amortized_sec=" << std::setprecision(3) << (total_wall / (double)K)
+                      << ", gerbicz_status=" << gl_tag
+                      << ", fft_L=" << sh.L
+                      << ", proof_dir=" << (has_pf ? slot_proof_dir[i] : "none")
+                      << ", cert_path=" << (has_pf ? slot_cert_path[i] : "none")
+                      << ", notes_dir=" << (has_pf ? slot_notes_dir[i] : "none")
+                      << "\n";
+        }
+        std::cout << "prps-batch-summary: slots=" << K
+                  << ", fft_L=" << sh.L
+                  << ", total_seconds=" << std::fixed << std::setprecision(3) << total_wall
+                  << ", sec_per_candidate=" << std::setprecision(3) << (total_wall / (double)K)
+                  << ", cert_seconds=" << std::setprecision(3) << cert_wall_sec
+                  << ", gerbicz_rollbacks=" << gl_rollbacks
+                  << ", fft_upshifts=" << fft_upshifts
+                  << "\n" << std::flush;
     }
 
     std::vector<CheckResult> results(K);
     for (int i = 0; i < K; ++i) {
+        double e = std::max(peak_err, slot_peak_err[i]);
         results[i] = {slots[i].status == 2u, slots[i].res64, slots[i].checksum0, slots[i].checksum1,
-                      peak_err, sh.L, gl_rollbacks, fft_upshifts};
+                      e, sh.L, gl_rollbacks, fft_upshifts};
     }
     return results;
 }
@@ -7367,40 +8326,129 @@ static void run_selftest() {
         }
         std::cout << "  [PASS] SHA-256 atomic single checkpoint save, tamper-rejection & bit-exact resume\n";
 
-        // 7. Heterogeneous Batch --batch-check + SHA-256 FP64BCK1 checkpoint resume!
+        // 7. Heterogeneous Batch --batch-check + per-slot proof export + SHA-256 FP64BCK1 + .points SIGINT resume!
+        {
+            auto read_file_bytes = [](const std::string& p) -> std::string {
+                std::ifstream f(p, std::ios::binary);
+                if (!f) throw std::runtime_error("selftest cannot read file: " + p);
+                return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            };
+            auto compare_proof_dirs = [&](const std::string& dirA, const std::string& dirB, uint64_t n) {
+                std::string cA = dirA + "/prst_" + std::to_string(n) + ".cert";
+                std::string cB = dirB + "/prst_" + std::to_string(n) + ".cert";
+                if (read_file_bytes(cA) != read_file_bytes(cB))
+                    throw std::runtime_error("selftest cert byte mismatch: " + cA + " vs " + cB);
+                std::vector<std::string> filesA, filesB;
+                for (const auto& de : std::filesystem::directory_iterator(dirA + "/notes"))
+                    filesA.push_back(de.path().filename().string());
+                for (const auto& de : std::filesystem::directory_iterator(dirB + "/notes"))
+                    filesB.push_back(de.path().filename().string());
+                std::sort(filesA.begin(), filesA.end());
+                std::sort(filesB.begin(), filesB.end());
+                if (filesA.size() < 6 || filesA != filesB)
+                    throw std::runtime_error("selftest notes file list mismatch: " + dirA + " vs " + dirB);
+                for (const auto& fn : filesA) {
+                    if (read_file_bytes(dirA + "/notes/" + fn) != read_file_bytes(dirB + "/notes/" + fn))
+                        throw std::runtime_error("selftest notes byte mismatch on " + fn);
+                }
+            };
+            auto set_env_var = [](const char* name, const char* val) {
+#ifdef _WIN32
+                _putenv_s(name, val ? val : "");
+#else
+                if (val) setenv(name, val, 1); else unsetenv(name);
+#endif
+            };
+
+            std::string tmp_root = "/tmp/prps_fp64_selftest_bproof";
+            std::error_code ec;
+            std::filesystem::remove_all(tmp_root, ec);
+            std::filesystem::create_directories(tmp_root, ec);
+
+            std::vector<BatchJobSpec> jobs = {{1, 110503, 3, ""}, {2393, 90001, 3, ""}, {1225, 90005, 3, ""}};
+            // Generate single-slot reference proofs (proof_count=16 for fast full Shamir tree verification)
+            std::vector<CheckResult> s_refs(3);
+            for (int i = 0; i < 3; ++i) {
+                std::string sdir = tmp_root + "/single_s" + std::to_string(i);
+                std::filesystem::create_directories(sdir + "/notes", ec);
+                std::string cp = sdir + "/prst_" + std::to_string(jobs[i].n) + ".cert";
+                std::string nd = sdir + "/notes";
+                rt_opts() = RuntimeOptions{};
+                set_env_var("PRPS_POINTS", nullptr);
+                set_env_var("PRPS_COUNT", "16");
+                set_env_var("PRPS_CERT", cp.c_str());
+                set_env_var("PRPS_PROOFNOTES", nd.c_str());
+                s_refs[i] = run_single_check(jobs[i].k, jobs[i].n, jobs[i].witness, {0, true});
+            }
+            set_env_var("PRPS_POINTS", nullptr);
+            set_env_var("PRPS_COUNT", nullptr);
+            set_env_var("PRPS_CERT", nullptr);
+            set_env_var("PRPS_PROOFNOTES", nullptr);
+
+            // Uninterrupted batch with per-slot proofs
+            rt_opts() = RuntimeOptions{};
+            rt_opts().batch_proof_dir = tmp_root + "/batch_full";
+            rt_opts().batch_proof_count = 16;
+            auto b_res = run_batch_check(jobs, BatchTestHooks{true, 0});
+            for (int i = 0; i < 3; ++i) {
+                if (b_res[i].is_prp != s_refs[i].is_prp || b_res[i].res64 != s_refs[i].res64)
+                    throw std::runtime_error("Heterogeneous batch check RES64 mismatch on slot " + std::to_string(i));
+                std::string bdir = tmp_root + "/batch_full/slot" + std::to_string(i) + "_k" + std::to_string(jobs[i].k) + "_n" + std::to_string(jobs[i].n);
+                compare_proof_dirs(tmp_root + "/single_s" + std::to_string(i), bdir, jobs[i].n);
+            }
+
+            // Simulated SIGINT mid-batch -> FP64BCK1 + .points save -> resume -> byte-identical certs & notes!
+            std::string tmp_bck = tmp_root + "/batch_int.ckpt";
+            rt_opts() = RuntimeOptions{};
+            rt_opts().ckpt_path = tmp_bck;
+            rt_opts().ckpt_every_bits = 0;
+            rt_opts().ckpt_configured = true;
+            rt_opts().batch_proof_dir = tmp_root + "/batch_int";
+            rt_opts().batch_proof_count = 16;
+            bool caught_int = false;
+            try {
+                (void)run_batch_check(jobs, BatchTestHooks{true, 45000});
+            } catch (const GprpsInterrupted&) {
+                caught_int = true;
+            }
+            if (!caught_int || !std::filesystem::exists(tmp_bck) || !std::filesystem::exists(tmp_bck + ".points"))
+                throw std::runtime_error("Batch SIGINT checkpoint + .points companion save failed!");
+
+            // Resume without re-passing jobs list (must recover proof dirs from .points companion!)
+            rt_opts() = RuntimeOptions{};
+            rt_opts().ckpt_path = tmp_bck;
+            rt_opts().resume_ckpt = true;
+            rt_opts().ckpt_configured = true;
+            auto b_res2 = run_batch_check({}, BatchTestHooks{true, 0});
+            if (std::filesystem::exists(tmp_bck) || std::filesystem::exists(tmp_bck + ".points"))
+                throw std::runtime_error("Batch checkpoint cleanup after completion failed!");
+            for (int i = 0; i < 3; ++i) {
+                if (b_res2[i].is_prp != s_refs[i].is_prp || b_res2[i].res64 != s_refs[i].res64)
+                    throw std::runtime_error("Batch SIGINT resume RES64 mismatch on slot " + std::to_string(i));
+                std::string bdir = tmp_root + "/batch_int/slot" + std::to_string(i) + "_k" + std::to_string(jobs[i].k) + "_n" + std::to_string(jobs[i].n);
+                compare_proof_dirs(tmp_root + "/single_s" + std::to_string(i), bdir, jobs[i].n);
+            }
+            std::filesystem::remove_all(tmp_root, ec);
+        }
+        std::cout << "  [PASS] Heterogeneous --batch-check + per-slot GPU Shamir proofs + SIGINT FP64BCK1/.points byte-exact resume\n";
+
+        // 8. --plan-batch boundary exactness check
         {
             rt_opts() = RuntimeOptions{};
-            std::vector<BatchJobSpec> jobs = {{1, 110503, 3}, {2393, 90001, 3}, {1225, 90005, 3}};
-            auto r_ref2 = run_single_check(1225, 90005, 3, {0, true});
-            auto b_res = run_batch_check(jobs, true);
-            if (!b_res[0].is_prp || b_res[1].res64 != rc.res64 || b_res[2].res64 != r_ref2.res64)
-                throw std::runtime_error("Heterogeneous batch check mismatch!");
-
-            // Batch checkpoint save + tamper check + resume
-            std::string tmp_bck = "/tmp/prps_fp64_selftest_batch.ckpt";
-            Fp64BatchCheckpoint bc;
-            bc.fft_L = 8192;
-            for (int i = 0; i < 3; ++i) {
-                Shape sh = select_shape(jobs[i].k, jobs[i].n, 8192);
-                BatchEngine eng(sh, 0, {{jobs[i].k, jobs[i].n}});
-                eng.init_all(jobs[i].witness);
-                uint64_t mid_sq = 30000 + (uint64_t)i * 5000;
-                eng.square_n(mid_sq, true); CK(cudaStreamSynchronize(eng.stream_));
-                auto ml = eng.cands_[0]->decode_limbs(eng.d_host_io_, eng.stream_);
-                Fp64BatchSlotCkpt sl;
-                sl.k = jobs[i].k; sl.b = 2; sl.n = jobs[i].n; sl.c = -1; sl.witness = jobs[i].witness;
-                sl.done_sq = mid_sq; sl.total_bits = riesel_bitlen_Nm1(sl.k, sl.n); sl.status = 0;
-                sl.limbs = u64_to_u32_limbs(ml);
-                bc.slots.push_back(std::move(sl));
+            auto p1 = compute_batch_plan(1111, 2014607);
+            auto p2 = compute_batch_plan(1225, 3500000);
+            if (p1.sh.L == 0 || p1.recommended_K < 1 ||
+                try_select_shape_L(1111, p1.min_n_same_L) != p1.sh.L ||
+                try_select_shape_L(1111, p1.max_n_same_L) != p1.sh.L ||
+                try_select_shape_L(1111, p1.max_n_same_L + 1) == p1.sh.L ||
+                p2.sh.L == 0 || p2.recommended_K < 1 ||
+                try_select_shape_L(1225, p2.max_n_same_L) != p2.sh.L ||
+                try_select_shape_L(1225, p2.max_n_same_L + 1) == p2.sh.L) {
+                throw std::runtime_error("--plan-batch boundary verification failed!");
             }
-            write_batch_checkpoint(tmp_bck, bc);
-            rt_opts() = RuntimeOptions{};
-            rt_opts().ckpt_path = tmp_bck; rt_opts().resume_ckpt = true; rt_opts().ckpt_configured = true;
-            auto b_res2 = run_batch_check(jobs, true);
-            if (!b_res2[0].is_prp || b_res2[1].res64 != rc.res64 || b_res2[2].res64 != r_ref2.res64)
-                throw std::runtime_error("Batch checkpoint resume mismatch!");
+            std::cout << "  [PASS] --plan-batch planner (k=1111 n=2014607 -> L=" << p1.sh.L
+                      << ", K*=" << p1.recommended_K << ", n<= " << p1.max_n_same_L << ")\n";
         }
-        std::cout << "  [PASS] Heterogeneous --batch-check + SHA-256 FP64BCK1 atomic checkpoint resume\n";
         rt_opts() = saved;
     }
     std::cout << "PRPS-FP64 selftest: PASS\n" << std::flush;
@@ -7424,6 +8472,11 @@ static std::vector<char*> consume_global_args(int argc, char** argv) {
         else if (a == "--checkpoint-every-bits") { o.ckpt_every_bits = parse_u64_strict(req(i, "--checkpoint-every-bits"), "--checkpoint-every-bits"); o.ckpt_configured = true; }
         else if (a.rfind("--checkpoint-every-bits=", 0) == 0) { o.ckpt_every_bits = parse_u64_strict(a.substr(24), "--checkpoint-every-bits"); o.ckpt_configured = true; }
         else if (a == "--resume-checkpoint") { o.resume_ckpt = true; o.ckpt_configured = true; }
+        else if (a == "--batch-proof-dir") o.batch_proof_dir = req(i, "--batch-proof-dir");
+        else if (a.rfind("--batch-proof-dir=", 0) == 0) o.batch_proof_dir = a.substr(18);
+        else if (a == "--batch-proof-count") o.batch_proof_count = parse_int_bounded(req(i, "--batch-proof-count"), "--batch-proof-count", 2, 65536);
+        else if (a.rfind("--batch-proof-count=", 0) == 0) o.batch_proof_count = parse_int_bounded(a.substr(20), "--batch-proof-count", 2, 65536);
+        else if (a == "--keep-batch-points") o.keep_batch_points = true;
         else if (a == "--force-L") o.force_L = (uint32_t)parse_u64_strict(req(i, "--force-L"), "--force-L");
         else if (a.rfind("--force-L=", 0) == 0) o.force_L = (uint32_t)parse_u64_strict(a.substr(10), "--force-L");
         else if (a == "--force-H") o.force_H = parse_int_bounded(req(i, "--force-H"), "--force-H", 0, 4096);
@@ -7450,30 +8503,34 @@ static std::vector<char*> consume_global_args(int argc, char** argv) {
 
 static void print_usage(const char* argv0) {
     std::cout
-        << "PRPS FP64 Riesel Engine v3.1 (N = k*2^n - 1)\n"
+        << "PRPS FP64 Riesel Engine v3.2 (N = k*2^n - 1)\n"
         << "PRPS 3.0 compatible commands:\n"
         << "  " << argv0 << " --check <k*2^n-1> [witness, default 3]\n"
         << "  " << argv0 << " --check <k> 2 <n> -1 [witness, default 3]\n"
         << "  " << argv0 << " --batch-check <expr1,expr2,...|@listfile>\n"
+        << "  " << argv0 << " --plan-batch <k> <n>  |  --plan-batch <k*2^n-1>\n"
         << "  " << argv0 << " --checkpoint-info <checkpoint-file>\n"
         << "  " << argv0 << " --selftest\n"
         << "  " << argv0 << " --bench-square <k> 2 <n> -1 <iterations>\n"
         << "  " << argv0 << " --bench-mul <k> 2 <n> -1 <iterations>\n"
         << "  " << argv0 << " --engine-info\n"
         << "Global options:\n"
-        << "  --checkpoint <path>           SHA-256 atomic checkpoint (GSRPCK1 single / FP64BCK1 batch)\n"
+        << "  --checkpoint <path>           SHA-256 atomic checkpoint (GSRPCK1 single / FP64BCK1 batch + .points)\n"
         << "  --checkpoint-every-bits <N>   periodic save interval (default 100000; 0=end/interrupt only)\n"
         << "  --resume-checkpoint           resume from SHA-256 checkpoint\n"
+        << "  --batch-proof-dir <dir>       per-slot prst cert + 22 proofnotes root dir for --batch-check\n"
+        << "  --batch-proof-count <N>       proof point count per slot (power of two, default 512)\n"
+        << "  --keep-batch-points           keep per-slot pts.bin after cert compression\n"
         << "  --duty-percent <1..100>       GPU duty cycle throttling (default 100)\n"
         << "  --gerbicz-L <N> --gerbicz-M <M> --no-gerbicz\n"
         << "  --force-L <L> --force-H <H> --force-B <B> --err-threshold <0.38>\n"
-        << "Environment variables: PRPS_POINTS, PRPS_COUNT (default 512), PRPS_CERT, PRPS_PROOFNOTES\n"
+        << "Environment variables: PRPS_POINTS, PRPS_COUNT (default 512), PRPS_CERT, PRPS_PROOFNOTES, PRPS_SPIN_SYNC\n"
         << "Benchmark/proto modes: prp | bench | split | batch | mps | prefix | batch_het <k> <n> ...\n";
 }
 
 int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "--engine-info") {
-        std::cout << "{\"format\":\"prime-seeker-engine-v1\",\"engine\":\"PRPS\",\"version\":\"3.0\",\"backend\":\"fp64-riesel\"}\n";
+        std::cout << "{\"format\":\"prime-seeker-engine-v1\",\"engine\":\"PRPS\",\"version\":\"3.2\",\"backend\":\"fp64-riesel\"}\n";
         return 0;
     }
     std::cout.setf(std::ios::unitbuf);
@@ -7487,6 +8544,20 @@ int main(int argc, char** argv) {
 
         if (mode == "--checkpoint-info" && argc == 3) {
             run_checkpoint_info(argv[2]);
+            return 0;
+        }
+        // Enable BlockingSync BEFORE first CUDA context creation to eliminate host CPU spin-wait!
+        init_cuda_blocking_sync();
+
+        if (mode == "--plan-batch" && argc == 3) {
+            auto e = parse_gprps_expression(argv[2]);
+            if (e.b != 2 || e.c != -1)
+                throw std::runtime_error("PRPS-FP64 supports Riesel candidates k*2^n-1 only (b=2, c=-1)");
+            run_plan_batch(e.k, e.n);
+            return 0;
+        }
+        if (mode == "--plan-batch" && argc == 4) {
+            run_plan_batch(parse_u64_strict(argv[2], "k"), parse_u64_strict(argv[3], "n"));
             return 0;
         }
         if (mode == "--selftest" && argc == 2) {
