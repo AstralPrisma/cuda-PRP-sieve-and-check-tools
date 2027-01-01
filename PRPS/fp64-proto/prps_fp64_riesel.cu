@@ -1,5 +1,5 @@
 /*
- * PRPS FP64 Riesel Production Engine v3.2 (V100 sm_70 / P100 sm_60 / A100 sm_80 / H100 sm_90)
+ * PRPS FP64 Riesel Production Engine v3.3 (V100 sm_70 / P100 sm_60 / A100 sm_80 / H100 sm_90)
  * Native IEEE-754 FP64 2-Pass IBDWT for N = k*2^n - 1 (Riesel)
  * Full PRPS 3.0 CLI, SHA-256 Atomic Checkpoints (Single + Heterogeneous Batch + .points),
  * Gerbicz-Li Error Checking & Rollback, Automatic FFT Upshift (max_err >= 0.38),
@@ -4152,11 +4152,22 @@ static bool gpu_shape_valid_for(uint64_t k, uint64_t n, Shape sh) {
     if (ik + 2 >= 2 * b_lo) return false;
     return true;
 }
+// V100 26-shape empirical Pareto frontier pruning:
+// These 4 heavy-radix shapes (Rw=9 or Rw=15) are strictly slower than the next larger
+// lighter-radix shape at every n they cover (still selectable via --force-L for A/B tests):
+//   73,728 (9x16x256,  9.32 us/sq) <-- dominated by  81,920 (5x32x256,  7.77 us/sq, +19.9%)
+//  147,456 (9x32x256, 14.47 us/sq) <-- dominated by 163,840 (5x64x256, 12.73 us/sq, +13.7%)
+//  294,912 (9x32x512, 27.57 us/sq) <-- dominated by 327,680 (5x64x512, 23.89 us/sq, +15.4%)
+//  491,520 (15x32x512,41.55 us/sq) <-- dominated by 524,288 (1x512x512,38.67 us/sq, +7.4%..21.3%)
+static inline bool is_pareto_dominated_shape(uint32_t L) {
+    return (L == 73728u || L == 147456u || L == 294912u || L == 491520u);
+}
+
 static Shape select_shape(uint64_t k, uint64_t n, uint32_t force_L = 0, int force_H = 0) {
     double bits_tot = (double)n + log2((double)k);
     for (const auto& s : kShapes) {
         if (force_L != 0) { if (s.L == force_L && (force_H == 0 || s.H == force_H)) return s; }
-        else { if (s.L == 491520) continue; if (gpu_shape_valid_for(k, n, s) && bits_tot / (double)s.L <= safe_bpw(s.L, k)) return s; }
+        else { if (is_pareto_dominated_shape(s.L)) continue; if (gpu_shape_valid_for(k, n, s) && bits_tot / (double)s.L <= safe_bpw(s.L, k)) return s; }
     }
     fprintf(stderr, "No suitable shape for k=%llu n=%llu force_L=%u\n", (unsigned long long)k, (unsigned long long)n, force_L);
     exit(1);
@@ -5300,7 +5311,7 @@ static std::vector<uint64_t> host_riesel_fermat_reduce(
 static bool can_use_gpu_for(uint64_t k, uint64_t n) {
     double bits_tot = (double)n + std::log2((double)k);
     for (const auto& s : kShapes) {
-        if (s.L == 491520) continue;
+        if (is_pareto_dominated_shape(s.L)) continue;
         if (gpu_shape_valid_for(k, n, s) && bits_tot / (double)s.L <= safe_bpw(s.L, k)) return true;
     }
     return false;
@@ -5308,7 +5319,7 @@ static bool can_use_gpu_for(uint64_t k, uint64_t n) {
 
 static bool next_larger_shape(Shape cur, uint64_t k, uint64_t n, Shape& out) {
     for (const auto& s : kShapes) {
-        if (s.L == 491520) continue;
+        if (is_pareto_dominated_shape(s.L)) continue;
         if (s.L > cur.L && gpu_shape_valid_for(k, n, s)) { out = s; return true; }
     }
     return false;
@@ -5316,7 +5327,7 @@ static bool next_larger_shape(Shape cur, uint64_t k, uint64_t n, Shape& out) {
 
 static bool next_larger_shape_batch(Shape cur, const std::vector<std::pair<uint64_t, uint64_t>>& kn_list, Shape& out) {
     for (const auto& s : kShapes) {
-        if (s.L == 491520) continue;
+        if (is_pareto_dominated_shape(s.L)) continue;
         if (s.L <= cur.L) continue;
         bool ok = true;
         for (const auto& kn : kn_list) if (!gpu_shape_valid_for(kn.first, kn.second, s)) { ok = false; break; }
@@ -5333,7 +5344,7 @@ static Shape select_shape_for_batch(const std::vector<std::pair<uint64_t, uint64
         throw std::runtime_error("forced shape L=" + std::to_string(force_L) + " not found in kShapes");
     }
     for (const auto& s : kShapes) {
-        if (s.L == 491520) continue;
+        if (is_pareto_dominated_shape(s.L)) continue;
         bool all_ok = true;
         for (const auto& kn : kn_list) {
             double bits_tot = (double)kn.second + std::log2((double)kn.first);
@@ -6913,7 +6924,7 @@ static uint32_t try_select_shape_L(uint64_t k, uint64_t n, uint32_t force_L = 0,
         if (force_L != 0) {
             if (s.L == force_L && (force_H == 0 || s.H == force_H)) return s.L;
         } else {
-            if (s.L == 491520) continue;
+            if (is_pareto_dominated_shape(s.L)) continue;
             if (gpu_shape_valid_for(k, n, s) && bits_tot / (double)s.L <= safe_bpw(s.L, k)) return s.L;
         }
     }
@@ -6982,16 +6993,17 @@ static BatchPlanInfo compute_batch_plan(uint64_t k, uint64_t n) {
         info.max_n_same_L = lo;
     }
 
-    // Calibrated K* for V100 12GB (empirically measured on Tesla V100-PCIE-12GB across 144K..1024K:
-    // SM-wave aligned for 0 tail wave, >=97% peak throughput, avoids H=512 K=32/B=8 cliff, <=~1h/batch)
+    // Calibrated K* for V100 12GB (empirically swept across all 26 shapes 8K..1024K on Tesla V100-PCIE-12GB:
+    // SM-wave aligned for 0 tail wave, true peak throughput, avoids H=512 K=32/B=8 cliff)
     // Scaled gracefully by VRAM & SM count for other GPUs.
     int K_rec = 32;
-    if (sh.L <= 163840)      K_rec = 32; // 8K..160K: 32*15=480 blks (6.0 waves), #1 fastest on 144K/160K (~15-16 min/batch)
-    else if (sh.L <= 229376) K_rec = 40; // 192K..224K: 40*6=240 blks (3.0 waves), #1 fastest (+25% over K=30, ~26-41 min/batch)
-    else if (sh.L <= 262144) K_rec = 32; // 256K: 32*15=480 blks (6.0 waves), #1 fastest (~40-46 min/batch)
-    else if (sh.L <= 524288) K_rec = 24; // 288K..512K: 24*10=240 blks (3.0 waves), 97-100% peak (avoids K=32 40% cliff)
-    else if (sh.L <= 786432) K_rec = 16; // 576K..768K: 16*15=240 blks (3.0 waves), 97.8% peak
-    else                     K_rec = 12; // 1024K: 12*20=240 blks (3.0 waves)
+    if (sh.L <= 65536)       K_rec = 40; // 8K..64K (H=64): 40*12=480 blks, +5.9%..+8.5% faster than K=32
+    else if (sh.L <= 163840) K_rec = 32; // 80K..160K (H=256): 32*15=480 blks (6.0 waves), #1 fastest on 80K/112K/160K (12.73 us/sq)
+    else if (sh.L <= 229376) K_rec = 40; // 192K..224K (H=512): 40*6=240 blks (3.0 waves), #1 fastest (15.31 / 20.31 us/sq)
+    else if (sh.L <= 262144) K_rec = 32; // 256K: 32*15=480 blks (6.0 waves), #1 fastest (23.68 us/sq)
+    else if (sh.L <= 524288) K_rec = 40; // 320K..512K (H=512): 40*6=240 blks (3.0 waves), +1.7%..+3.6% faster than K=24 (avoids K=32 cliff)
+    else if (sh.L <= 786432) K_rec = 24; // 576K..768K (H=512): 24*10=240 blks (3.0 waves), +2.5%..+3.0% faster than K=16
+    else                     K_rec = 16; // 1024K (H=1024): 16*15=240 blks (3.0 waves), +5.9% faster than K=12 (88.46 us/sq)
 
     if (info.sm_count > 0 && info.sm_count < 60) {
         K_rec = std::max(8, (K_rec * info.sm_count + 79) / 80);
@@ -8432,22 +8444,26 @@ static void run_selftest() {
         }
         std::cout << "  [PASS] Heterogeneous --batch-check + per-slot GPU Shamir proofs + SIGINT FP64BCK1/.points byte-exact resume\n";
 
-        // 8. --plan-batch boundary exactness check
+        // 8. --plan-batch boundary exactness & Pareto frontier pruning check
         {
             rt_opts() = RuntimeOptions{};
-            auto p1 = compute_batch_plan(1111, 2014607);
+            auto p0 = compute_batch_plan(1111, 1050001); // must skip 73728 -> 81920
+            auto p1 = compute_batch_plan(1111, 2014607); // must skip 147456 -> 163840
             auto p2 = compute_batch_plan(1225, 3500000);
-            if (p1.sh.L == 0 || p1.recommended_K < 1 ||
+            auto p3 = compute_batch_plan(1111, 4000001); // must skip 294912 -> 327680
+            auto p4 = compute_batch_plan(1111, 6700001); // must skip 491520 -> 524288
+            if (p0.sh.L != 81920 || p1.sh.L != 163840 || p3.sh.L != 327680 || p4.sh.L != 524288 ||
+                p1.recommended_K < 1 ||
                 try_select_shape_L(1111, p1.min_n_same_L) != p1.sh.L ||
                 try_select_shape_L(1111, p1.max_n_same_L) != p1.sh.L ||
                 try_select_shape_L(1111, p1.max_n_same_L + 1) == p1.sh.L ||
                 p2.sh.L == 0 || p2.recommended_K < 1 ||
                 try_select_shape_L(1225, p2.max_n_same_L) != p2.sh.L ||
                 try_select_shape_L(1225, p2.max_n_same_L + 1) == p2.sh.L) {
-                throw std::runtime_error("--plan-batch boundary verification failed!");
+                throw std::runtime_error("--plan-batch boundary/Pareto verification failed!");
             }
-            std::cout << "  [PASS] --plan-batch planner (k=1111 n=2014607 -> L=" << p1.sh.L
-                      << ", K*=" << p1.recommended_K << ", n<= " << p1.max_n_same_L << ")\n";
+            std::cout << "  [PASS] --plan-batch Pareto planner (73K->80K, 144K->160K, 288K->320K, 480K->512K; k=1111 n=2014607 -> L="
+                      << p1.sh.L << ", K*=" << p1.recommended_K << ", n<=" << p1.max_n_same_L << ")\n";
         }
         rt_opts() = saved;
     }
@@ -8503,7 +8519,7 @@ static std::vector<char*> consume_global_args(int argc, char** argv) {
 
 static void print_usage(const char* argv0) {
     std::cout
-        << "PRPS FP64 Riesel Engine v3.2 (N = k*2^n - 1)\n"
+        << "PRPS FP64 Riesel Engine v3.3 (N = k*2^n - 1)\n"
         << "PRPS 3.0 compatible commands:\n"
         << "  " << argv0 << " --check <k*2^n-1> [witness, default 3]\n"
         << "  " << argv0 << " --check <k> 2 <n> -1 [witness, default 3]\n"
@@ -8530,7 +8546,7 @@ static void print_usage(const char* argv0) {
 
 int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "--engine-info") {
-        std::cout << "{\"format\":\"prime-seeker-engine-v1\",\"engine\":\"PRPS\",\"version\":\"3.2\",\"backend\":\"fp64-riesel\"}\n";
+        std::cout << "{\"format\":\"prime-seeker-engine-v1\",\"engine\":\"PRPS\",\"version\":\"3.3\",\"backend\":\"fp64-riesel\"}\n";
         return 0;
     }
     std::cout.setf(std::ios::unitbuf);
